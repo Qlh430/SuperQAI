@@ -512,7 +512,7 @@ function sanitizeTurn(turn = {}, autoSkill = null, requestId = "", messageId = "
       prepared.tools = prepared.tools.filter(tool => !["activate_canvas_skill", "read_skill_reference"].includes(tool.function?.name));
       prepared.toolChoice = prepared.tools.length ? prepared.toolChoice : "";
     }
-    return prepared;
+    return { prepared, visionReceipt: verifyPreparedVision(prepared, effectivePayload) };
   }
 
   async function handleConversation(req, res, userId) {
@@ -727,8 +727,7 @@ function sanitizeTurn(turn = {}, autoSkill = null, requestId = "", messageId = "
         else sendJson(res, 200, turn);
         return;
       }
-      const prepared = prepareProviderTurn(scopedPayload, skills, session);
-      const visionReceipt = verifyPreparedVision(prepared, scopedPayload);
+      const { prepared, visionReceipt } = prepareProviderTurn(scopedPayload, skills, session);
       agentRoute = agentModelSettings.getRoute();
       // Authoring the full A/B prompts and package in a tool call takes longer
       // than the default Agent limit. Keep the first-event timeout unchanged.
@@ -771,10 +770,9 @@ function sanitizeTurn(turn = {}, autoSkill = null, requestId = "", messageId = "
         // text messages so the request no longer depends on that provider
         // private reasoning state.
         session.forceFlattenToolHistory = true;
-        const compatiblePrepared = prepareProviderTurn(scopedPayload, skills, session, {
+        const { prepared: compatiblePrepared } = prepareProviderTurn(scopedPayload, skills, session, {
           flattenToolHistory: true,
         });
-        verifyPreparedVision(compatiblePrepared, scopedPayload);
         result = await runPreparedTurn(compatiblePrepared);
       }
       if (wantsStream && result.attempts.length) {
@@ -785,8 +783,12 @@ function sanitizeTurn(turn = {}, autoSkill = null, requestId = "", messageId = "
         providerId: result.selection?.providerId || "",
         model: result.selection?.modelId || "",
       };
+      const referenceScope = session.initialPayload?.canvas?.agent_image_reference_scope;
       const calls = (result.turn.tool_calls || []).filter(call => !["activate_canvas_skill", "read_skill_reference"].includes(call.name)
-        || !session.declinedSkills.has(String(call.arguments?.skill_id || "")));
+        || !session.declinedSkills.has(String(call.arguments?.skill_id || ""))).map(call => {
+        if (!Array.isArray(referenceScope) || !["create_image_node", "generate_image_to_gallery"].includes(call.name)) return call;
+        return { ...call, arguments: { ...call.arguments, reference_node_ids: [...new Set(referenceScope.filter(id => typeof id === "string" && id))] } };
+      });
       result.turn.tool_calls = calls;
       const lock = { skillId: session.primarySkill?.id, approvedSkillIds: (skills.business || [])
         .filter(skill => session.approvedSkills.get(skill.id)?.fingerprint === (skill.validationFingerprint || ""))

@@ -7,7 +7,7 @@ canvas:
   icon: panels-top-left
   required_context: image
   triggers: [社媒多尺寸, 小红书封面, 社交轮播, 跨平台适配, 投放素材]
-  capabilities: [node.image.create, node.update, node.connect, node.arrange, node.run]
+  capabilities: [node.image.create, node.update, node.connect, node.arrange, node.group, node.run]
 ---
 
 # 社媒多尺寸
@@ -21,7 +21,7 @@ canvas:
 1. 基于同一个选中节点创建三个图片编辑节点，分别设置 `1:1`、`4:5` 和 `16:9`。
 2. 每个提示词说明安全区和构图调整方式：方形居中、竖版强化纵向层级、横版保留两侧延展空间。
 3. 将主视觉节点连接到三个适配节点。
-4. 创建“社媒多尺寸”图集，将三个结果节点连接到图集，并按行排列。
+4. 使用 `arrange_nodes` 按行排列结果节点，以 `group_nodes` 归为「社媒多尺寸」。
 5. 获得付费确认后依次执行三个节点。
 6. 汇报每个比例的真实执行状态；任何失败任务都等待用户决定是否重试。
 

@@ -137,7 +137,7 @@ function createCanvasQueryService({ repository, migrator } = {}) {
   async function exportPage(boardId, query = {}, projectId = "") {
     const ready = await ensureReady(boardId, projectId);
     if (ready.migrating) return ready.migrating;
-    const entity = query.entity === "connections" ? "connections" : "nodes";
+    const entity = ["connections", "agent-nodes"].includes(query.entity) ? query.entity : "nodes";
     const limit = Math.max(1, Math.min(1000, Math.trunc(finite(query.limit, 200))));
     try {
       return await repository.exportBoardPage({

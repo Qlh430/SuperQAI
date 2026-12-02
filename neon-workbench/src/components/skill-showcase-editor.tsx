@@ -5,6 +5,7 @@ import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
 import { Busy, ErrorPanel, Modal } from "@/components/workbench"
 import { request } from "@/lib/api"
+import { createId } from "@/lib/id"
 import { emptyPresentation, skillQuery, type SkillCase, type SkillDetail, type SkillPresentation } from "@/lib/skill-showcase"
 import { SkillCaseThumbnail } from "@/components/skill-case-preview"
 import { caseMediaType as mediaType, SkillCaseAssetPicker, type CaseAsset } from "@/components/skill-case-asset-picker"
@@ -31,7 +32,7 @@ async function uploadCase(file: File, progress: (text: string) => void) {
   const chunkSize = 4 * 1024 * 1024
   const total = Math.ceil(file.size / chunkSize)
   if (!file.size || file.size > 200 * 1024 * 1024) throw new Error("案例文件不能为空，单个文件不能超过 200 MiB。")
-  const id = crypto.randomUUID()
+  const id = createId()
   let result: Uploaded | undefined
   for (let index = 0; index < total; index++) {
     progress(`正在上传 ${Math.round(index / total * 100)}%`)
@@ -85,7 +86,7 @@ export function SkillShowcaseEditor({ skillId, scope, onClose, onSaved }: {
         ? { ...item, posterUrl: url }
         : item.url === url ? item
         : { id: item.id, title: item.title || title, url, type: mediaType(url) === "video" ? `video/${url.endsWith(".webm") ? "webm" : "mp4"}` : `image/${url.split(".").at(-1)}` }) }
-      const item = { id: crypto.randomUUID(), url, title, type: mediaType(url) === "video" ? "video/mp4" : "image/unknown" }
+      const item = { id: createId(), url, title, type: mediaType(url) === "video" ? "video/mp4" : "image/unknown" }
       return { ...current, media: [...current.media, item], coverId: current.coverId || item.id }
     })
     setPicker(null)
@@ -104,7 +105,7 @@ export function SkillShowcaseEditor({ skillId, scope, onClose, onSaved }: {
       const ids = new Set(current.media.map(item => item.id))
       for (const asset of selected) {
         if (urls.has(asset.url)) continue
-        const id = /^[a-zA-Z0-9_-]{1,64}$/.test(asset.id) && !ids.has(asset.id) ? asset.id : crypto.randomUUID()
+        const id = /^[a-zA-Z0-9_-]{1,64}$/.test(asset.id) && !ids.has(asset.id) ? asset.id : createId()
         media.push({ id, url: asset.url, title: asset.title.slice(0, 120),
           type: asset.kind === "video" ? (asset.url.toLowerCase().endsWith(".webm") ? "video/webm" : "video/mp4") : "image/unknown" })
         ids.add(id)

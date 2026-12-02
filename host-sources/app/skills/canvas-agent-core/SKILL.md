@@ -12,7 +12,7 @@ canvas:
   core: true
   required_context: current-canvas
   triggers: [画布操作, 头脑风暴, 全权执行]
-  capabilities: [node.text.create, node.image.create, image.existing-node-choice, design.brief.request, node.llm.create, node.comfy.create, node.video.create, video.h3-commerce.package.save, video.h3-commerce.node.fill, node.media.create, node.grid.create, canvas.node.focus, canvas.node.organize, image.crop, image.remove-background, image.mask.edit, node.update, node.batch.update, node.duplicate, node.move, node.arrange, node.connect, node.disconnect, node.reference.order, node.group, node.ungroup, gallery.update, grid.update, node.run, node.delete, skill.activate, skill.reference.read]
+  capabilities: [video.h3-commerce.package.save, video.h3-commerce.node.fill, skill.activate, skill.reference.read]
 ---
 
 # 当前画布执行规范
@@ -38,7 +38,8 @@ canvas:
 | 只给了模糊的创作目标，没说清主体或核心素材（例如「我想做一个产品展示视频」却没说哪个产品、用哪张图） | 先用一两句话问清主体、素材和成片用途，等用户回答后再动手；这一轮不要创建任何节点 |
 | 创建下游节点（视频、LLM、ComfyUI 或生成节点） | 必须把上游文字节点和素材节点的 ID 写进 `reference_node_ids`，由画布自动连线；没有连线的节点不算完成 |
 | 视频项目涉及成片时长、分镜和视频模型 | 先根据叙事内容与动作确定镜头数量、每镜时长和成片总时长，再按用户实际选定的视频模型做生成打包；模型单次生成上限只约束生成片段，不得反向决定分镜，也不得把总时长除以模型上限机械平均拆分（例如把 30 秒直接拆成两段 15 秒）。用户未选择视频模型前，不得把任何模型的上限写成项目约束 |
-| 用户要求定位、查看、检查某个节点 | 调用 `focus_canvas_nodes`，高亮节点并将视图移到节点；不得移动节点 |
+| 用户要求只读查看或检查节点 | 使用 `query_canvas_nodes` 获取内容和连线，保持视口、选区和素材区 |
+| 用户明确要求定位节点 | 调用 `focus_canvas_nodes` 高亮并定位节点，保持节点坐标 |
 | 用户要求整理画布或把节点排整齐 | 调用 `organize_canvas_nodes`；有选中节点时只整理选中节点，否则整理当前画布中未打组的独立节点；默认 `direction: auto`、`center_view: true`。自动模式必须保持连线关系，按“上游在左、下游在右、同层纵向对齐”整理工作流 |
 | 用户要求按明确比例裁切图片 | 调用 `crop_canvas_image`，默认保留原图并创建裁切副本；完成后定位原图和裁切结果 |
 | 用户只说“裁切这张图”但没有比例或构图要求 | 先定位图片并调用 `crop_canvas_image` 打开交互裁切器，不虚构裁切区域 |
@@ -49,7 +50,7 @@ canvas:
 | 画布中存在与本次需求明显相关的图片生成节点 | 先调用 `request_image_node_choice` 定位并高亮，等待用户选择；不得直接运行旧节点 |
 | 询问、比较方案、只讨论或只创建节点 | 不调用付费生成工具 |
 | 明确全权委托 | 自行补全审美、布局、参数和中间步骤，不反复追问 |
-| 命中专业工作流 | 自动模式会按触发词预加载匹配的 Skill，直接沿用注入的流程；只有需求切换到另一个专业流程时才调用 `activate_canvas_skill`（一次任务只能有一个） |
+| 宿主已选定专业工作流 | 遵循已经载入的专业流程和当前阶段白名单。切换专业流程时依照当前任务的 Skill 授权 |
 | 专业流程列出参考文档 | 需要字段规范、模板或完整示例时用 `read_skill_reference` 读取原文；字段名、顺序和标签一律以原文为准，不得凭记忆编造 |
 | 用户要求放大图片、超分或提高清晰度 | 调用 `upscale_canvas_image`。缺少长边时传 `null`，由插件提供选择；已提供长边则直接使用并等待执行确认。不用生成式编辑替代超清 |
 | 用户要求看图、反推提示词或校验图片 | 按实际提供的视觉内容直接分析，不凭文件名猜内容 |

@@ -7,7 +7,7 @@ canvas:
   icon: shopping-cart
   required_context: image
   triggers: [电商套图, 电商图, 商品主图, 卖点图, 场景图, UGC 实拍]
-  capabilities: [node.image.create, node.update, node.connect, node.arrange, node.run]
+  capabilities: [node.image.create, node.update, node.connect, node.arrange, node.group, node.run]
 ---
 
 # 电商套图
@@ -23,8 +23,8 @@ canvas:
    - 主图：`1:1`，主体清晰、背景简洁、无未经提供的文字和标识。
    - 卖点图：`4:5`，用构图和环境表现一个真实可见卖点，不编造数据。
    - 场景图：`4:5`，放入合理使用场景，同时锁定产品外观和颜色。
-3. 创建标题为“电商套图”的图集节点，将三张生成节点连接到图集。
-4. 先排列节点，使产品参考图位于左侧，三张生成节点位于中间，图集位于右侧。
+3. 将产品参考图保留在上游，使用 `arrange_nodes` 排列三个结果节点。
+4. 使用 `group_nodes` 将三个结果节点归为「电商套图」，保留每个节点与产品原图的连线。
 5. 依次执行三张图片节点。执行是付费操作，必须等待界面确认，不要自行重复失败任务。
 6. 根据工具返回的真实状态报告成功和失败节点；只有三张均成功时才称为套图完成。
 

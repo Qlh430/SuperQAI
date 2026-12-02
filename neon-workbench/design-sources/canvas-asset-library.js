@@ -334,7 +334,7 @@
 
   async function uploadChunked(file, context) {
     const total = Math.ceil(file.size / CHUNK_SIZE);
-    const uploadId = crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}_${Math.random().toString(16).slice(2)}`;
+    const uploadId = window.createId();
     let completed = null;
     for (let index = 0; index < total; index += 1) {
       elements.status.textContent = `正在导入 ${file.name} · ${index + 1}/${total}`;

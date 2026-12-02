@@ -66,6 +66,7 @@ async function main() {
   const pageErrors = [], paidRequests = [], requests = [], tools = []
   const ids = {}
   let phase = 0
+  let readOnlyOutputs = []
   let firstRequestAt
   let firstResponseAt
   let chatMode = false
@@ -140,10 +141,16 @@ async function main() {
       const body = req.postDataJSON()
       if (readOnlyPhase === 1) {
         readOnlyPhase = 2
-        return route.fulfill({ json: turn([call('focus_canvas_nodes', { node_ids: [ids.video] }, 'read-only-video')]) })
+        return route.fulfill({ json: turn([
+          call('focus_canvas_nodes', { node_ids: [ids.video] }, 'review-focus'),
+          call('query_canvas_nodes', {
+            node_ids: [ids.video], name: null, kind: null, details: true, cursor: null, connection_offset: 0,
+          }, 'review-query'),
+        ]) })
       }
       if (readOnlyPhase === 2) {
         readOnlyPhase = 3
+        readOnlyOutputs = (body.tool_outputs || []).map(item => typeof item.output === 'string' ? JSON.parse(item.output) : item.output)
         return route.fulfill({ json: { message: '已核对本画布的 H3 引用顺序。', tool_calls: [] } })
       }
       if (chatMode) {
@@ -257,7 +264,7 @@ async function main() {
       document.querySelector('#canvasAgentSend').click()
     }, skillId)
     await page.waitForFunction(skillId => JSON.parse(localStorage.getItem('canvas-agent-runs-v1') || '[]').some(run => run.skillId === skillId), skillId)
-    await page.waitForFunction(() => !document.querySelector('#canvasAgentPanel')?.classList.contains('is-running'), { timeout: 30000 })
+    await page.waitForFunction(() => !document.querySelector('#canvasAgentPanel')?.classList.contains('is-running'), null, { timeout: 30000 })
     const timing = await page.evaluate(() => ({ clickAt: window.qaSendAt, visibleAt: window.qaVisibleAt }))
     const timings = { clickToMessageMs: timing.visibleAt - timing.clickAt, clickToRequestMs: firstRequestAt - timing.clickAt,
       firstResponseMs: firstResponseAt - timing.clickAt, clickToFinishMs: Date.now() - timing.clickAt }
@@ -321,6 +328,11 @@ async function main() {
     assert.ok(live.promptVideoGap <= 160, `video prompt stays near the video node after Agent move, gap=${live.promptVideoGap}, geometry=${JSON.stringify(live.geometry)}`)
     assert.equal(live.promptVideoOverlap, false, 'video prompt remains outside the final rendered video node bounds')
     assert.equal(live.validation?.ok, true, 'real graph satisfies completion validation')
+    const correctedSaveDeadline = Date.now() + 5000
+    while (Date.now() < correctedSaveDeadline
+      && conversation.items.filter(item => item.role === 'tool' && item.status === 'completed' && item.text === '已自动纠正').length < 2) {
+      await new Promise(resolve => setTimeout(resolve, 25))
+    }
     const correctedToolRows = conversation.items.filter(item => item.role === 'tool' && item.status === 'completed' && item.text === '已自动纠正').length
     assert.equal(correctedToolRows, 2)
     const skipWire = await page.evaluate(ids => {
@@ -524,12 +536,28 @@ async function main() {
       clearCanvasSelection()
       await CanvasAgentUi.useSkill(skillId, { boardId: canvasState.activeBoardId })
     }, skillId)
+    const readOnlyView = () => page.evaluate(() => ({
+      viewport: serializeCanvasBoard().viewport,
+      selected: [...canvasState.selectedIds],
+      attachments: [...document.querySelectorAll('#canvasAgentContext [data-agent-node-id]')]
+        .map(node => node.dataset.agentNodeId),
+    }))
+    const beforeReview = await readOnlyView()
     readOnlyPhase = 1
     await page.locator('#canvasAgentPrompt').fill('请只读复核视频节点的引用顺序。')
     await page.locator('#canvasAgentSend').click()
     await page.getByText('已核对本画布的 H3 引用顺序。', { exact: true }).waitFor()
-    await page.waitForFunction(() => document.querySelector('#canvasAgentStatus')?.textContent === '已完成只读核对')
+    await page.waitForFunction(() => !document.querySelector('#canvasAgentPanel')?.classList.contains('is-running'))
+    assert.deepEqual(readOnlyOutputs.map(output => output.tool), ['query_canvas_nodes'],
+      'an explicitly read-only Skill request may only send the query result to the model')
+    assert.ok(readOnlyOutputs[0].ok && readOnlyOutputs[0].nodes.some(node => node.id === ids.video),
+      JSON.stringify(readOnlyOutputs[0]))
+    assert.deepEqual(await readOnlyView(), beforeReview, 'read-only review keeps viewport, selection and references')
     const readOnlyStatus = await page.locator('#canvasAgentStatus').textContent()
+    assert.equal(readOnlyStatus, '已回复', JSON.stringify({
+      phase: readOnlyPhase,
+      steps: await page.locator('#canvasAgentMessages .canvas-agent-tool-step').allTextContents(),
+    }))
     assert.equal(readOnlyPhase, 3)
     chatMode = true
     await page.evaluate(() => clearCanvasSelection())

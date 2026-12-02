@@ -18,6 +18,83 @@ Module._resolveFilename = resolve;
 const { runInNewContext } = require("node:vm");
 const bridge = fs.readFileSync(path.join(__dirname, "design-sources/script-before-save-bridge.js"), "utf8");
 const poster = runtime.parseSkillDocument(fs.readFileSync(path.join(app, "skills/poster-design/SKILL.md"), "utf8"));
+const ui = fs.readFileSync(path.join(app, "canvas-agent-ui.js"), "utf8");
+
+test("聊天确认保留最新海报方案、显式画幅和交付范围", () => {
+  const read = runInNewContext(ui.slice(ui.indexOf("  function readCanvasAgentApprovedPoster("),
+    ui.indexOf("  async function executeCanvasAgentApprovedPoster(")) + "\nreadCanvasAgentApprovedPoster",
+  { CanvasAgentCore: core });
+  const items = [
+    { role: "user", text: "我想设计一张产品海报，你有什么创意建议？", attachments: [{ type: "image", nodeId: "cup" }] },
+    { role: "assistant", id: "old", text: "初稿为 4:5 海报。" },
+    { role: "user", text: "海报为竖版 3：4，暖米白和深棕，咖啡店陈列。" },
+    { role: "assistant", id: "proposal", text: "海报方案：自然晨光下的米白保温杯。上部留白，主标题「带一口热」。把排版文案放在独立文字节点并连接图片节点。自动选模。" },
+  ];
+  const plan = read(items, "就按这个方案开始制作，先创建工作流，不提交生成。");
+  assert.equal(plan.workflowId, "poster-proposal");
+  assert.equal(plan.size, "3:4");
+  assert.equal(plan.copy, true);
+  assert.equal(plan.connect, true);
+  assert.deepEqual([...plan.sourceNodeIds], ["cup"]);
+  assert.match(plan.proposal, /带一口热/);
+  assert.match(plan.requirements, /暖米白和深棕/);
+  const imageOnly = read(items, "就按这个方案开始制作，只创建图片节点，不提交生成。");
+  assert.equal(imageOnly.copy, false);
+  assert.equal(imageOnly.connect, false);
+  assert.equal(read(items, "就按这个方案开始制作，先创建工作流，不要生成。").size, "3:4");
+  const exact = read(items, "就按这个方案开始制作，用纯文字，768×1024，竖版 3:4，不提交生成。");
+  assert.equal(exact.size, "768x1024");
+  assert.equal(exact.omitSources, true);
+  assert.equal(read(items, "确认海报方案，但先不制作"), null);
+});
+
+test("海报交付使用同一工作流标识，校验画幅、文案及持久化连线", async () => {
+  const nodes = new Map();
+  const edges = new Map();
+  const accepted = { workflowId: "poster-approved", requirements: "米白，竖版 3:4。",
+    proposal: "主标题：带一口热。海报使用柔和晨光。", size: "3:4", resolution: "1", copy: true, connect: true };
+  let responseSize = "3:4";
+  let saveEdge = false;
+  const execute = runInNewContext(ui.slice(ui.indexOf("  async function executeCanvasAgentApprovedPoster("),
+    ui.indexOf("  async function executeCanvasAgentRun(")) + "\nexecuteCanvasAgentApprovedPoster", {
+    CanvasAgentConversation: require("../host-sources/app/canvas-agent-conversation"),
+    resolveCanvasAgentGenerationParameters: async ({ settings }) => ({ ...settings, model: "fixture-model" }),
+    readCanvasAgentMaterialSnapshot: async () => ({ materials: [] }),
+    CanvasAgentCanvasApi: {
+      async createNode(kind, args, context) {
+        const id = context.confirmedDesignWorkflow.workflowId;
+        nodes.set(id, { id, kind, model: args.model, size: args.size, resolution: args.resolution,
+          prompt: args.prompt, text: args.content });
+        return { node_id: id, prompt: args.prompt, x: 400, y: 50, persisted: true };
+      },
+      async connect(args) {
+        if (!saveEdge) return { ok: false, persisted: false, error: "保存连线失败" };
+        edges.set(args.from_id, { from: args.from_id, to: args.to_id, to_port: args.to_port });
+        return { persisted: true };
+      },
+      async queryPersistedNodes(ids) {
+        return { nodes: ids.map(id => {
+          const node = nodes.get(id);
+          return node.kind === "image" ? { ...node, size: responseSize } : node;
+        }), connections: [...edges.values()], missing_node_ids: [], next_connection_offset: null, board_revision: 7 };
+      },
+    },
+  });
+  const run = { generationSettings: { type: "image", size: "auto" } };
+  const context = { scope: {}, assertActive() {} };
+  await assert.rejects(execute(accepted, run, [], context), /保存连线失败/);
+  assert.equal(nodes.size, 2);
+  saveEdge = true;
+  const receipt = await execute(accepted, run, [], context);
+  assert.deepEqual([...receipt.ids], ["poster-approved", "poster-approved-brief"]);
+  assert.equal(receipt.revision, 7);
+  assert.equal(nodes.size, 2);
+  assert.equal(edges.size, 1);
+  assert.equal(nodes.get("poster-approved").size, "3:4");
+  assert.equal(nodes.get("poster-approved-brief").text, accepted.proposal);
+  responseSize = "auto";
+  await assert.rejects(execute(accepted, run, [], context), /保存回读不一致/);
+});
 
 test("a creative poster request is distinct from discussion or prompt editing", () => {
   for (const input of ["以此产品生成一张春节海报。", "用这个产品设计一张春节海报", "帮我设计产品海报", "不要生图，帮我设计一张海报"]) {

@@ -501,9 +501,10 @@ function createSkillHttpApi({
               safeMessage: "此案例尚未配置视频封面。",
               statusCode: 404,
             });
-            const media = item?.url || poster
+            const packagedPoster = poster && item.path && !item.url;
+            const media = !packagedPoster && (item?.url || poster)
               ? { url: poster ? item.posterUrl : item.url, contentType: poster ? "" : item.type }
-              : skillRegistry.readMedia(id, item?.path || url.searchParams.get("path"), userId, { metadataOnly: true, scope });
+              : skillRegistry.readMedia(id, packagedPoster ? item.posterUrl : item?.path || url.searchParams.get("path"), userId, { metadataOnly: true, scope });
             await servePresentationMedia(req, res, media, url.searchParams.get("thumbnail") === "1");
             return true;
           }

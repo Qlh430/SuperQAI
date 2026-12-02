@@ -61,3 +61,90 @@ test('disk preflight rejects insufficient space before an update starts',()=>{as
 test('orphan extraction staging is reclaimed only without a transaction and resumable downloads are kept',t=>{const p=root(t),updates=path.join(p,'.ai-runtime/updates'),staging=path.join(updates,'stage-ab12'),components=path.join(updates,'components'),partial=path.join(components,'3.0.4.zip.abcdef123456.part');fs.mkdirSync(staging,{recursive:true});fs.writeFileSync(path.join(staging,'partial'),'x');fs.mkdirSync(components,{recursive:true});fs.writeFileSync(partial,'resumable');assert.deepEqual(up.pruneOrphanedUpdateArtifacts(p),['stage-ab12']);assert.ok(fs.existsSync(partial));fs.mkdirSync(staging);fs.writeFileSync(path.join(updates,'install.json'),'{}');assert.deepEqual(up.pruneOrphanedUpdateArtifacts(p),[]);assert.ok(fs.existsSync(staging));});
 test('provider migration snapshot is scoped while ordinary no-media backup keeps its existing scope',t=>{const p=root(t),data=path.join(p,'data'),backups=path.join(data,'backups');fs.mkdirSync(path.join(data,'output'),{recursive:true});fs.mkdirSync(path.join(data,'assets'),{recursive:true});fs.mkdirSync(backups,{recursive:true});fs.mkdirSync(path.join(data,'workflows'),{recursive:true});for(const [name,value] of [['settings.json','{}'],['.env','TOKEN=fixture'],['output/image.png','image'],['assets/library.bin','asset'],['backups/archive.zip','backup'],['workflows/custom.json','workflow'],['image-jobs.json','history']])fs.writeFileSync(path.join(data,name),value);const {DatabaseSync}=require('node:sqlite'),dbFile=path.join(data,'system.sqlite'),db=new DatabaseSync(dbFile);db.exec('CREATE TABLE marker(value TEXT);');db.close();const backup=require('../host-sources/app/backup-service').createBackupService({db:{dbPath:dbFile},dataDir:data,backupDir:backups,clock:()=>new Date('2026-11-02T00:00:00Z')});const scoped=backup.createSnapshot({includeMedia:false,includeFiles:['settings.json']}),scopedPaths=scoped.files.map(file=>file.path).sort();assert.deepEqual(scopedPaths,['data/settings.json','system.sqlite']);const ordinary=backup.createSnapshot({includeMedia:false}),ordinaryPaths=ordinary.files.map(file=>file.path).sort();assert.ok(ordinaryPaths.includes('data/assets/library.bin'));assert.ok(!ordinaryPaths.includes('data/backups/archive.zip'));assert.ok(ordinaryPaths.includes('data/workflows/custom.json'));assert.ok(ordinaryPaths.includes('data/image-jobs.json'));assert.ok(!ordinaryPaths.includes('data/output/image.png'));});
 test('public health identifies the real service process for restart checks',async()=>{const {createSystemHttpApi}=require('../host-sources/app/system-http-api');let body;const noop=()=>({}),api=createSystemHttpApi({dataDir:__dirname,port:33229,getLanUrls:()=>[],getAuthContext:noop,publicUser:noop,getAuthDisabledUser:noop,systemDb:{},requireSuperAdmin:noop,backupService:{},readJson:noop,sendJson:(_res,_status,b)=>{body=b;},appendAudit:noop});await api.publicHandle({url:'/api/system/ready',method:'GET'},{});assert.equal(body.pid,process.pid);});
+
+test('brand migration verifies the new launcher before changing shortcuts or retiring the known legacy launcher', async t => {
+  const { migratePortableLauncher } = require(path.join(desktop, 'portable-launcher-migration'));
+  const p = root(t), app = path.join(p, 'candidate'), legacy = path.join(p, 'AI OS.exe');
+  const payload = path.join(app, 'desktop/portable-launcher/BenDo.exe');
+  fs.mkdirSync(path.dirname(payload), { recursive: true });
+  fs.writeFileSync(payload, 'branded fixture');
+  fs.writeFileSync(legacy, 'legacy fixture');
+  const branded = path.join(p, 'BenDo.exe');
+  const backup = path.join(p, '.ai-runtime/launcher-backup', 'AI OS.exe');
+  const legacyHashes = new Set([sha('legacy fixture')]);
+  const order = [];
+  const config = { root: p, appRoot: app, legacyHashes,
+    verifyLaunch: async file => {
+      order.push('verify');
+      assert.equal(fs.readFileSync(file, 'utf8'), 'branded fixture');
+      assert.ok(fs.existsSync(legacy));
+    },
+    updateShortcuts: async () => {
+      order.push('shortcuts');
+      assert.ok(fs.existsSync(legacy));
+    },
+  };
+  await assert.rejects(migratePortableLauncher({ ...config, verifyLaunch: async () => { throw Error('launch failed'); } }), /launch failed/);
+  assert.ok(fs.existsSync(legacy));
+  assert.ok(!fs.existsSync(branded));
+  assert.deepEqual(order, []);
+  await assert.rejects(migratePortableLauncher({ ...config, updateShortcuts: async () => { throw Error('shortcut failed'); } }), /shortcut failed/);
+  assert.ok(fs.existsSync(legacy));
+  assert.ok(fs.existsSync(branded));
+  order.length = 0;
+  await migratePortableLauncher(config);
+  assert.deepEqual(order, ['verify', 'shortcuts']);
+  assert.ok(!fs.existsSync(legacy));
+  assert.equal(fs.readFileSync(backup, 'utf8'), 'legacy fixture');
+  await migratePortableLauncher(config);
+  assert.deepEqual(order, ['verify', 'shortcuts']);
+});
+
+test('brand migration leaves unknown launchers and conflicting BenDo files untouched', async t => {
+  const { migratePortableLauncher } = require(path.join(desktop, 'portable-launcher-migration'));
+  const p = root(t), app = path.join(p, 'candidate'), legacy = path.join(p, 'AI OS.exe');
+  const payload = path.join(app, 'desktop/portable-launcher/BenDo.exe'), branded = path.join(p, 'BenDo.exe');
+  fs.mkdirSync(path.dirname(payload), { recursive: true });
+  fs.writeFileSync(payload, 'branded fixture');
+  fs.writeFileSync(legacy, 'unknown file');
+  let calls = 0;
+  const config = { root: p, appRoot: app, legacyHashes: new Set([sha('legacy fixture')]),
+    verifyLaunch: async () => { calls++; }, updateShortcuts: async () => { calls++; } };
+  fs.writeFileSync(branded, 'unknown file');
+  await assert.rejects(migratePortableLauncher(config), /BenDo.exe/);
+  assert.equal(calls, 0);
+  assert.equal(fs.readFileSync(branded, 'utf8'), 'unknown file');
+  fs.writeFileSync(branded, 'branded fixture');
+  await assert.rejects(migratePortableLauncher(config), /AI OS.exe/);
+  assert.equal(calls, 0);
+  assert.equal(fs.readFileSync(legacy, 'utf8'), 'unknown file');
+});
+
+test('Windows shortcut migration updates only links for the upgraded portable root', { skip: process.platform !== 'win32' }, async t => {
+  const { updateProductShortcuts } = require(path.join(desktop, 'portable-launcher-migration'));
+  const { execFileSync } = require('node:child_process');
+  const p = root(t), links = path.join(p, 'shortcuts');
+  fs.mkdirSync(links);
+  const ps = command => execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command],
+    { encoding: 'utf8', windowsHide: true, env: { ...process.env, BENDO_TEST_ROOT: p } });
+  ps(`$shell=New-Object -ComObject WScript.Shell
+foreach ($name in @('AI OS','Other')) {
+  $link=$shell.CreateShortcut((Join-Path $env:BENDO_TEST_ROOT "shortcuts/$name.lnk"))
+  $link.TargetPath=Join-Path $env:BENDO_TEST_ROOT "$name.exe"
+  $link.Arguments='--hidden'
+  $link.IconLocation=$link.TargetPath+',0'
+  $link.Save()
+}`);
+  await updateProductShortcuts(p, [{ directory: links, rename: true }]);
+  assert.deepEqual(fs.readdirSync(links).sort(), ['BenDo.lnk', 'Other.lnk']);
+  const read = ps(`[Console]::OutputEncoding=[Text.Encoding]::UTF8
+$shell=New-Object -ComObject WScript.Shell
+@(foreach ($name in @('BenDo','Other')) {
+  $link=$shell.CreateShortcut((Join-Path $env:BENDO_TEST_ROOT "shortcuts/$name.lnk"))
+  @{ target=$link.TargetPath; icon=$link.IconLocation; args=$link.Arguments }
+}) | ConvertTo-Json -Compress`);
+  assert.deepEqual(JSON.parse(read), ['BenDo', 'Other'].map(name => {
+    const exe = path.join(p, name + '.exe');
+    return { target: exe, icon: exe + ',0', args: '--hidden' };
+  }));
+});

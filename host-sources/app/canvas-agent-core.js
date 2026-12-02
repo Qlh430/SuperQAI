@@ -31,6 +31,7 @@
     "disconnect_nodes",
     "canvas_director3d_apply_animation",
     "remove_canvas_image_background",
+    "upscale_canvas_image",
   ]);
   const DISCUSSION_IMAGE_TOOL_NAMES = new Set([
     "generate_image_to_gallery",
@@ -89,13 +90,16 @@
     const textDeliverable = /(?:润色|改写|重写|扩写|缩写|翻译|优化|修改|调整|编辑|改一下|写)[^，,。！？\n:：]{0,30}(?:提示词|文案|文字|文本|台词|脚本)/u;
     const scope = textDeliverable.test(instruction.split(/[:：\n]/u)[0])
       ? instruction.split(/[:：\n]/u)[0] : instruction;
-    const hold = /(?:先(?:讨论|聊|别执行|不执行|只看|给我建议|说一下)|只(?:讨论|聊|提供建议)|等(?:我|用户)确认(?:后|再)?(?:执行|生成|出图)?|尚未授权)/u.test(scope);
+    const creativeGoal = /(?:海报|主视觉|视觉方案|宣传(?:片|视频)|品牌(?:短片|设计)|工作流|创意方案)/u;
+    const tentative = /^(?:我想|我有个想法|想先|打算)/u.test(scope) && creativeGoal.test(scope)
+      && !/(?:现在|直接|立即|已经确认).{0,12}(?:制作|生成|执行|搭建|创建)/u.test(scope);
+    const hold = tentative || /(?:先(?:讨论|聊|别执行|不执行|只看|给我建议|说一下)|只(?:讨论|聊|提供建议)|等(?:我|用户)确认(?:后|再)?(?:执行|生成|出图)?|尚未授权)/u.test(scope);
     const noImage = /(?:不要|不需要|无需|不用|别|禁止|不得|不能|不执行|暂不|先不|不提交)(?:实际|真实|自动|直接|立即|任何|付费|图片|图像|视频|的|执行|运行|调用|触发|进行|开始|提交|[/／\s])*(?:生成|生图|出图|编辑(?:图片|图像))/u.test(scope)
-      || /只(?:创建|新建|建|搭建)(?:必要|所需)?节点/u.test(scope);
-    const clauses = scope.split(/[，,。！？!?；;\n]/u).filter(clause => (
-      !/(?:不要|不想|不需要|无需|不用|请勿|禁止|切勿|暂不|先不|不执行|别执行|等我确认)/u.test(clause)
-      && !/(?:^(?:请|帮我|我想|我想先|想|先|只|仅|\s)*(?:讨论|聊聊|解释|介绍|分析|请教|了解|讲讲)|应该|应当|如何|怎么|为什么|什么是|有什么|是否(?:支持|可行|合适)|能否说明|建议如何)/u.test(clause)
-    ));
+      || /只(?:创建|新建|建|搭建|配置)(?:必要|所需|图片|视频)?节点|(?:^|[，,。；;\n])\s*(?:只搭建[，,；;\s]*)?(?:不|先不|暂不)(?:生成|生图|出图)(?:$|[。！？!?，,；;\s]|图片|视频|图像)/u.test(scope);
+    const requestedClauses = scope.split(/[，,。！？!?；;\n]/u).filter(clause =>
+      !/(?:不要|不想|不需要|无需|不用|请勿|禁止|切勿|暂不|先不|不执行|别执行|等我确认)/u.test(clause));
+    const clauses = requestedClauses.filter(clause =>
+      !/(?:^(?:请|帮我|我想|我想先|想|先|只|仅|\s)*(?:讨论|聊聊|解释|介绍|分析|请教|了解|讲讲)|应该|应当|如何|怎么|为什么|什么是|有什么|是否(?:支持|可行|合适)|能否说明|建议如何)/u.test(clause));
     const actionable = clauses.join("，");
     const canvasWritePrompt = clauses.some(clause => /提示词/u.test(clause) && (
       /(?:写入|填入|保存到|应用到|更新到|替换到)[^，。]{0,18}(?:画布|节点)/u.test(clause)
@@ -104,9 +108,14 @@
         && !/(?:发|给|返回|贴)[^，。]{0,14}(?:聊天|看看|我看)/u.test(clause)
     ));
     const canvas = !hold && (canvasWritePrompt || clauses.some(clause =>
-      /(?:创建|新建|建|新增|添加|搭建|配置|整理|排列|移动|拖动|连接|断开|连线|删除|移除|复制|重命名|改名|修改|更新|编辑|填充|执行|运行|定位|查找|搜索|聚焦|高亮|选中|选择|复核|核对|检查).{0,22}(?:画布|节点|连线|端口|工作流|图集)|(?:画布|节点|图集).{0,18}(?:创建|移动|连接|删除|更新|修改|编辑|整理|聚焦|定位|改[成为名]|重命名|设[为置])/u.test(clause)
+      /(?:创建|新建|(?<!构)建|构建(?!了|过)|新增|添加|搭建|配置|整理|排列|移动|拖动|连接|断开|连线|删除|移除|复制|重命名|改名|修改|更新|编辑|填充|执行|运行|定位|查找|搜索|聚焦|高亮|选中|选择|复核|核对|检查|绑定).{0,22}(?:画布|节点|连线|端口|工作流|图集)|(?:画布|节点|图集).{0,18}(?:创建|移动|连接|删除|更新|修改|编辑|整理|聚焦|定位|改[成为名]|重命名|设[为置])/u.test(clause)
       && (!textDeliverable.test(clause) || /(?:在|到|入|当前|选中)[^，。]{0,10}(?:画布|节点)/u.test(clause))));
-    const workflow = !hold && (canvas && /工作流|流程/u.test(actionable)
+    const canvasRead = !hold && !canvasWritePrompt && requestedClauses.some(clause =>
+      !/如何|怎么(?:创建|添加|删除)|教程|示例/u.test(clause)
+      && /(?:审查|查看|读取|读一下|看一下|梳理|总结|盘点|列出|概览|检查|分析|查找|搜索|核对|复核).{0,22}(?:画布|节点|连线|端口|分组|工作流)|(?:画布|节点|工作流).{0,18}(?:有哪些|有几个|有什么|是什么工作流|怎么(?:连|运行)|用了什么素材|使用了什么素材|还缺(?:少)?哪些)|(?:选中|选择)了哪些节点|哪些(?:节点|步骤).{0,10}(?:没(?:有)?连接|没(?:有)?完成)/u.test(clause))
+      && clauses.every(clause =>
+        !/(?:创建|新建|搭建|构建(?!了|过)|添加|整理|移动|(?<!缺失)连接(?!关系)|断开|删除|移除|复制|改名|修改|更新|编辑|填充|执行|运行|定位|聚焦|高亮|绑定).{0,22}(?:画布|节点|连线|分组|工作流)|(?:画布|节点).{0,18}(?:改名|删除|修改|移动|整理|聚焦|定位)/u.test(clause));
+    const workflow = !canvasRead && !hold && (canvas && /工作流|流程/u.test(actionable)
       || /(?:启动|执行|运行|开始|按).{0,28}(?:专业流程|标准工作流|(?:Skill|技能).{0,12}(?:流程|工作流))|(?:调用|使用|按|按照|根据|依据).{0,45}(?:Skill|技能).{0,35}(?:策划|交付|完成.{0,10}方案)/iu.test(actionable));
     const requestsOnlyText = /(?:只(?:是|需|要)?|仅)(?:让|请|给我|想让|需要|帮我|做|\s)*(?:修改|改写|优化|润色|翻译|写|返回|输出)[^，。]{0,26}(?:提示词|文字|文本|文案|脚本)/u.test(scope);
     const imageClauses = clauses.filter(clause => (!textDeliverable.test(clause) || /(?:然后|之后|再|并)(?:帮我|用它|直接|据此|\s)*(?:生成|出图)/u.test(clause))
@@ -137,12 +146,52 @@
       /(?:生成|制作|创作|做|执行|运行|提交|配置|搭建).{0,26}(?:视频|短片|出片)|(?:h3|带货视频).{0,14}(?:生成|制作|配置|出片)/iu.test(clause));
     const skillReference = !isSkillInvocationProhibited(text)
       && /(?:参考|借鉴|借助|按|按照|使用|调用|根据|依据|结合).{0,55}(?:Skill\b|技能)/iu.test(scope);
-    const professional = !isSkillInvocationProhibited(text) && (workflow || edit && !imageUtility || generate || video);
-    return { canvas, canvasWritePrompt, workflow, edit, imageUtility, imageCutout, generate, video, professional, skillReference, noImage, hold,
+    const unsupportedCanvasOperation = !hold && requestedClauses.some(clause =>
+      /(?:创建|添加|新建|执行|搭建|帮我|请).{0,32}(?:视频剪辑|自动剪辑|(?:视频|素材|片段)?(?:自动)?汇合)(?:工具|节点)|(?:自动剪辑|自动汇合).{0,14}(?:成片|全部视频|所有片段)/u.test(clause)
+      && !/怎么|如何|是否|什么是|说明|教程|脚本/u.test(clause));
+    const posterExecution = !hold && !requestsOnlyText && clauses.some(clause =>
+      /(?:设计|制作|创作|策划).{0,20}(?:海报|活动主视觉)/u.test(clause) && !/风格|教程|示例|摄影/u.test(clause));
+    const professional = !isSkillInvocationProhibited(text) && (workflow || posterExecution || edit && !imageUtility || generate || video);
+    const execution = !unsupportedCanvasOperation && (canvas || canvasRead || professional || edit || generate || video || posterExecution);
+    const intent = hold && (creativeGoal.test(scope) || tentative) ? "creative"
+      : execution ? canvas || canvasRead ? "canvas-workflow" : "execution" : "conversation";
+    return { intent, unsupportedCanvasOperation, canvas, canvasRead: canvasRead && !(edit || generate || video), canvasWritePrompt, workflow, edit, imageUtility, imageCutout, generate, video, professional, skillReference, noImage, hold,
       textRevision: textDeliverable.test(scope),
       visual: !canvas && !professional && /图片|图像|照片|这张图|图中|图里|看图|识图|截图/u.test(scope),
-      execution: canvas || professional || edit || generate || video,
+      execution,
     };
+  }
+
+  function resolveImageReferenceScope(prompt, { mentionedIds = [], attachedIds = [], selectionIds = [], namedIds = [], requiresImage = false, allowMultiple = false } = {}) {
+    const text = String(prompt || "").replace(/```[\s\S]*?```|「[^」]*」|“[^”]*”|『[^』]*』/gu, " ");
+    const unique = values => [...new Set(values.map(String).filter(Boolean))];
+    const explicitlySelected = /(?:选中|勾选|框选|这张图|这幅图|把图中|图中人物|当前图片)/u.test(text);
+    if (/(?:纯(?:文字|文本)|文生图|不(?:用|使用|连接|加入)(?:任何)?参考|无参考图)/u.test(text)) return { nodeIds: [], question: "" };
+    const named = unique(mentionedIds.length && /(?:仅|只)(?:用|使用|引用|参考)/u.test(text)
+      ? mentionedIds : [...mentionedIds, ...namedIds]);
+    const nodeIds = named.length ? named : attachedIds.length ? unique(attachedIds)
+      : explicitlySelected && !/忽略选区|不用选中/u.test(text) ? unique(selectionIds) : [];
+    const rolesSpecified = /(?:第一|第二|第[三四五六七八九十\d]|@图片\d+).{0,24}(?:主体|产品|风格|光线|背景|构图|配色)/u.test(text)
+      && /(?:第二|第[三四五六七八九十\d]|@图片[2-9]|另一张|分别)/u.test(text);
+    const allRequested = /(?:两|三|四|五|多|全部|所有).{0,8}(?:张|图|素材).{0,14}(?:合成|融合|拼接|统一|作参考)/u.test(text);
+    if (nodeIds.length > 1 && !allowMultiple && !rolesSpecified && !allRequested) {
+      return { nodeIds: [], question: "这些图片分别用于什么？请用 @ 素材指定产品原图和风格参考，或只保留一张原图。" };
+    }
+    return { nodeIds, question: !nodeIds.length && requiresImage ? "请通过 @ 素材或上传添加本次要使用的原图。" : "" };
+  }
+
+  function automaticWorkflowMatches(id, text) {
+    switch (id) {
+      case "poster-design": return isPosterDesignRequest(text);
+      case "commercial-product-photography-10": return /商业(?:产品|商品)摄影/u.test(text) && /(?:十|10)\s*(?:种|套|组|个)|十案/u.test(text);
+      case "natural-aesthetic-product-photography": return /自然美学.{0,16}(?:产品|商品|摄影)|产品摄影.{0,16}自然美学/u.test(text);
+      case "fashion-ecommerce-ai-model-video": return /(?:服装|服饰).{0,32}(?:模特.{0,12}(?:动态|视频|展示)|AI.{0,10}模特)/iu.test(text);
+      case "h3-commerce-video": return /h3.{0,16}带货|带货.{0,16}h3/iu.test(text);
+      case "product-refinement": return /(?:产品|商品)精修/u.test(text);
+      case "ecommerce-image-set": return /电商套图/u.test(text);
+      case "social-media-pack": return /社媒多尺寸|跨平台.{0,12}(?:主视觉|海报|图片).{0,12}适配/u.test(text);
+      default: return false;
+    }
   }
 
   function getCanvasExecutionOutcome(outputs = []) {
@@ -232,8 +281,18 @@
       return { skill: selected, reason: "selected", unavailable: !selected };
     }
     if (named.length === 1) return { skill: named[0], reason: "named" };
+    if (named.length > 1 && combinationRequested) return { skill: named[0], reason: "combination_requested", combination: named };
     if (named.length > 1) return { skill: null, reason: "ambiguous", candidates: named };
     const route = classifyAgentRequest(text);
+    if (route.hold || route.unsupportedCanvasOperation || route.canvasRead) return { skill: null, reason: "general" };
+    const strong = skills.filter(skill => skill.automaticWorkflow === true && canAutoInvokeSkill(skill)
+      && automaticWorkflowMatches(skill.id, text));
+    const directProfessionalAction = /(?:开始|直接|执行|制作|策划|精修|适配|完成)/u.test(text)
+      && !/^(?:请|帮我|\s)*(?:解释|介绍|分析|比较|讨论|了解|如何|怎么|什么是|是否)/u.test(text);
+    if (strong.length && !route.textRevision && (route.execution || directProfessionalAction)) {
+      return strong.length === 1 ? { skill: strong[0], reason: "matched" }
+        : { skill: null, reason: "ambiguous", candidates: strong };
+    }
     const planningRequest = /(?:设计|策划|制作|制定|创作).{0,32}(?:产品摄影|商业摄影|海报设计|主视觉).{0,10}(?:方案|创意|策划)/u.test(text);
     if (!(route.professional && route.execution || planningRequest) || route.hold
       || (route.canvas && !route.generate && !route.edit && !route.video)
@@ -266,10 +325,14 @@
   }
 
   function canAutoInvokeSkill(skill) {
-    return skill?.enabled === true && skill.validation_status === "verified" && !skill.unresolvedDependencies?.length
+    const verifiedShippedWorkflows = ["commercial-product-photography-10", "natural-aesthetic-product-photography",
+      "fashion-ecommerce-ai-model-video", "h3-commerce-video"];
+    return skill?.enabled === true && !["needs_fix", "deprecated"].includes(skill.validation_status) && !skill.unresolvedDependencies?.length
       && !skill.unresolved_dependencies?.length
       && skill.compatibility?.status !== "缺少外部依赖"
-      && skill.execution?.exposure === "agent" && skill.execution.allowImplicitInvocation === true;
+      && (skill.automaticWorkflow === true && (verifiedShippedWorkflows.includes(skill.id) || skill.validation_status === "verified")
+        || skill.validation_status === "verified"
+        && skill.execution?.exposure === "agent" && skill.execution.allowImplicitInvocation === true);
   }
 
   function inspectSkillInvocation(lock, tool, targetId) {
@@ -358,6 +421,46 @@
       return 1;
     }
     return 1;
+  }
+
+  function inspectCanvasWorkflowGraph(nodes, connections) {
+    const connectable = nodes.filter(node => !["note", "group"].includes(node.kind));
+    const linked = new Set(connections.flatMap(edge => edge.from !== edge.to ? [String(edge.from), String(edge.to)] : []));
+    const unconnected = connectable.length > 1
+      ? connectable.map(node => String(node.id)).filter(id => !linked.has(id)) : [];
+    return { ok: unconnected.length === 0, unconnected };
+  }
+
+  function getCanvasWorkflowInputResume(conversation, reply) {
+    const task = conversation?.taskContext;
+    if (!task || task.status !== "collecting" || task.primary?.id || conversation.activeSkillId
+      || conversation.pendingWorkflow || conversation.wizardDraft) return null;
+    const original = conversation.items?.find(item => item.role === "user" && item.requestId === task.taskId);
+    const originalIntent = classifyAgentRequest(original?.text);
+    if (!originalIntent.workflow && !originalIntent.edit && !originalIntent.generate) return null;
+    const text = String(reply || "").trim();
+    const intent = classifyAgentRequest(text);
+    const materialAnswer = /@(?:图片|图像|素材)\s*\d+|(?:第一|第二|另一|这)张.{0,10}(?:原图|主体|参考|风格)/u.test(text);
+    if (!text || intent.hold || intent.canvasRead || intent.skillReference || intent.textRevision
+      || /^(?:取消|停止|算了|不用了|换个任务|新任务|另一个任务|另起|你好|谢谢|请问|什么是|为什么|怎么|如何)|[？?]\s*$/u.test(text)
+      || intent.execution && !materialAnswer && !/继续|接着|沿用|按上述|按上面/u.test(text)) return null;
+    return { taskId: task.taskId, prompt: original.text };
+  }
+
+  function getCanvasPosterIdeaConfirmation(items, reply) {
+    const text = String(reply || "").trim();
+    if (!/^(?:确认(?:海报)?方案|(?:确认|同意|就按|按刚才|按上面).{0,28}(?:制作|执行|创建|搭建))/u.test(text)
+      || /(?:暂不|先不|不要|不用|别)(?:执行|制作|生成|创建|出图)|[？?]$/u.test(text)) return "";
+    const recent = Array.isArray(items) ? items.slice(-12) : [];
+    const latestReply = recent.findLast(item => item.role === "assistant");
+    if (!latestReply || !/海报|活动主视觉/u.test(latestReply.text || "")) return "";
+    const latestUserTurns = recent.filter(item => item.role === "user").slice(-3).reverse();
+    for (const item of latestUserTurns) {
+      const route = classifyAgentRequest(item.text);
+      if (route.execution) break;
+      if (route.intent === "creative" && /海报|活动主视觉/u.test(item.text || "")) return item.text;
+    }
+    return "";
   }
 
   function summarizeCanvasBoard(board = {}, selectedIds = [], options = {}) {
@@ -608,7 +711,9 @@
 
   function shouldUseTerminalToolRun(prompt, calls = []) {
     const list = Array.isArray(calls) ? calls : [];
-    if (list.length !== 1 || !String(prompt || "").trim()) return false;
+    const text = String(prompt || "").trim().replace(/```[\s\S]*?```|「[^」]*」|“[^”]*”|『[^』]*』/gu, " ");
+    if (list.length !== 1 || !text) return false;
+    if (/(?:然后|之后|接着|再|并且).{0,24}(?:生成|抠图|超清|裁剪|扩图|重绘|创建|连接|修改|改名|整理)/u.test(text)) return false;
     return TERMINAL_TOOL_NAMES.has(String(list[0]?.name || ""));
   }
 
@@ -897,6 +1002,7 @@
     requiresApproval,
     buildApprovalPlan,
     classifyAgentRequest,
+    resolveImageReferenceScope,
     isPosterDesignRequest,
     resolveSkillInvocation,
     canAutoInvokeSkill,
@@ -917,6 +1023,9 @@
     planWorkflowArrangement,
     planCenteredRowLayout,
     summarizeCanvasBoard,
+    inspectCanvasWorkflowGraph,
+    getCanvasWorkflowInputResume,
+    getCanvasPosterIdeaConfirmation,
     shouldUseTerminalToolRun,
     getCanvasExecutionOutcome,
     isSkillInvocationProhibited,

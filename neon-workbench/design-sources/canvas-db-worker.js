@@ -1092,7 +1092,8 @@ const handlers = {
 
   exportBoardPage({ boardId, entity, cursor, limit } = {}) {
     const board = boardRow(boardId);
-    const table = entity === "connections" ? "connections" : entity === "nodes" ? "nodes" : "";
+    const agentProjection = entity === "agent-nodes";
+    const table = entity === "connections" ? "connections" : entity === "nodes" || agentProjection ? "nodes" : "";
     if (!table) throw codedError("invalid_export_entity", `Cannot export canvas entity: ${String(entity || "")}`);
     const pageLimit = Math.max(1, Math.min(1000, Math.trunc(Number(limit) || 200)));
     const afterPk = Math.max(0, Math.trunc(Number(cursor) || 0));
@@ -1103,9 +1104,16 @@ const handlers = {
        LIMIT ?
     `).all(board.pk, afterPk, pageLimit + 1);
     const page = rows.slice(0, pageLimit);
-    const hydrate = table === "nodes" ? hydrateNode : hydrateConnection;
+    const hydrate = agentProjection ? row => {
+      const node = parseJson(row.payload_json, {});
+      return {
+        id: row.external_id, kind: row.kind,
+        title: String(node.nodeTitle || node.groupTitle || node.textName || node.imageName || node.mediaName || node.text || "").trim().slice(0, 160),
+        x: Number(row.x), y: Number(row.y),
+      };
+    } : table === "nodes" ? hydrateNode : hydrateConnection;
     return {
-      entity: table,
+      entity: agentProjection ? entity : table,
       boardRevision: Number(board.revision),
       items: page.map(hydrate),
       nextCursor: rows.length > pageLimit ? String(page[page.length - 1].pk) : "",

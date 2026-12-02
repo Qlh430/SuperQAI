@@ -312,6 +312,7 @@ async function createElectronSetupUi({ BrowserWindow, ipcMain, dialog, hidden, o
     minHeight: 540,
     show: false,
     title: "设置 BenDo",
+    icon: path.join(__dirname, "icon.ico"),
     alwaysOnTop: true,
     autoHideMenuBar: true,
     backgroundColor: "#101218",

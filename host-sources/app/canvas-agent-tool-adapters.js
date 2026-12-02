@@ -24,6 +24,8 @@
       create_loop_node: (args, context) => canvasApi.createNode("loop", args, context),
       create_grid_editor_node: (args, context) => canvasApi.createNode("grid-editor", args, context),
       focus_canvas_nodes: (args, context) => canvasApi.focusNodes(args.node_ids, context),
+      query_canvas_nodes: (args, context) => canvasApi.queryNodes(args, context),
+      bind_canvas_image_history: (args, context) => canvasApi.bindImageHistory(args, context),
       organize_canvas_nodes: (args, context) => canvasApi.organizeNodes(args, context),
       crop_canvas_image: (args, context) => canvasApi.cropImage(args, context),
       upscale_canvas_image: (args, context) => canvasApi.upscaleImage(args, context),

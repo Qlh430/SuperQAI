@@ -32,9 +32,11 @@ const canvasAgentCreativeBatchLayout = "canvas-agent-creative-batch-layout"
 const canvasAgentUpscale = "canvas-agent-upscale"
 const canvasAgentCutout = "canvas-agent-cutout"
 const canvasAgentOrganize = "canvas-agent-organize"
+const canvasAgentWorkflow = "canvas-agent-workflow"
 const canvasAgentAudio = "canvas-agent-audio"
 const canvasTextResize = "canvas-text-resize"
-export const stageOnlyComponents = [...stageOnlyPresetComponents, canvasImageViewer, canvasImageHistorySync, canvasReferenceSync, canvasImageParameters, h3CommerceSubmission, canvasFileImportValidation, naturalPhotoFidelity, naturalPhotoOutput, naturalPhotoBriefStatus, imagePromptMentions, agentPromptMentions, livePromptMentionPreviews, agentWorkflowRecovery, canvasWireVideoPrompt, canvasSelectionPromptCursor, canvasPhotoReferenceFeedback, canvasAgentPoster, canvasAgentCreativeBatch, canvasAgentCreativeBatchLayout, canvasAgentUpscale, canvasAgentCutout, canvasAgentOrganize, canvasAgentAudio, canvasTextResize, canvasAgentImageThumbnails, canvasAgentComposerInteraction]
+const browserUuidCompatibility = "browser-uuid-compatibility"
+export const stageOnlyComponents = [...stageOnlyPresetComponents, canvasImageViewer, canvasImageHistorySync, canvasReferenceSync, canvasImageParameters, h3CommerceSubmission, canvasFileImportValidation, naturalPhotoFidelity, naturalPhotoOutput, naturalPhotoBriefStatus, imagePromptMentions, agentPromptMentions, livePromptMentionPreviews, agentWorkflowRecovery, canvasWireVideoPrompt, canvasSelectionPromptCursor, canvasPhotoReferenceFeedback, canvasAgentPoster, canvasAgentCreativeBatch, canvasAgentCreativeBatchLayout, canvasAgentUpscale, canvasAgentCutout, canvasAgentOrganize, canvasAgentAudio, canvasTextResize, canvasAgentImageThumbnails, canvasAgentComposerInteraction, browserUuidCompatibility]
 const modules = Object.create(null)
 stageOnlyComponents.push(canvasReferencePickerPerformance)
 stageOnlyComponents.push("canvas-text-renderer-source")
@@ -42,6 +44,8 @@ const modulePairs = names => names.map(name => [`design-sources/${name}`, name])
 const previewInventory = JSON.parse(fs.readFileSync(new URL("./design-sources/visual-preset-release.json", import.meta.url), "utf8"))
 const previewPairs = previewInventory.files.map(({ path: file }) => [`public/${file}`, file])
 stageOnlyComponents.push("visual-preview-assets")
+stageOnlyComponents.push(canvasAgentWorkflow)
+stageOnlyComponents.push("canvas-agent-decisions")
 modules["visual-preview-assets"] = previewPairs
 modules["canvas-text-renderer-source"] = modulePairs(["canvas-text-node-renderer.js"])
 modules[naturalPhotoBriefStatus] = [["../host-sources/app/canvas-agent-ui.js", "canvas-agent-ui.js"]]
@@ -149,6 +153,7 @@ modules["h3-commerce-backend"] = [
     "references/assets.md", "references/onboarding.md", "references/production.md",
     "references/prompts.md", "references/selling-copy.md", "references/workflow-contract.md",
     "scripts/validate_package.py",
+    "assets/cover.mp4", "assets/cover.png",
     "assets/workflows/h3-commerce-prefix5-2images.json",
     "assets/workflows/h3-commerce-prefix5-4images-UNTESTED.json",
     "assets/workflows/h3-commerce-prefix5-4images.json",
@@ -292,6 +297,13 @@ modules["canvas-agent-ui"] = [
   ["../host-sources/app/canvas-agent-ui.js", "canvas-agent-ui.js"],
   ["../host-sources/app/canvas-agent.css", "canvas-agent.css"],
 ]
+modules[browserUuidCompatibility] = [
+  ["design-sources/script-before-save-bridge.js", "script.js"],
+  ["../host-sources/app/canvas-agent-conversation.js", "canvas-agent-conversation.js"],
+  ["../host-sources/app/canvas-agent-ui.js", "canvas-agent-ui.js"],
+  ...modulePairs(["canvas-asset-library.js", "flora-generator-composer.js", "flora-node-tags.js"]),
+  ["dist/workbench.js", "neon-workbench.js"],
+]
 modules["canvas-agent-wizard-frontend"] = [
   ["../host-sources/app/canvas-agent-conversation.js", "canvas-agent-conversation.js"],
   ["../host-sources/app/canvas-agent-capabilities.js", "canvas-agent-capabilities.js"],
@@ -346,19 +358,25 @@ modules["release-host-sync"] = [
   ...["SKILL.md", "README.md", "references/01-product-front-back.md", "references/02-fashion-model-front.md",
     "references/03-natural-turn-video.md", "references/04-canvas-execution.md"]
     .map(file => `bundled-skills/fashion-ecommerce-ai-model-video/${file}`),
-  "desktop/portable-setup.js", "desktop/portable-setup.html",
+  "desktop/portable-setup.js", "desktop/portable-setup.html", "desktop/startup.html",
+  "desktop/portable-launcher-migration.js", "desktop/portable-launcher/BenDo.exe",
   "desktop/rollback-retention.js", "desktop/update-install.js", "desktop/updater.js",
   "desktop/runtime-retention.js", "desktop/update-helper.js", "desktop/update-files.js",
   "canvas-agent-conversation-store.js", "canvas-agent-core.js", "canvas-agent-http-api.js",
   "canvas-agent-runtime.js", "canvas-agent-conversation.js", "canvas-agent-capabilities.js", "skills/canvas-agent-core/SKILL.md",
+  "canvas-query-service.js",
   "skill-registry.js", "skill-http-api.js", "skill-import-manager.js",
-  "skills/h3-commerce-video/interaction.json", "skills/poster-design/SKILL.md",
+  ...["edit-image", "generate-image", "upscale-image", "product-refinement", "ecommerce-image-set", "social-media-pack", "rewrite"]
+    .map(id => `skills/${id}/SKILL.md`),
+  "skills/h3-commerce-video/interaction.json", "skills/h3-commerce-video/assets/cover.mp4", "skills/h3-commerce-video/assets/cover.png",
+  "skills/poster-design/SKILL.md",
   "skills/poster-design/references/creative-brief.md", "skills/poster-design/references/festival-poster.md",
   "skills/poster-design/references/poster-playbook.md",
 ].map(name => [`../host-sources/app/${name}`, name]).concat(modulePairs([
   "comfy-workflow-task-service.js", "media-generation-http-api.js",
   "h3-commerce-workflow.js", "minimax-h3-task-service.js",
   "flora-generator-composer.js",
+  "canvas-db-worker.js",
 ])).concat(
   ["SKILL.md", "agent.skill.json", "interaction.json", "references/photography-methods.md", "references/visual-method-catalog.md", "assets/cover.png"]
     .map(file => [
@@ -396,6 +414,7 @@ for (const name of [
   "references/assets.md", "references/onboarding.md", "references/production.md",
   "references/prompts.md", "references/selling-copy.md", "references/workflow-contract.md",
   "scripts/validate_package.py",
+  "assets/cover.mp4", "assets/cover.png",
   "assets/workflows/h3-commerce-prefix5-2images.json",
   "assets/workflows/h3-commerce-prefix5-4images-UNTESTED.json",
   "assets/workflows/h3-commerce-prefix5-4images.json",
@@ -473,6 +492,13 @@ modules[canvasAgentCutout] = [
     .map(name => [`../host-sources/app/${name}`, name]),
 ]
 modules[canvasAgentOrganize] = [["design-sources/script-before-save-bridge.js", "script.js"]]
+modules[canvasAgentWorkflow] = [
+  ...modules[canvasAgentOrganize],
+  ...["canvas-agent-capabilities.js", "canvas-agent-core.js", "canvas-agent-tool-adapters.js", "canvas-agent-ui.js"]
+    .map(name => [`../host-sources/app/${name}`, name]),
+]
+modules["canvas-agent-decisions"] = ["canvas-agent-core.js", "canvas-agent-ui.js"]
+  .map(name => [`../host-sources/app/${name}`, name])
 modules[canvasAgentAudio] = [...modules[canvasAgentOrganize], ...modulePairs(["canvas-audio-generator.js"])]
 modules[canvasTextResize] = [["design-sources/script-before-save-bridge.js", "script.js"]]
 modules["node-note"] = [
@@ -900,7 +926,7 @@ function updateAgentWorkflowRecovery(installed, source, target) {
   return installed
 }
 
-export async function deployComponents({ source, runtime, names, build = true, transforms = {}, verifyOnly = false, onlyFiles } = {}) {
+export async function deployComponents({ source, runtime, names, build = true, transforms = {}, verifyOnly = false, onlyFiles, preserveNativeFrontend = false } = {}) {
   if (!Array.isArray(names) || names.length === 0 || names.some(name => typeof name !== "string" || !Object.hasOwn(modules, name))) throw new Error("请选择有效的白名单组件；未知组件禁止部署。")
   if (typeof source !== "string" || typeof runtime !== "string" || !source || !runtime) throw new Error("组件部署必须提供源码目录与运行时目录。")
   source = path.resolve(source)
@@ -910,6 +936,7 @@ export async function deployComponents({ source, runtime, names, build = true, t
   checkedPath(runtime, ".", { required: true, directory: true, label: "运行时目录" })
   const components = [...new Set(names)]
   let pairs = [...new Map(components.flatMap(name => modules[name]).map(pair => [pair[1], pair])).values()]
+  if (preserveNativeFrontend) pairs = pairs.filter(([, target]) => target !== "neon-workbench.js")
   if (onlyFiles) {
     if (components.length !== 1 || components[0] !== "release-host-sync"
       || !onlyFiles.length || onlyFiles.some(file => !pairs.some(([, target]) => target === file))) {
@@ -926,7 +953,7 @@ export async function deployComponents({ source, runtime, names, build = true, t
   }
   const metadataFiles = components.length === 1 && ["release-host-sync", "skill-wizard-backend", "h3-commerce-package-backend"].includes(components[0])
     ? []
-    : ["index.html", "module-manifest.js", ...(components.some(name => ["naming", "media-naming", "workbench-frontend", "brand-display"].includes(name)) ? ["neon-workbench.html"] : [])]
+    : ["index.html", "module-manifest.js", ...(components.some(name => ["naming", "media-naming", "workbench-frontend", "brand-display", browserUuidCompatibility].includes(name)) ? ["neon-workbench.html"] : [])]
   for (const file of metadataFiles) unsharedTarget(checkedPath(runtime, file, { required: true, label: "运行时入口文件" }))
   // Validate static inputs before a build; dist/workbench.js is produced by that build.
   for (const [input, target] of pairs) {
@@ -950,7 +977,34 @@ export async function deployComponents({ source, runtime, names, build = true, t
     const from = inputPath(source, input, { required: true, label: "组件源文件" })
     const to = unsharedTarget(checkedPath(runtime, target, { label: "组件目标文件" }))
     let contents = fs.readFileSync(from)
-    if (components.includes(canvasAgentComposerInteraction)) {
+    if (preserveNativeFrontend && target === "canvas-agent-ui.js") {
+      const installed = fs.readFileSync(to, "utf8")
+      contents = Buffer.from(installed
+        .replace(/\x60agent_item_\$\{Date\.now\(\)\}_\$\{Math\.random\(\)\.toString\(36\)\.slice\(2, 9\)\}\x60/g, "window.createId()")
+        .replace(/\x60canvas_agent_\$\{Date\.now\(\)\}_\$\{Math\.random\(\)\.toString\(36\)\.slice\(2, 8\)\}\x60/g, '\x60canvas_agent_${window.createId()}\x60'))
+    } else if (preserveNativeFrontend && target === "canvas-asset-library.js") {
+      contents = Buffer.from(fs.readFileSync(to, "utf8").replace(/^    const uploadId = crypto\.randomUUID \? [^\r\n]+;$/m,
+        "    const uploadId = window.createId();"))
+    } else if (preserveNativeFrontend && target === "flora-generator-composer.js") {
+      contents = Buffer.from(fs.readFileSync(to, "utf8").replace("root.crypto.randomUUID()", "root.createId()"))
+    } else if (components.includes(browserUuidCompatibility) && target === "script.js") {
+      const installed = fs.readFileSync(to, "utf8")
+      const original = contents.toString("utf8")
+      const eol = installed.includes("\r\n") ? "\r\n" : "\n"
+      const sections = ["createId", "getOnlineClientId", "uploadImageFileInChunks", "uploadMediaFileInChunks"]
+        .map(functionPattern)
+      const bundle = ["canvas-script-production.js", "canvas-asset-entry.js"]
+        .map(file => "\n" + fs.readFileSync(checkedPath(source, `design-sources/${file}`, { required: true }), "utf8")).join("")
+      let updated = installed
+      while (updated.endsWith(bundle + bundle)) updated = updated.slice(0, -bundle.length)
+      for (const section of sections) {
+        const replacement = readSection(original, section).replace(/\r?\n/g, eol)
+        const previous = readSection(updated, section)
+        if (!previous) throw new Error("画布 ID 兼容函数在固定 Stage 中不存在，已停止同步。")
+        updated = updated.replace(previous, () => replacement)
+      }
+      contents = Buffer.from(updated)
+    } else if (components.includes(canvasAgentComposerInteraction)) {
       const installed = fs.readFileSync(to, "utf8")
       const original = contents.toString("utf8")
       const eol = installed.includes("\r\n") ? "\r\n" : "\n"
@@ -1171,6 +1225,7 @@ export async function deployComponents({ source, runtime, names, build = true, t
       }
     }
     if (input === "design-sources/script-before-save-bridge.js" && target === "script.js"
+      && !components.includes(browserUuidCompatibility)
       && !components.includes(canvasReferencePickerPerformance)
       && !components.includes(canvasAgentCreativeBatchLayout)
       && !components.includes(canvasReferenceSync) && !components.includes(imagePromptMentions) && !components.includes(agentPromptMentions)
@@ -1205,6 +1260,25 @@ export async function deployComponents({ source, runtime, names, build = true, t
         const section = functionPattern("beginCanvasNodeResize")
         contents = Buffer.from(installed.replace(readSection(installed, section),
           () => readSection(contents.toString("utf8"), section).replace(/\r?\n/g, eol)))
+      } else if (components.includes(canvasAgentWorkflow)) {
+        const installed = fs.readFileSync(to, "utf8")
+        const original = contents.toString("utf8")
+        const eol = installed.includes("\r\n") ? "\r\n" : "\n"
+        let updated = installed
+        const workflowFunctions = ["createAgentCanvasNode", "focusAgentCanvasNodes", "connectAgentCanvasNodes",
+          "queryAgentCanvasNodes", "bindAgentCanvasImageHistory"]
+        const workflowAdapters = ["queryNodes", "queryPersistedNodes", "bindImageHistory"]
+        for (const [name, isFunction] of [...workflowFunctions.map(name => [name, true]),
+          ...workflowAdapters.map(name => [name, false])]) {
+          const section = isFunction ? functionPattern(name) : new RegExp(`^  ${name}: [^\\r\\n]+,$`, "gm")
+          const replacement = readSection(original, section).replace(/\r?\n/g, eol)
+          if (updated.match(section)) updated = updated.replace(readSection(updated, section), () => replacement)
+          else {
+            const anchor = readSection(updated, isFunction ? functionPattern("organizeAgentCanvasNodes") : /^  organizeNodes: [^\r\n]+,$/gm)
+            updated = updated.replace(anchor, () => replacement + eol + anchor)
+          }
+        }
+        contents = Buffer.from(updated)
       } else if (components.includes(canvasAgentOrganize)) {
         const installed = fs.readFileSync(to, "utf8")
         const original = contents.toString("utf8")
@@ -1374,6 +1448,33 @@ export async function deployComponents({ source, runtime, names, build = true, t
   if (!plan.size) return { components, changed: [], backupDir: null, restartRequired: false }
   if (verifyOnly) return { components, changed: [...plan.keys()], backupDir: null, restartRequired: false }
 
+  const backupDir = writeDeploymentPlan(runtime, backupRoot, components, plan)
+  const backend = new Set(["background-removal-service.js", "comfyui-client.js", "minimax-h3-workflow.js", "minimax-h3-task-service.js", "provider-protocol-engine.js", "provider-http-api.js", "ace-step-task-service.cjs", "asset-library-service.js", "resource-http-api.js", "curated-asset-service.js", "server-components/composition.js", "workflows/ace-step-music.json", "provider-protocol-engine.js", "chat-http-api.js", "canvas-feature-registry.js", "canvas-agent-capabilities.js", "canvas-agent-tool-adapters.js", "canvas-agent-runtime.js", "canvas-agent-conversation.js", "canvas-agent-skill-contract.js", "canvas-agent-http-api.js", "skill-registry.js", "skills/canvas-agent-core/SKILL.md", "core/canvas-node-registry.js", "desktop/startup.html"])
+  backend.add("comfy-workflow-task-service.js")
+  backend.add("media-generation-http-api.js")
+  for (const name of components.filter(name => name.endsWith('-backend'))) {
+    for (const file of componentTargets([name])) backend.add(file)
+  }
+  return { components, changed: [...plan.keys()], backupDir, restartRequired: [...plan.keys()].some(file => backend.has(file) || file.startsWith('desktop/')) }
+}
+
+export function syncVerifiedDesktopFrontend({ source, runtime, stage, files, verifyOnly }) {
+  const plan = new Map()
+  for (const file of files) {
+    const from = checkedPath(stage, file.path, { required: true })
+    const contents = fs.readFileSync(from)
+    if (hash(contents) !== file.sha256) throw new Error(`固定工作台文件在核验后改变：${file.path}`)
+    const to = unsharedTarget(checkedPath(runtime, file.path))
+    const previous = fs.existsSync(to) ? fs.readFileSync(to) : null
+    if (!previous?.equals(contents)) plan.set(file.path, { to, contents, previous })
+  }
+  const backupRoot = path.resolve(source, "..", ".design", "deploy-backups")
+  noLinks(backupRoot)
+  const backupDir = !verifyOnly && plan.size ? writeDeploymentPlan(runtime, backupRoot, ["verified-desktop-frontend"], plan) : null
+  return { changed: [...plan.keys()], backupDir, restartRequired: Boolean(backupDir) }
+}
+
+function writeDeploymentPlan(runtime, backupRoot, components, plan) {
   let stamp = new Date().toISOString().replaceAll(":", "-").replaceAll(".", "-")
   let backupDir = path.join(backupRoot, `${stamp}-components`)
   for (let suffix = 1; fs.existsSync(backupDir); suffix++) backupDir = path.join(backupRoot, `${stamp}-${suffix}-components`)
@@ -1407,11 +1508,5 @@ export async function deployComponents({ source, runtime, names, build = true, t
     const message = failures.length ? `部分文件恢复失败：${failures.join("；")}。备份：${backupDir}` : "已从备份回滚全部运行时改动。"
     throw new Error(`组件部署失败，${message} 原因：${error.message}`, { cause: error })
   }
-  const backend = new Set(["background-removal-service.js", "comfyui-client.js", "minimax-h3-workflow.js", "minimax-h3-task-service.js", "provider-protocol-engine.js", "provider-http-api.js", "ace-step-task-service.cjs", "asset-library-service.js", "resource-http-api.js", "curated-asset-service.js", "server-components/composition.js", "workflows/ace-step-music.json", "provider-protocol-engine.js", "chat-http-api.js", "canvas-feature-registry.js", "canvas-agent-capabilities.js", "canvas-agent-tool-adapters.js", "canvas-agent-runtime.js", "canvas-agent-conversation.js", "canvas-agent-skill-contract.js", "canvas-agent-http-api.js", "skill-registry.js", "skills/canvas-agent-core/SKILL.md", "core/canvas-node-registry.js", "desktop/startup.html"])
-  backend.add("comfy-workflow-task-service.js")
-  backend.add("media-generation-http-api.js")
-  for (const name of components.filter(name => name.endsWith('-backend'))) {
-    for (const file of componentTargets([name])) backend.add(file)
-  }
-  return { components, changed: [...plan.keys()], backupDir, restartRequired: [...plan.keys()].some(file => backend.has(file) || file.startsWith('desktop/')) }
+  return backupDir
 }

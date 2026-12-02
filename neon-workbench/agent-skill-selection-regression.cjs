@@ -74,8 +74,8 @@ async function main() {
       if (url.pathname === "/api/canvas-agent/turn") {
         const selected = resolveCanvasAgentSkillContext(body, catalog);
         turns.push({ mode: body.skill_mode, id: body.skill_id, runtime: selected.activeSkill?.id });
-        return route.fulfill({ json: { response_id: "qa-turn-" + turns.length, message: "验收回复",
-          tool_calls: [], auto_skill_id: second, auto_skill_label: "验收自动匹配" } });
+        return route.fulfill({ json: { response_id: "qa-turn-" + turns.length,
+          message: turns.length === 1 ? "验收回复" : "验收普通问候回复", tool_calls: [] } });
       }
       if (url.pathname === "/api/auth/session") {
         return route.fulfill({ json: { authenticated: true, user: { id: "qa-picker", username: "qa-picker", role: "superadmin" } } });
@@ -225,9 +225,9 @@ async function main() {
     await book.click();
     await page.locator("#canvasAgentPrompt").fill("你好，请简单回复。");
     await page.locator("#canvasAgentSend").click();
-    await page.waitForFunction(() => document.querySelector("#canvasAgentMessages").textContent.includes("验收自动匹配"));
-    assert.equal(turns[1].mode, "auto");
-    assert.equal(turns[1].id, "");
+    await page.waitForFunction(() => document.querySelector("#canvasAgentMessages").textContent.includes("验收普通问候回复"));
+    assert.deepEqual(turns[1], { mode: "auto", id: "", runtime: undefined });
+    assert.equal(await page.getByText(/已匹配专业流程/).count(), 0);
     await showPicker();
     await check("");
     assert.deepEqual(errors, []);

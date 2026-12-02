@@ -189,6 +189,8 @@ async function run() {
     assert.equal(await entries.locator("button").count(), 5);
     if (process.env.BENDO_PREVIEW_RESOURCES_ONLY === "1") {
       const inventory = require("./design-sources/visual-preset-release.json");
+      const evidenceDir = process.env.BENDO_PREVIEW_EVIDENCE_DIR;
+      if (evidenceDir) fs.mkdirSync(evidenceDir, { recursive: true });
       for (const category of presetCategories) {
         await entries.locator(`[data-preset-entry="${category.id}"]`).click();
         const panel = page.locator(".flora-visual-presets-picker:popover-open");
@@ -200,6 +202,7 @@ async function run() {
             return image.naturalWidth > 0;
           }));
         }
+        if (evidenceDir) await panel.screenshot({ path: path.join(evidenceDir, `preset-${category.id}.png`) });
         await panel.locator('[data-preset-action="save"]').click();
       }
       const results = await page.evaluate(async files => {

@@ -38,6 +38,30 @@ test("画布只读查找只允许查询，明确的后续修改仍能调用写�
   assert.ok(write.includes("update_node"));
 });
 
+test("询问画布已经构建的工作流只提供查询工具", () => {
+  const prompt = "请完整检查当前画布，理解全部节点、分组、连接关系、素材及各节点的内容。请告诉我这张画布目前构建了什么工作流，哪些部分已经完成，哪些部分存在孤立节点、缺失连接或内容不完整的问题。暂时不要修改画布。";
+  const skills = CanvasAgentRuntime.loadCanvasSkills(path.join(__dirname, "../host-sources/app/skills"));
+  const tools = CanvasAgentRuntime.buildProviderTurnRequest({ prompt }, { skills }).tools;
+  assert.deepEqual(tools.map(tool => tool.function.name), ["query_canvas_nodes"]);
+  assert.equal(CanvasAgentCore.classifyAgentRequest("建一个节点").execution, true);
+  assert.equal(CanvasAgentCore.classifyAgentRequest("查看现有节点，再构建一套工作流").workflow, true);
+});
+
+test("资料回复续接原画布任务，独立请求保持独立", () => {
+  const prompt = "请创建产品宣传视频工作流，只搭建，不生成。";
+  const conversation = {
+    taskContext: { taskId: "workflow-task", status: "collecting", primary: { id: "" } },
+    items: [{ role: "user", requestId: "workflow-task", text: prompt }],
+  };
+  const resume = CanvasAgentCore.getCanvasWorkflowInputResume;
+  assert.deepEqual(resume(conversation, "产品是深青色随行杯，投放电商短视频。"), { taskId: "workflow-task", prompt });
+  assert.equal(CanvasAgentCore.classifyAgentRequest(prompt).noImage, true);
+  for (const unrelated of ["我只是让修改提示词。", "请检查当前画布", "请创建另一个图片节点", "换个任务", "这款可以吗？"]) {
+    assert.equal(resume(conversation, unrelated), null, unrelated);
+  }
+  assert.equal(resume({ ...conversation, activeSkillId: photoId }, "深青色随行杯。"), null);
+});
+
 test("抠图意图提供本地抠图工具，图片分析和教程保持只读", () => {
   const skills = CanvasAgentRuntime.loadCanvasSkills(path.join(__dirname, "../host-sources/app/skills"));
   const canvas = { selected_node_ids: ["image-a"], nodes: [{ id: "image-a", kind: "image", has_image: true }] };
@@ -209,6 +233,94 @@ test("符合专业需求的部分验证 Skill 只推荐，通用请求仍走基�
   }
 });
 
+test("阶段五区分创意讨论、普通文本、执行与画布工作流", () => {
+  for (const [prompt, expected] of [
+    ["我想设计一张海报", "creative"],
+    ["我想做一个产品宣传片", "creative"],
+    ["帮我写一篇产品推广文案", "conversation"],
+    ["现在制作一张春节海报", "execution"],
+    ["根据现有产品图搭建电商图片工作流，只配置节点", "canvas-workflow"],
+  ]) assert.equal(CanvasAgentCore.classifyAgentRequest(prompt).intent, expected, prompt);
+  assert.equal(CanvasAgentCore.classifyAgentRequest("帮我创建视频剪辑节点和自动汇合节点").unsupportedCanvasOperation, true);
+  assert.equal(CanvasAgentCore.classifyAgentRequest("写一份剪辑脚本和镜头交接说明").unsupportedCanvasOperation, false);
+  const discussion = [
+    { role: "user", text: "我想设计一张海报" },
+    { role: "assistant", text: "海报准备投放在哪里？" },
+    { role: "user", text: "线下门店陈列" },
+    { role: "assistant", text: "海报采用 4:5 竖版与暖色光线，可以确认后制作。" },
+  ];
+  assert.equal(CanvasAgentCore.getCanvasPosterIdeaConfirmation(discussion, "确认海报方案"), discussion[0].text);
+  assert.equal(CanvasAgentCore.getCanvasPosterIdeaConfirmation(discussion, "确认海报方案，但先不制作"), "");
+});
+
+test("素材范围忽略普通选区和模型追加，保留明确引用的顺序", () => {
+  const choose = CanvasAgentCore.resolveImageReferenceScope;
+  assert.deepEqual(choose("纯文字生成图片", { attachedIds: ["a"], selectionIds: ["b"] }).nodeIds, []);
+  assert.deepEqual(choose("生成一张白杯图片", { selectionIds: ["a"] }).nodeIds, []);
+  assert.deepEqual(choose("仅用 @图片1 精修产品", { mentionedIds: ["a"], attachedIds: ["a", "b"] }).nodeIds, ["a"]);
+  assert.deepEqual(choose("把选中的图片改成黑白", { selectionIds: ["a"] }).nodeIds, ["a"]);
+  assert.ok(choose("给商品换背景", { attachedIds: ["a", "b"] }).question);
+  assert.deepEqual(choose("以第一张为产品主体、第二张参考光线", { attachedIds: ["b", "a"] }).nodeIds, ["b", "a"]);
+});
+
+test("HTTP 使用本轮参考范围修正模型给纯文字或单图任务追加的素材", async () => {
+  const api = createCanvasAgentHttpApi({
+    CanvasAgentConversation, conversationStore: { get() {} }, normalizeBoardId: String,
+    CanvasAgentRuntime, skillRegistry: { loadAgentCatalog: () => ({ business: [] }) },
+    agentModelSettings: { getRoute: () => ({ candidateOrder: [], autoFallback: false }) },
+    ensureReferencedResource: async () => ({ id: "board-a" }),
+    resourceAccess: { async assertRead() {}, async assertWrite() {} },
+    maxSessions: 8, sessionTtlMs: 60000,
+    readJson: async req => req.body,
+    sendJson: (res, status, body) => Object.assign(res, { status, body }),
+    canvasAgentProviderBridge: { async runTurn({ tools }) {
+      assert.ok(tools.some(tool => tool.function.name === "create_image_node"));
+      assert.ok(!tools.some(tool => tool.function.name === "run_canvas_node"));
+      return { selection: {}, turn: { response_id: "response-scope", tool_calls: [{
+        call_id: "create-scope", name: "create_image_node",
+        arguments: { prompt: "白瓷杯，柔光。", reference_node_ids: ["neighbor", "product-image"] },
+      }] } };
+    } },
+  });
+  for (const [index, scope] of [[], ["product-image"]].entries()) {
+    const request = Object.assign(new EventEmitter(), {
+      method: "POST", headers: {}, url: "/api/canvas-agent/turn", auth: { user: { id: "owner" } },
+      body: { run_id: `scope-${index}`, board_id: "board-a", step: 0,
+        prompt: "只创建图片节点，不生成图片。",
+        canvas: { agent_image_reference_scope: scope } },
+    });
+    const response = new EventEmitter();
+    await api.handle(request, response);
+    assert.equal(response.status, 200, JSON.stringify(response.body));
+    assert.deepEqual(response.body.tool_calls[0].arguments.reference_node_ids, scope);
+  }
+});
+
+test("同一官方匹配证据不自动启动闲聊、模糊创意或禁用 Skill", () => {
+  const skill = { id: "commercial-product-photography-10", label: "商业产品摄影 · 十种创意方案",
+    enabled: true, automaticWorkflow: true };
+  const fit = "请为这款白杯制作十种商业产品摄影创意，并搭建工作流";
+  assert.equal(CanvasAgentCore.resolveSkillInvocation([skill], { prompt: fit }).reason, "matched");
+  assert.equal(CanvasAgentCore.resolveSkillInvocation([{ ...skill, enabled: false }], { prompt: fit }).skill, null);
+  assert.equal(CanvasAgentCore.resolveSkillInvocation([skill], { prompt: "我想做一套商业产品摄影十种创意方案" }).skill, null);
+  assert.equal(CanvasAgentCore.resolveSkillInvocation([skill], { prompt: "请解释如何制作商业产品摄影十种创意方案" }).skill, null);
+});
+
+test("未完整验证的海报 Skill 保留手动调用，已确认的主视觉工作流可使用通用工具", () => {
+  const skill = { id: "poster-design", label: "海报设计", enabled: true,
+    automaticWorkflow: true, validation_status: "partial" };
+  assert.equal(CanvasAgentCore.canAutoInvokeSkill(skill), false);
+  assert.equal(CanvasAgentCore.canAutoInvokeSkill({ ...skill, validation_status: "verified" }), true);
+  assert.equal(CanvasAgentCore.resolveSkillInvocation([skill], { selectedId: skill.id, prompt: "制作海报" }).skill, skill);
+  const skills = CanvasAgentRuntime.loadCanvasSkills(path.join(__dirname, "../host-sources/app/skills"));
+  const names = CanvasAgentRuntime.buildProviderTurnRequest({
+    prompt: "制作已确认的海报，在画布搭建工作流并保存节点。不提交生成。",
+  }, { skills: { ...skills, business: [] } }).tools.map(tool => tool.function.name);
+  assert.ok(names.includes("create_image_node"));
+  assert.ok(names.includes("create_text_node"));
+  assert.ok(!names.includes("run_canvas_node"));
+});
+
 test("HTTP 保持主 Skill 并只接受绑定本轮的跨 Skill 授权", async () => {
   const [photo, poster] = [photoId, "poster-design"].map(id => ({
     id, name: id, enabled: true, instructions: `专业资料 ${id}`,
@@ -320,7 +432,7 @@ for (const prompt of readOnlyCases) {
     }, { skills: exampleSkills });
     assert.deepEqual(built.tools, []);
     assert.doesNotMatch(built.system, /当前业务 Skill/);
-    assert.match(built.system, /完整.{0,12}提示词/);
+    assert.match(built.system, /完整.{0,12}(?:提示词|可确认的方案)/);
   });
 }
 

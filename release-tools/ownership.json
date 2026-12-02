@@ -14040,6 +14040,36 @@
       "origin": "current-runtime-source-promoted"
     },
     {
+      "path": "desktop/portable-launcher-migration.js",
+      "owner": "desktop-updater",
+      "recipe": "copy",
+      "inputs": [
+        {
+          "path": "host-sources/app/desktop/portable-launcher-migration.js",
+          "size": 4970,
+          "sha256": "322e72600782e27ed14b1d35e15593a431c1afcbe3aaa8fdd1bdef1002b72f16"
+        }
+      ],
+      "size": 4970,
+      "sha256": "322e72600782e27ed14b1d35e15593a431c1afcbe3aaa8fdd1bdef1002b72f16",
+      "origin": "current-source-added"
+    },
+    {
+      "path": "desktop/portable-launcher/BenDo.exe",
+      "owner": "desktop-updater",
+      "recipe": "copy",
+      "inputs": [
+        {
+          "path": "host-sources/app/desktop/portable-launcher/BenDo.exe",
+          "size": 25088,
+          "sha256": "9b5eceb8bc39adba127744494a7f495ab82246e615444e52f77665b9ee4914d4"
+        }
+      ],
+      "size": 25088,
+      "sha256": "9b5eceb8bc39adba127744494a7f495ab82246e615444e52f77665b9ee4914d4",
+      "origin": "current-source-added"
+    },
+    {
       "path": "desktop/migrate-data-cli.js",
       "owner": "os-shell",
       "recipe": "copy",
@@ -25547,6 +25577,36 @@
       ],
       "size": 302,
       "sha256": "45a70cd35fee6db0afa3c682f8f67f17795be6659813d559015f460dddd30ed4",
+      "origin": "current-source-added"
+    },
+    {
+      "path": "skills/h3-commerce-video/assets/cover.mp4",
+      "owner": "h3-commerce-video",
+      "recipe": "copy",
+      "inputs": [
+        {
+          "path": "host-sources/app/skills/h3-commerce-video/assets/cover.mp4",
+          "size": 10241382,
+          "sha256": "3a6f0a85ba9cadd764749e2c414907e7a29e16b42b1a0735630f6d791228a7b6"
+        }
+      ],
+      "size": 10241382,
+      "sha256": "3a6f0a85ba9cadd764749e2c414907e7a29e16b42b1a0735630f6d791228a7b6",
+      "origin": "current-source-added"
+    },
+    {
+      "path": "skills/h3-commerce-video/assets/cover.png",
+      "owner": "h3-commerce-video",
+      "recipe": "copy",
+      "inputs": [
+        {
+          "path": "host-sources/app/skills/h3-commerce-video/assets/cover.png",
+          "size": 259826,
+          "sha256": "e0be9783331005c0552f372513c4ad605ff3b33a473aee3274cd54989b3624e3"
+        }
+      ],
+      "size": 259826,
+      "sha256": "e0be9783331005c0552f372513c4ad605ff3b33a473aee3274cd54989b3624e3",
       "origin": "current-source-added"
     },
     {

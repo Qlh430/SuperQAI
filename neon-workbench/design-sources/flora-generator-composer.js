@@ -1113,7 +1113,7 @@
         }) || !connected;
         const chip = createChip({ ...image, ...(!part ? { requiresConnection: true } : {}), ...(ownsConnection ? { ownsConnection: true } : {}) },
           state.node.dataset.photoFidelity && image.type === "image" ? "@图1" : `@${referencePickerKindLabel(image.type)}1`);
-        chip.dataset.insertion = root.crypto.randomUUID();
+        chip.dataset.insertion = root.createId();
         // One native edit transaction preserves the editor's undo/redo history.
         if (!document.execCommand("insertHTML", false, chip.outerHTML + "&#8203;")) {
           throw new Error("无法在当前光标位置插入素材。");

@@ -12,7 +12,7 @@ export const frontendGroups = [
     'node-video', 'node-audio', 'node-text', 'node-note', 'node-script', 'node-upload'],
 ]
 const entries = ['index.html', 'module-manifest.js', 'neon-workbench.html']
-export const frontendFiles = new Set([...entries, ...componentTargets(frontendGroups)])
+export const frontendFiles = new Set([...entries, ...componentTargets([...frontendGroups, 'browser-uuid-compatibility'])])
 
 export function dailyComponents(value = 'workbench-frontend') {
   if (stageOnlyComponents.includes(value)) return [value]

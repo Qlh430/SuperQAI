@@ -10,7 +10,12 @@ const sandbox = {
 };
 sandbox.globalThis = sandbox;
 vm.runInNewContext(source, sandbox, { filename: 'canvas-agent-core.js' });
-const { summarizeCanvasBoard } = sandbox.module.exports;
+const { summarizeCanvasBoard, inspectCanvasWorkflowGraph } = sandbox.module.exports;
+const workflowNodes = [{ id: "brief", kind: "text" }, { id: "image", kind: "image" }, { id: "video", kind: "video-api" }];
+assert.deepEqual(Array.from(inspectCanvasWorkflowGraph(workflowNodes, [{ from: "brief", to: "image" }]).unconnected), ["video"]);
+assert.equal(inspectCanvasWorkflowGraph(workflowNodes, [
+  { from: "brief", to: "image" }, { from: "image", to: "video" },
+]).ok, true);
 const board = {
   id: 'board-1', title: 'Agent context fixture',
   nodes: [

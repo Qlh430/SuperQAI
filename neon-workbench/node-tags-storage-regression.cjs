@@ -35,6 +35,10 @@ const { createCanvasRepository } = require(path.join(runtime, 'canvas-repository
     await repo.close(); repo = createCanvasRepository({ dbPath, workerPath: path.join(temp, 'canvas-db-worker.js') }); await repo.ready();
     assert.deepEqual((await repo.getBoardMeta('tags-test')).labelDefinitions, defs, '重启后保留标签库');
     assert.equal((await repo.exportBoardPage({ boardId: 'tags-test', entity: 'nodes' })).items[0].nodeLabelId, 'scene');
+    const agentPage = await repo.exportBoardPage({ boardId: 'tags-test', entity: 'agent-nodes', limit: 1 });
+    assert.equal(agentPage.entity, 'agent-nodes');
+    assert.deepEqual(agentPage.items, [{ id: 'a', kind: 'text', title: '示例', x: 0, y: 0 }]);
+    assert.equal(agentPage.boardRevision, (await repo.getBoardMeta('tags-test')).revision);
     meta = await repo.getBoardMeta('tags-test');
     await assert.rejects(repo.applyOperations({ boardId: 'tags-test', baseRevision: meta.revision, operations: [{ operationId: 'invalid', type: 'board.patch', after: { labelDefinitions: [{ id: 'bad', name: '', color: 'red' }] } }] }), /标签/);
     assert.deepEqual((await repo.getBoardMeta('tags-test')).labelDefinitions, defs, '无效数据回滚');

@@ -1,8 +1,9 @@
 (function initCanvasAgentConversation(root, factory) {
-  const api = factory();
+  const commonJS = typeof module === "object" && module.exports && typeof require === "function";
+  const api = factory(commonJS ? require("node:crypto").randomUUID : () => root.createId());
   if (typeof module === "object" && module.exports) module.exports = api;
   if (root) root.CanvasAgentConversation = api;
-})(typeof globalThis !== "undefined" ? globalThis : this, function createCanvasAgentConversationApi() {
+})(typeof globalThis !== "undefined" ? globalThis : this, function createCanvasAgentConversationApi(makeConversationId) {
   const MAX_ITEMS = 200;
   const MAX_TRANSCRIPT_ITEMS = 24;
   const MAX_ITEM_TEXT_LENGTH = 12000;
@@ -1004,11 +1005,6 @@
   function normalizeDate(value) {
     const timestamp = Date.parse(String(value || ""));
     return Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : new Date().toISOString();
-  }
-
-  function makeConversationId() {
-    if (typeof crypto === "object" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
-    return `agent_item_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
   }
 
   // Keep the versioned photography brief in the existing analysis string so

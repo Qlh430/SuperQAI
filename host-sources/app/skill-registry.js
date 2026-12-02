@@ -485,8 +485,16 @@ function createSkillRegistry(options = {}) {
       const published = readPersonalManifest("instance", "public").packages[skill.id];
       if (published?.scope === "public" && published.publishedPresentation) return published.publishedPresentation;
     }
-    return { displayName: "", categories: [], summary: "", capabilities: "", inputs: "", outputs: "", coverId: "",
-      media: skillMedia(skill).map((item, index) => ({ ...item, id: `package-${index}`, title: "" })) };
+    const media = skillMedia(skill).map((item, index) => ({ ...item, id: `package-${index}`, title: "" }));
+    if (skill.id === "h3-commerce-video" && skill.origin === ORIGIN_SYSTEM) {
+      const video = media.find(item => item.path === "assets/cover.mp4");
+      const posterIndex = media.findIndex(item => item.path === "assets/cover.png");
+      if (video && posterIndex !== -1) {
+        const [poster] = media.splice(posterIndex, 1);
+        video.posterUrl = poster.path;
+      }
+    }
+    return { displayName: "", categories: [], summary: "", capabilities: "", inputs: "", outputs: "", coverId: "", media };
   }
   function displayFields(skill, userId) {
     const presentation = skillPresentation(skill, userId);
@@ -716,13 +724,32 @@ function createSkillRegistry(options = {}) {
     const personalStore = owner ? readPersonalStore(owner) : null;
     const manifest = owner ? readPersonalManifest(owner) : null;
     const publicManifest = owner ? readPersonalManifest(owner, "public") : null;
+    const supportedWorkflows = new Set([
+      "poster-design", "commercial-product-photography-10", "natural-aesthetic-product-photography",
+      "fashion-ecommerce-ai-model-video", "h3-commerce-video", "product-refinement", "ecommerce-image-set", "social-media-pack",
+    ]);
+    let shippedWorkflows;
+    function matchesShippedWorkflow(skill) {
+      if (!supportedWorkflows.has(skill.id) || !skill.validationFingerprint) return false;
+      if ([resolvedSystemDir, resolvedBundledCustomDir].some(directory =>
+        directory && path.dirname(skill.directory) === directory)) return true;
+      // Installed copies retain their configured priority. Only an identical
+      // definition inherits the automatic entry point of a shipped workflow.
+      shippedWorkflows ||= parseSkillSources([
+        { directory: resolvedSystemDir, origin: ORIGIN_SYSTEM },
+        ...(resolvedBundledCustomDir ? [{ directory: resolvedBundledCustomDir, origin: ORIGIN_CUSTOM }] : []),
+      ]).business;
+      const shipped = shippedWorkflows.find(candidate => candidate.id === skill.id);
+      return Boolean(shipped && skillDefinitionFingerprint(shipped) === skill.validationFingerprint);
+    }
     const business = catalog.business
       .filter((skill) => enabled.has(skill.id))
       .filter((skill) => skill.scope !== "personal" || Boolean(manifest?.packages[skill.id]))
       .map((skill) => {
         const install = skill.scope === "personal" ? manifest?.packages[skill.id] : publicManifest?.packages[skill.id];
         skill = withValidation({ ...skill, install }, skill.scope === "personal" ? personalStore : store, true);
-        skill = { ...skill, canvas: { ...skill.canvas, label: displayFields(skill, owner || "instance").label } };
+        skill = { ...skill, automaticWorkflow: matchesShippedWorkflow(skill),
+          canvas: { ...skill.canvas, label: displayFields(skill, owner || "instance").label } };
         if (skill.scope === "personal") return { ...skill, install: { ...(manifest?.packages[skill.id] || {}) } };
         if (skill.origin === ORIGIN_CUSTOM && publicManifest?.packages[skill.id]) {
           return { ...skill, install: { ...publicManifest.packages[skill.id] } };

@@ -21,6 +21,67 @@ const coreSkill = runtime.parseSkillDocument(
   fs.readFileSync(path.join(__dirname, "../host-sources/app/skills/canvas-agent-core/SKILL.md"), "utf8"),
   "canvas-agent-core/SKILL.md",
 );
+const noProfessionalSkills = { core: coreSkill, business: [] };
+const maintainedCatalog = runtime.loadCanvasSkills(path.join(__dirname, "../host-sources/app/skills"));
+const basicTextRequests = ["你好", "改写这句话：这款水杯可以重复使用。", "分析这段文案的说服力：轻装出门。", "为随行杯写一条宣传文案。"];
+for (const prompt of basicTextRequests) {
+  assert.deepEqual(runtime.buildResponsesRequest({ prompt }, { skills: maintainedCatalog }).tools, [], prompt);
+}
+
+for (const [id, requiredTools, obsolete] of [
+  ["edit-image", ["create_image_node", "set_reference_order", "run_canvas_node"], /generate_image_to_gallery/],
+  ["generate-image", ["create_image_node", "run_canvas_node"], /generate_image_to_gallery|gallery_node_id/],
+  ["upscale-image", ["upscale_canvas_image", "create_comfy_node", "run_canvas_node"]],
+  ["product-refinement", ["create_image_node", "run_canvas_node"], /创建.*图集/],
+  ["ecommerce-image-set", ["create_image_node", "group_nodes", "run_canvas_node"], /创建.*图集/],
+  ["social-media-pack", ["create_image_node", "group_nodes", "run_canvas_node"], /创建.*图集/],
+  ["rewrite", ["create_text_node", "connect_nodes"]],
+]) {
+  const skill = maintainedCatalog.business.find(item => item.id === id);
+  assert.ok(skill, `${id} remains available by ID`);
+  const context = runtime.resolveCanvasAgentSkillContext({
+    prompt: id === "rewrite" ? "请改写画布上的文字，创建文字节点并连接原稿。"
+      : id === "upscale-image" ? "把这张图片放大到 4K" : "请生成图片并交付结果。",
+    skill_id: id,
+    active_skill_id: id,
+    skill_mode: "manual",
+  }, maintainedCatalog);
+  assert.equal(context.activeSkill?.id, id);
+  for (const name of requiredTools) {
+    const capability = capabilities.getCapabilityByToolName(name);
+    assert.ok(context.capabilityIds.includes(capability?.id), `${id} must expose ${name}`);
+  }
+  if (obsolete) assert.doesNotMatch(skill.instructions, obsolete, id);
+}
+
+assert.deepEqual(coreSkill.canvas.capabilities.filter(id => capabilities.GENERAL_CAPABILITY_IDS.includes(id)), [],
+  "通用工具由 Tool Registry 提供，不在核心 Skill 中重复枚举");
+const readOnlyBoardRequest = runtime.buildResponsesRequest({
+  prompt: "请审查整个画布，告诉我有哪些分组、素材和连线。",
+}, { skills: noProfessionalSkills });
+assert.deepEqual(readOnlyBoardRequest.tools.map(tool => tool.name), ["query_canvas_nodes"]);
+for (const prompt of ["当前画布是什么工作流？", "当前工作流怎么运行？", "哪些节点没有连接？", "这个视频生成节点使用了什么素材？"]) {
+  assert.deepEqual(runtime.buildResponsesRequest({ prompt }, { skills: noProfessionalSkills }).tools.map(tool => tool.name),
+    ["query_canvas_nodes"], prompt);
+}
+assert.equal(capabilities.getCapability("canvas.node.query").tool.annotations.readOnlyHint, true);
+const generalWorkflowRequest = runtime.buildResponsesRequest({
+  prompt: "搭建一个从产品素材到图片再到视频的画布工作流，只搭建，不生成。",
+}, { skills: noProfessionalSkills });
+const workflowTools = generalWorkflowRequest.tools.map(tool => tool.name);
+for (const name of [
+  "query_canvas_nodes", "create_text_node", "create_image_node", "create_video_node",
+  "update_node", "connect_nodes", "focus_canvas_nodes", "organize_canvas_nodes",
+]) {
+  assert.ok(workflowTools.includes(name), `${name} should be available without a professional Skill`);
+}
+assert.ok(!workflowTools.includes("run_canvas_node"));
+const emptyCoreToolDeclaration = { core: { ...coreSkill, canvas: { ...coreSkill.canvas, capabilities: [] } }, business: [] };
+assert.ok(runtime.buildResponsesRequest({
+  prompt: "创建一个文字节点，连接到图片生成节点。",
+}, { skills: emptyCoreToolDeclaration }).tools.some(tool => tool.name === "connect_nodes"),
+"通用工具注册不应依赖核心 Skill 文档声明");
+assert.deepEqual(runtime.buildResponsesRequest({ prompt: "你好" }, { skills: noProfessionalSkills }).tools, []);
 assert.equal(coreSkill.canvas.core, true);
 assert.equal(coreSkill.metadata.prompt_optimizer_protocol, "canvas-prompt-optimizer/v1");
 function listSkillDocuments(directory) {
@@ -404,7 +465,7 @@ const nodeOnlyIds = runtime.selectAdaptiveCapabilityIds({ prompt: nodeOnlyPrompt
 assert.equal(runtime.isCanvasNodeOnlyPrompt(nodeOnlyPrompt), true);
 assert.deepEqual(
   nodeOnlyIds,
-  ["node.text.create", "node.image.create", "node.update", "node.move", "node.arrange", "node.connect", "canvas.node.focus"],
+  ["node.text.create", "node.image.create", "node.update", "node.move", "node.arrange", "node.connect", "canvas.node.focus", "canvas.node.query"],
 );
 assert.equal(nodeOnlyIds.includes("node.run"), false);
 assert.equal(nodeOnlyIds.includes("image.generate-to-gallery"), false);
@@ -433,6 +494,7 @@ assert.deepEqual(preparedToolNames, [
   "arrange_nodes",
   "connect_nodes",
   "focus_canvas_nodes",
+  "query_canvas_nodes",
 ]);
 console.log("PASS: node-only multi-step prompt exposes text/image/update/layout tools and no paid generation tools");
 assert.equal(prepared.params.parallel_tool_calls, true, "ordinary tasks can propose independent tool calls together");

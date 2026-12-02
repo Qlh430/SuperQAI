@@ -180,7 +180,7 @@
     }
     function choose(label) {
       if (busy) return;
-      isNew = !label; draftId = label?.id || `tag-${root.crypto.randomUUID()}`;
+      isNew = !label; draftId = label?.id || `tag-${root.createId()}`;
       draft = label ? { ...label } : { id: draftId, name: '', color: rules.presets[8] };
       nameInput.value = draft.name; hexInput.value = draft.color; remove.hidden = isNew;
       submit.textContent = isNew && manager?.assignNew ? '保存并添加到节点' : '保存';

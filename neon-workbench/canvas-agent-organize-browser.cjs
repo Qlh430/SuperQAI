@@ -59,9 +59,11 @@ async function run() {
       if (pathname === `/api/canvas/boards/${boardId}/export-page`) {
         const url = new URL(request.url());
         const entity = url.searchParams.get("entity");
-        const records = entity === "nodes" ? [...saved.values()] : [...edges.values()];
+        const records = entity === "agent-nodes" ? [...saved.values()].map(node => ({
+          id: node.id, kind: node.kind, title: node.nodeTitle || node.text || "", x: node.x, y: node.y,
+        })) : entity === "nodes" ? [...saved.values()] : [...edges.values()];
         const start = Number(url.searchParams.get("cursor") || 0);
-        const items = records.slice(start, start + 100);
+        const items = records.slice(start, start + (entity === "agent-nodes" ? Number(url.searchParams.get("limit")) : 100));
         return route.fulfill({ json: { entity, boardRevision: revision, items,
           nextCursor: start + items.length < records.length ? String(start + items.length) : "" } });
       }
@@ -102,16 +104,18 @@ async function run() {
         contentType: "application/javascript", body: fs.readFileSync(path.join(__dirname, "design-sources/canvas-audio-generator.js")),
       }));
     }
-    if (process.env.AGENT_QUERY_SOURCE === "1") {
+    if (process.env.AGENT_QUERY_SOURCE === "1" || process.env.AGENT_BOARD_READ === "1") {
       for (const file of ["canvas-agent-capabilities.js", "canvas-agent-core.js", "canvas-agent-tool-adapters.js"]) {
         await page.route(`**/${file}*`, route => route.fulfill({
           contentType: "application/javascript", body: fs.readFileSync(path.join(__dirname, "../host-sources/app", file)),
         }));
       }
-      const { compileGeneratorComposer } = require("./visual-presets-build.cjs");
-      await page.route("**/flora-generator-composer.js*", route => route.fulfill({
-        contentType: "application/javascript", body: compileGeneratorComposer(__dirname),
-      }));
+      if (process.env.AGENT_QUERY_SOURCE === "1") {
+        const { compileGeneratorComposer } = require("./visual-presets-build.cjs");
+        await page.route("**/flora-generator-composer.js*", route => route.fulfill({
+          contentType: "application/javascript", body: compileGeneratorComposer(__dirname),
+        }));
+      }
     }
     await page.addInitScript(() => {
       window.NeonCanvasPerformanceFlags = { representationManager: false, detailHydration: false, detailCulling: false };
@@ -161,6 +165,53 @@ async function run() {
         call,
       };
     }, boardId);
+    if (process.env.AGENT_COLD_REFERENCE === "1") {
+      const sourceId = "qa-cold-reference";
+      saved.set(sourceId, {
+        id: sourceId, kind: "text", x: 32000, y: 20000, width: 400, height: 110, text: "离屏产品描述",
+      });
+      assert.equal(await page.evaluate(id => Boolean(getCanvasNodeModel(id)), sourceId), false);
+      const video = await page.evaluate(id => qaOrganize.call("create_video_node", {
+        engine: "api", title: "继承离屏描述", model: null, resolution: null,
+        prompt: "静态展示产品", aspect_ratio: "9:16", duration: null,
+        reference_node_ids: [id], x: null, y: null,
+      }), sourceId);
+      assert.equal(video.ok, true, JSON.stringify(video));
+      assert.equal(video.persisted, true);
+      assert.ok([...edges.values()].some(edge => edge.from === sourceId && edge.to === video.node_id));
+      const coldTarget = "qa-cold-target";
+      saved.set(coldTarget, {
+        id: coldTarget, kind: "text", x: 33000, y: 20500, width: 400, height: 110, text: "待连接",
+      });
+      const wire = await page.evaluate(args => qaOrganize.call("connect_nodes", args), {
+        from_id: sourceId, to_id: coldTarget, to_port: "input",
+      });
+      assert.equal(wire.ok, true, JSON.stringify(wire));
+      assert.ok([...edges.values()].some(edge => edge.from === sourceId && edge.to === coldTarget));
+      const coldFocus = "qa-cold-focus";
+      saved.set(coldFocus, {
+        id: coldFocus, kind: "text", x: 34000, y: 20500, width: 400, height: 110, text: "待定位",
+      });
+      const focus = await page.evaluate(id => qaOrganize.call("focus_canvas_nodes", { node_ids: [id] }), coldFocus);
+      assert.equal(focus.ok, true, JSON.stringify(focus));
+      const resumedEdge = { from_id: coldTarget, to_id: video.node_id, to_port: "input" };
+      const edgesBeforeFailure = edges.size;
+      rejectSave = true;
+      const failed = await page.evaluate(args => qaOrganize.call("connect_nodes", args), resumedEdge);
+      assert.equal(failed.ok, false, JSON.stringify(failed));
+      assert.equal(failed.persisted, false);
+      assert.equal(edges.size, edgesBeforeFailure);
+      assert.ok(saved.has(video.node_id));
+      rejectSave = false;
+      const resumed = await page.evaluate(args => qaOrganize.call("connect_nodes", args), resumedEdge);
+      assert.equal(resumed.persisted, true, JSON.stringify(resumed));
+      assert.equal(edges.size, edgesBeforeFailure + 1);
+      assert.equal([...edges.values()].filter(edge => edge.from === coldTarget && edge.to === video.node_id).length, 1);
+      assert.deepEqual(errors, []);
+      console.log(JSON.stringify({ offscreenTools: "passed", injectedSaveFailure: failed.code,
+        priorNodesAndEdgesPreserved: true, retryPersisted: true, duplicateEdges: 0 }));
+      return;
+    }
     const beforeEmpty = currentRequestCount;
     const empty = await page.evaluate(() => qaOrganize.run([], "auto"));
     assert.equal(empty.ok, false, JSON.stringify(empty));
@@ -176,11 +227,11 @@ async function run() {
         { id: "head", kind: "image", prompt: "新提示词", src: "/output/qa-current.png" }],
       untrusted_url: "https://example.invalid/private-image?token=never-send",
     };
-    if (process.env.AGENT_QUERY_SOURCE === "1") {
+    if (process.env.AGENT_QUERY_SOURCE === "1" || process.env.AGENT_BOARD_READ === "1") {
       saved.set(imageId, coldImage);
       const beforeRead = currentRequestCount;
       const result = await page.evaluate(() => qaOrganize.call("query_canvas_nodes", {
-        node_ids: [], name: "产品历史", kind: "image", selected_only: false, details: true, offset: 0,
+        node_ids: [], name: "产品历史", kind: "image", details: true, cursor: null, connection_offset: 0,
       }));
       assert.equal(result.ok, true, JSON.stringify(result));
       assert.deepEqual(result.nodes.map(node => node.id), [imageId]);
@@ -190,6 +241,19 @@ async function run() {
       assert.equal(await page.evaluate(id => Boolean(getCanvasNodeModel(id) || getCanvasNode(id)), imageId), false);
       assert.equal(currentRequestCount, beforeRead);
       saved.delete(imageId);
+      for (let index = 0; index < 21; index += 1) {
+        const id = `qa-review-${index}`;
+        saved.set(id, { id, kind: "text", x: 30000 + index, y: 30000, text: `离屏审查${index}` });
+      }
+      const args = { node_ids: [], name: null, kind: "text", details: false, cursor: null, connection_offset: 0 };
+      const first = await page.evaluate(input => qaOrganize.call("query_canvas_nodes", input), args);
+      assert.equal(first.nodes.length, 20);
+      assert.ok(first.next_cursor);
+      const second = await page.evaluate(input => qaOrganize.call("query_canvas_nodes", input), { ...args, cursor: first.next_cursor });
+      assert.deepEqual(second.nodes.map(node => node.id), ["qa-review-20"]);
+      assert.equal(second.next_cursor, null);
+      assert.equal(currentRequestCount, beforeRead);
+      for (let index = 0; index < 21; index += 1) saved.delete(`qa-review-${index}`);
     }
 
     await page.evaluate(() => qaOrganize.seed());
@@ -258,6 +322,73 @@ async function run() {
     const moved = await page.evaluate(id => qaOrganize.call("move_nodes", { node_ids: [id], delta_x: 60, delta_y: 15 }), coldId);
     assert.equal(moved.ok, true, JSON.stringify(moved));
     assert.deepEqual(point(coldId), { x: 32060, y: 20015 });
+    if (process.env.AGENT_BOARD_READ === "1") {
+      saved.set(imageId, coldImage);
+      const text = await page.evaluate(() => qaOrganize.call("create_text_node", {
+        content: "独立画布任务的产品描述", title: "产品描述", x: null, y: null,
+      }));
+      assert.equal(text.ok, true, JSON.stringify(text));
+      assert.equal(text.persisted, true);
+      const generator = await page.evaluate(() => qaOrganize.call("create_image_node", {
+        title: "产品图片生成", prompt: "根据上游产品描述设计产品图", reference_node_ids: [],
+      }));
+      assert.equal(generator.ok, true, JSON.stringify(generator));
+      assert.equal(generator.persisted, true);
+      const wire = await page.evaluate(({ from_id, to_id }) => qaOrganize.call("connect_nodes", {
+        from_id, to_id, to_port: "input",
+      }), { from_id: text.node_id, to_id: generator.node_id });
+      assert.equal(wire.ok, true, JSON.stringify(wire));
+      assert.ok([...edges.values()].some(edge => edge.from === text.node_id && edge.to === generator.node_id));
+      const video = await page.evaluate(imageId => qaOrganize.call("create_video_node", {
+        engine: "api", title: "产品短视频", model: null, resolution: null, prompt: "保持产品一致，镜头缓慢推进",
+        aspect_ratio: "16:9", duration: null, reference_node_ids: [imageId], x: null, y: null,
+      }), generator.node_id);
+      assert.equal(video.ok, true, JSON.stringify(video));
+      assert.equal(video.persisted, true);
+      assert.ok([...edges.values()].some(edge => edge.from === generator.node_id && edge.to === video.node_id));
+      const bound = await page.evaluate(args => qaOrganize.call("bind_canvas_image_history", args), {
+        node_id: generator.node_id, source_node_id: imageId, history_id: "older",
+      });
+      assert.equal(bound.ok, true, JSON.stringify(bound));
+      assert.equal(saved.get(generator.node_id).promptMentions[0].resultId, "older");
+      assert.equal(saved.get(imageId).currentGenerationId, "head");
+      for (let index = 0; index < 205; index += 1) {
+        edges.set(`qa-high-degree-${String(index).padStart(3, "0")}`, {
+          id: `qa-high-degree-${String(index).padStart(3, "0")}`, from: imageId, to: `qa-out-${index}`,
+        });
+      }
+      const connectionPages = [];
+      let connectionOffset = 0;
+      do {
+        const result = await page.evaluate(({ id, offset }) => qaOrganize.call("query_canvas_nodes", {
+          node_ids: [id], name: null, kind: null, details: true, cursor: null, connection_offset: offset,
+        }), { id: imageId, offset: connectionOffset });
+        assert.equal(result.ok, true, JSON.stringify(result));
+        assert.equal(result.total_connection_count, 205);
+        connectionPages.push(...result.connections.map(edge => edge.from === imageId ? edge.to : edge.from));
+        connectionOffset = result.next_connection_offset ?? 0;
+        if (result.next_connection_offset === null) break;
+      } while (connectionOffset > 0);
+      assert.equal(connectionPages.length, 205);
+      assert.equal(new Set(connectionPages).size, 205);
+      assert.deepEqual(connectionPages, Array.from({ length: 205 }, (_, index) => `qa-out-${index}`));
+      for (let index = 0; index < 205; index += 1) edges.delete(`qa-high-degree-${String(index).padStart(3, "0")}`);
+      const readUi = () => page.evaluate(() => ({
+        x: canvasState.x, y: canvasState.y, scale: canvasState.scale,
+        selection: [...canvasState.selectedIds], materialStrip: document.querySelector("#canvasAgentMaterials")?.innerHTML || "",
+      }));
+      const beforeAudit = await readUi();
+      const audited = await page.evaluate(id => qaOrganize.call("query_canvas_nodes", {
+        node_ids: [id], name: null, kind: null, details: true, cursor: null, connection_offset: 0,
+      }), generator.node_id);
+      assert.equal(audited.ok, true, JSON.stringify(audited));
+      assert.ok(audited.connections.some(edge => edge.from === text.node_id && edge.to === generator.node_id));
+      assert.deepEqual(await readUi(), beforeAudit);
+      assert.equal(audioRequests.length, 0);
+      assert.deepEqual(errors, []);
+      console.log("33200 隔离浏览器通过离屏与跨页读取、545 节点整理、节点创建及连线回读、历史原图固定引用");
+      return;
+    }
     if (process.env.AGENT_REFERENCE === "1") {
       const sources = [initial.ids[0], initial.ids[1]];
       const target = await page.evaluate(reference_node_ids => qaOrganize.call("create_image_node", {
@@ -392,7 +523,7 @@ async function run() {
     const partial = await page.evaluate(() => qaOrganize.run([], "column"));
     forceConflictAt = 0;
     assert.equal(partial.ok, false, JSON.stringify(partial));
-    assert.equal(partial.persisted, false);
+    assert.equal(partial.persisted, false, JSON.stringify(partial));
     assert.equal(partial.code, "canvas_revision_conflict");
     assert.equal(partial.confirmed_count, 500);
     assert.equal(conflictRequests, 2);

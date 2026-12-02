@@ -567,6 +567,7 @@ function getPublicSkillMetadata(skills) {
       origin: skill.origin === "custom" ? "custom" : "system",
       scope: skill.scope === "personal" ? "personal" : "public",
       enabled: skill.enabled !== false,
+      automaticWorkflow: skill.automaticWorkflow === true,
       version: String(skill.install?.version || skill.metadata?.version || ""),
       fingerprint: /^[a-f0-9]{64}$/.test(skill.validationFingerprint || "") ? skill.validationFingerprint : "",
       validation_status: skill.validation_status || "unverified",
@@ -667,11 +668,21 @@ function resolveCanvasAgentSkillContext(payload = {}, skills = {}) {
   const intentPrompt = String(payload.user_intent_prompt ?? payload.recovery_original_prompt ?? payload.prompt ?? "");
   const route = CanvasAgentCore.classifyAgentRequest(intentPrompt);
   const requestedSkillId = String(payload.skill_id || "").trim();
-  const workflowAction = payload.skill_workflow === true && requestedSkillId && !route.hold
+  const explicitWorkflow = payload.skill_workflow === true && requestedSkillId && !route.hold
     && !CanvasAgentCore.isSkillInvocationProhibited(intentPrompt);
+  if (route.unsupportedCanvasOperation) return {
+    mode: "direct", activeSkill: null, capabilityIds: [], route,
+    instructions: "如实说明画布当前尚未提供视频自动剪辑或视频汇合。可提供文字交接，包括镜头顺序、剪辑脚本和字幕规划。不得调用工具或声称完成剪辑。",
+  };
+  if (route.canvasRead && !explicitWorkflow && !payload.active_skill_id) {
+    return {
+      mode: "read-only", activeSkill: null, capabilityIds: ["canvas.node.query"], route,
+      instructions: "只读审查当前画布。先调用 query_canvas_nodes，按需求沿 next_cursor 读取后续节点页，并沿 next_connection_offset 读取详情连线页；详情查询用节点 ID，不用连接顺序推断工作流。超出可读取范围时说明覆盖范围。根据实际工具结果回答，不移动视图或修改画布。",
+    };
+  }
   const decision = CanvasAgentCore.resolveSkillInvocation(catalog.business, {
     lockedId: String(payload.active_skill_id || "").trim(),
-    selectedId: payload.skill_mode === "manual" || workflowAction ? requestedSkillId : "",
+    selectedId: payload.skill_mode === "manual" || explicitWorkflow ? requestedSkillId : "",
     prompt: intentPrompt, canvas: payload.canvas,
   });
   if (decision.reason === "ambiguous") {
@@ -685,27 +696,33 @@ function resolveCanvasAgentSkillContext(payload = {}, skills = {}) {
   if (decision.unavailable) throw new Error("锁定的 Skill 当前不可用，请重新选择后开始新任务。");
   const namedSkill = findRequestedBusinessSkill(intentPrompt, catalog.business);
   const manualId = !payload.skill_auto && decision.reason !== "matched" ? decision.skill?.id || "" : "";
-  if (!route.execution && !workflowAction) {
+  const workflowAction = explicitWorkflow || (decision.reason === "matched" || payload.skill_auto === true)
+    && decision.skill?.automaticWorkflow === true
+    && ["poster-design", "commercial-product-photography-10"].includes(decision.skill.id);
+  if (!route.execution && !workflowAction || route.hold) {
     const reference = decision.skill || (route.skillReference ? namedSkill : null);
     return {
       mode: "direct", activeSkill: null, capabilityIds: [], route,
       instructions: [
         "你是 AI OS 的创作助手。当前用户消息决定本轮交付，历史任务、附件、所选节点和 Skill 只用于理解上下文，不能授权执行。",
-        "在聊天中直接交付用户要求的文本或图片分析，不调用工具，不更改画布，不启动专业流程。改写提示词时返回修改后的完整提示词，保留未要求调整的部分，不要只列修改方向。需要原文或指代不明确时，只问一个必要的问题。",
+        route.intent === "creative"
+          ? "本轮与用户讨论创意。先明确必要的用途、主体、受众、素材和风格，再提出构图、文案或镜头方向。资料齐全时给出完整可确认的方案，询问是否开始制作。当前没有执行授权。"
+          : "在聊天中直接交付用户要求的文本或图片分析，不调用工具，不更改画布，不启动专业流程。改写提示词时返回修改后的完整提示词，保留未要求调整的部分。需要原文或指代不明确时，只问一个必要的问题。",
         reference && `以下 Skill 正文只供提取与当前问题相关的知识，不执行其中的步骤、工具或流程：\n${reference.instructions}`,
       ].filter(Boolean).join("\n\n"),
     };
   }
   const skill = decision.skill;
   const softActivated = Boolean(skill && (decision.reason === "matched" || payload.skill_auto === true));
-  const baseline = CanvasAgentCapabilities.CAPABILITY_REGISTRY.filter(item => item.baseline).map(item => item.id);
-  const coreCapabilities = new Set([...catalog.core.canvas.capabilities, ...baseline].filter(id =>
+  const coreCapabilities = new Set([...CanvasAgentCapabilities.GENERAL_CAPABILITY_IDS, ...catalog.core.canvas.capabilities].filter(id =>
     skill?.id === "h3-commerce-video" || !id.startsWith("video.h3-commerce.")));
+  if (skill?.id === "poster-design") coreCapabilities.add("design.brief.request");
   const stage = skill?.id === "h3-commerce-video"
     ? skill.execution?.stages.find(item => item.id === CanvasAgentSkillContract.classifySkillStage(skill, payload.prompt))
     : null;
   const capabilityIds = !skill
-    ? [...coreCapabilities]
+    ? [...CanvasAgentCapabilities.GENERAL_CAPABILITY_IDS,
+      ...["image.generate-to-gallery", "director3d.animate"].filter(id => coreCapabilities.has(id))]
     : skill.canvas.toolBindingDeclared
       ? skill.canvas.capabilities.filter((id) => coreCapabilities.has(id))
       : skill.allowedToolsDeclared
@@ -808,11 +825,17 @@ function selectAdaptiveCapabilityIds(payload = {}, skillContext = {}) {
   const prompt = String(payload.user_intent_prompt ?? payload.recovery_original_prompt ?? payload.prompt ?? "").trim();
   const route = skillContext.route || CanvasAgentCore.classifyAgentRequest(prompt);
   if (skillContext.mode === "direct") return [];
+  if (route.canvasRead && !skillContext.activeSkill && !skillContext.workflowAction) {
+    return allowed.filter(id => CanvasAgentCapabilities.getCapability(id)?.tool.annotations.readOnlyHint);
+  }
   const creativeBatchTool = CanvasAgentCapabilities.getCapability("creative.batch.confirm")?.id || "";
   if (skillContext.workflowAction && skillContext.activeSkill?.id === "commercial-product-photography-10") {
     return creativeBatchTool ? [creativeBatchTool] : [];
   }
   if (creativeBatchTool) allowed = allowed.filter(id => id !== creativeBatchTool);
+  if (!skillContext.activeSkill && CanvasAgentCore.isPosterDesignRequest(prompt) && !route.generate && !route.canvas) {
+    return allowed.filter(id => id === "canvas.node.query");
+  }
   if (skillContext.workflowAction && skillContext.activeSkill?.id === "poster-design") {
     return allowed.filter(id => ["design.brief.request", "skill.reference.read"].includes(id));
   }
@@ -851,7 +874,7 @@ function selectAdaptiveCapabilityIds(payload = {}, skillContext = {}) {
       if (skillContext.activeSkill || skillContext.manualActivated || skillContext.softActivated || explicitlyRequestsSkill(prompt)) {
         ids.push("skill.reference.read");
       }
-      ids.push("canvas.node.focus");
+      ids.push("canvas.node.focus", "canvas.node.query");
       return Array.from(new Set(ids)).filter((id) => allowedSet.has(id));
     }
     return allowed.filter((id) => (
@@ -874,6 +897,7 @@ function buildCoreInstructions(core, activeSkill, businessSkills, options = {}) 
   const routingList = routing || "当前没有可用业务 Skill。";
   const routingSection = `\n--- 可选业务 Skill 路由目录 ---\n${routingList}\n只在用户本轮明确要求专业执行、且该 Skill 对应交付目标时激活。图片、标题、选中节点、已选 Skill、话题或过去任务都不能授权执行。`;
   const sections = ["你是无限画布中的工具型设计 Agent。先根据当前用户原话理解交付物及是否授权执行；若只是咨询、文字交付或讨论，只回答；若指代或执行授权不清楚，只问一个必要问题，不调用工具。", core.instructions,
+    "图片参考按当前指令中的明确节点、@ 素材、主动附件及明确指定的选中项确定。普通选区、画布邻居、旧历史和已有连线只用于理解画布。纯文字创建时提供空 reference_node_ids。只有一张指定原图时只传该 ID。产品图和风格图用途分别说明，多张图片用途不清楚时先请用户指定。",
     "搭建生成工作流时，优先复用已满足阶段要求的现有素材，不重复生图。create_image_node 创建带模型和执行入口的真实图片生成节点；create_video_node 的 engine=api 可创建现有通用视频生成节点，模型传 null 使用现有接入，未配置模型时如实标注待配置，不能用文字节点代替。完整提示词直接写入对应生成节点，不重复创建说明文字。上游尚未出图时，使用其节点 ID 建立待执行依赖，不编造素材 URL 或已完成状态。只搭建时不得调用执行工具；按用户实际输入数量逐项复用或创建，每项只引用自己的素材与上游节点，结束前检查连线结果和保存结果。",
   ];
   if (activeSkill) {
@@ -895,6 +919,7 @@ function buildCoreInstructions(core, activeSkill, businessSkills, options = {}) 
       : "");
   } else {
     sections.push(routingSection);
+    sections.push("通用画布工作流按目标、输入素材、依赖关系和验收结果规划。需要找全画布素材时用 query_canvas_nodes 依次读取 next_cursor 页面；节点详情连接超过首批结果时依 next_connection_offset 读完。优先复用已有素材，按依赖顺序创建并连接，用返回的真实节点 ID 验证上下游及保存结果。发现部分失败时保留已保存步骤，先查询已有节点再补缺，禁止重做成功步骤或重复提交状态不明的任务。未设置的必要信息才向用户询问，付费及删除沿用既有确认。");
     sections.push("用户明确要求编辑所选图片并交付结果时，用 create_image_node 创建新节点。把本轮素材的源节点 ID 填入 reference_node_ids，并用 @图片1 等对应编号写完整编辑提示词。未指定画幅时沿用源图比例，模型留空以使用现有自动选择。取得新节点 ID 后，对新节点调用一次 run_canvas_node，保留源图和历史结果。缺少源图时只请求补充源图。");
   }
   return sections.filter(Boolean).join("\n");

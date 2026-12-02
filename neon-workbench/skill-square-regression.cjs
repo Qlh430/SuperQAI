@@ -343,3 +343,35 @@ test("案例视频复用真实 Range 文件响应，未授权账户不能读取�
   const invalid = await fetch(url, { headers: { "x-test-user": "alice", Range: "bytes=999-" } });
   assert.equal(invalid.status, 416);
 });
+
+test("bundled H3 video is the cover and its poster is served from the Skill package", async t => {
+  const { root } = fixture(t);
+  const registry = createSkillRegistry({
+    dataDir: path.join(root, "fresh-data"),
+    systemDir: path.resolve(__dirname, "../host-sources/app/skills"),
+  });
+  const card = registry.listLibrary("alice").find(skill => skill.id === "h3-commerce-video");
+  assert.equal(card.coverMedia.path, "assets/cover.mp4");
+  assert.equal(card.coverMedia.posterUrl, "assets/cover.png");
+  const detail = registry.getDetail(card.id, "alice", "public");
+  assert.equal(detail.coverId, card.coverMedia.id);
+  assert.equal(detail.media.length, 1);
+  let served;
+  const api = createSkillHttpApi({
+    skillRegistry: registry, skillImportManager: { preview() {} },
+    agentModelSettings: { get() {} }, canvasAgentRuntime: { getPublicSkillMetadata() {} },
+    requireAuth: async req => req.auth,
+    requireSuperAdmin: async () => null, readJson: async () => ({}),
+    sendJson: (res, status, body) => { res.status = status; res.body = body; },
+    servePresentationMedia: async (_req, _res, media, thumbnail) => { served = { ...media, thumbnail }; },
+  });
+  const url = "/api/skills/media?skill_id=h3-commerce-video&scope=public&media_id=" + detail.coverId;
+  const req = { method: "GET", headers: {}, auth: { user: { id: "alice" } } };
+  await api.handle({ ...req, url }, {});
+  assert.equal(served.contentType, "video/mp4");
+  assert.match(served.filePath, /[\\/]assets[\\/]cover\.mp4$/);
+  await api.handle({ ...req, url: url + "&poster=1&thumbnail=1" }, {});
+  assert.equal(served.contentType, "image/png");
+  assert.equal(served.thumbnail, true);
+  assert.match(served.filePath, /[\\/]assets[\\/]cover\.png$/);
+});

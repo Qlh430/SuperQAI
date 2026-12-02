@@ -1296,7 +1296,7 @@
     const current = getCanvasAgentSessionConversation(boardId, conversationId);
     if (!boardId || !current) return;
     const conversation = CanvasAgentConversation.appendItems(current, [{
-      id: item.id || `agent_item_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`,
+      id: item.id || window.createId(),
       role: item.role,
       text: item.text,
       status: item.status || "completed",
@@ -1319,9 +1319,7 @@
   async function updateCanvasAgentConversationItem(itemId, changes, conversationId = state.conversation?.conversationId) {
     const boardId = state.activeBoardId;
     const current = getCanvasAgentSessionConversation(boardId, conversationId);
-    if (!current) return false;
-    const found = current.items.some(item => item.id === itemId);
-    if (!found) return false;
+    if (!current || !current.items.some(item => item.id === itemId)) return false;
     const updated = CanvasAgentConversation.normalize({
       ...current,
       items: current.items.map(item => item.id === itemId ? { ...item, ...changes } : item),
@@ -1417,6 +1415,10 @@
       const savedItems = saved.items.map(item => {
         const submitted = submittedItems.get(item.id);
         const local = latestItems.get(item.id);
+        if (item.role === "tool" && submitted?.status === "failed" && local?.status === "completed"
+          && local.text === "已自动纠正" && item.status === submitted.status && item.text === submitted.text) {
+          return { ...item, status: local.status, text: local.text };
+        }
         if (item.toolName === "request_design_brief" && submitted && local
           && local.executionStatus !== submitted.executionStatus) {
           return { ...item, executionStatus: local.executionStatus };
@@ -2037,7 +2039,7 @@
       const materials = skill.id === "h3-commerce-video"
         ? prefillCanvasAgentH3Images(config, values, [], candidates) : { values, sourceNodeIds: slotted ? [] : sourceNodeIds };
       if (!await updateCanvasAgentWizard({
-        taskId: window.crypto?.randomUUID?.() || `task-${Date.now()}`,
+        taskId: window.createId(),
         skillId: skill.id, step: config.steps.indexOf(CanvasAgentConversation.getInteractionSteps(config, values)[0]), status: "collecting",
         ...materials, parameters: {}, error: "",
       })) return;
@@ -2128,7 +2130,7 @@
         const batch = candidates.slice(offset, offset + 3);
         const images = await collectCanvasAgentVisionImages([], null, null, undefined, batch);
         if (!stillCurrent()) return;
-        const id = crypto.randomUUID();
+        const id = window.createId();
         const response = await fetch(TURN_API_URL, {
           method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json" },
           signal: AbortSignal.timeout(20000),
@@ -2318,7 +2320,7 @@
   }
 
   async function requestCanvasAgentPhotoText(boardId, prompt, { materials = [], signal, intake } = {}) {
-    const id = crypto.randomUUID();
+    const id = window.createId();
     const canvas = {};
     const visionImages = materials.length
       ? await collectCanvasAgentVisionImages([], null, null, undefined, materials) : [];
@@ -2440,7 +2442,7 @@
     const photo = skill.id === NATURAL_PHOTO_SKILL_ID;
     const h3 = skill.id === "h3-commerce-video";
     try {
-      let result = { text: "{}", id: crypto.randomUUID(), model: "" };
+      let result = { text: "{}", id: window.createId(), model: "" };
       let materials = [];
       let extraImageMatches = [];
       let fingerprint = "";
@@ -2610,7 +2612,7 @@
       const message = error.name === "TimeoutError" ? "任务理解超时，已有需求和素材已保留。" : error.message;
       await updateCanvasAgentWizard({ values: { ...state.conversation.wizardDraft.values, intake_state: "failed" },
         error: message }, conversationId);
-      recordCanvasAgentSkillEvent({ eventId: `intake-error:${crypto.randomUUID()}`, taskId: draft.taskId, skillId: skill.id,
+      recordCanvasAgentSkillEvent({ eventId: `intake-error:${window.createId()}`, taskId: draft.taskId, skillId: skill.id,
         type: "error", name: "skill_intake", reason: message, status: "failed", at: new Date().toISOString(),
       }, state.conversation);
       setCanvasAgentStatus(message, "warn");
@@ -2714,7 +2716,7 @@
     } catch (error) {
       request.status = "error";
       request.error = error.name === "TimeoutError" ? "摄影推荐请求超时。" : error.message;
-      if (stillCurrent()) recordCanvasAgentSkillEvent({ eventId: "photo-advice-error:" + crypto.randomUUID(),
+      if (stillCurrent()) recordCanvasAgentSkillEvent({ eventId: "photo-advice-error:" + window.createId(),
         taskId: draft.taskId, skillId: draft.skillId, type: "error", name: "photo_direction_recommendation",
         code: error.name === "TimeoutError" ? "timeout" : "photo_recommendation_failed", reason: request.error,
         status: "failed", at: new Date().toISOString() });
@@ -5219,9 +5221,11 @@
 
   function normalizeCanvasAgentImageEditCall(call = {}) {
     if (!["create_image_node", "generate_image_to_gallery"].includes(String(call.name || ""))) return call;
-    const selectedReferenceNodeIds = state.currentRun?.wizardTaskId
-      ? state.currentRun.workflowSourceNodeIds || []
-      : getSelectedCanvasImageReferenceNodeIds();
+    const run = state.currentRun;
+    if (run?.imageReferenceScope) return { ...call, arguments: {
+      ...(call.arguments || {}), reference_node_ids: [...run.imageReferenceScope.nodeIds],
+    } };
+    const selectedReferenceNodeIds = run?.wizardTaskId ? run.workflowSourceNodeIds || [] : [];
     if (!selectedReferenceNodeIds.length) return call;
     const requestedReferenceNodeIds = Array.isArray(call.arguments?.reference_node_ids)
       ? call.arguments.reference_node_ids.map((id) => String(id || "").trim()).filter(Boolean)
@@ -6508,7 +6512,7 @@
     const materials = skill?.id === NATURAL_PHOTO_SKILL_ID ? getCanvasAgentPhotoReferences(nodes) : getAgentNodeReferences(nodes);
     const attachments = getCanvasAgentSubmissionAttachments(materials);
     const skillLabel = skill?.label || skill?.name || "";
-    const id = crypto.randomUUID();
+    const id = window.createId();
     const element = renderCanvasAgentMessage("user", prompt || skillLabel, {
       transient: true, skillId: skill?.id, skillLabel, skillSource: skill ? "manual" : "",
       attachments,
@@ -6526,10 +6530,10 @@
   }
 
   function isCanvasAgentIndependentRequest(prompt, intent = CanvasAgentCore.classifyAgentRequest(prompt)) {
-    if (CanvasAgentCore.isSkillInvocationProhibited(prompt)) return true;
+    if (intent.canvasRead || intent.unsupportedCanvasOperation || intent.hold || CanvasAgentCore.isSkillInvocationProhibited(prompt)) return true;
     if (!prompt.trim() || intent.workflow || intent.skillReference) return false;
     const task = state.conversation?.taskContext;
-    return intent.edit || intent.imageUtility || (intent.canvas && !intent.professional)
+    return intent.imageUtility || intent.edit && !intent.skillReference || (intent.canvas && !intent.professional)
       || (!intent.execution && task?.status === "completed" && Boolean(task.primary.id));
   }
 
@@ -6669,7 +6673,7 @@
 
   async function reviewCanvasAgentEdit(run, candidate) {
     if (!candidate.trim() || candidate.length > 12000) throw new Error("完整修改稿为空或超过提示词长度限制。");
-    const requestId = crypto.randomUUID();
+    const requestId = window.createId();
     const response = await fetch(TURN_API_URL, {
       method: "POST",
       headers: { Accept: "application/json", "Content-Type": "application/json" },
@@ -6756,7 +6760,7 @@
     else if (run.promptEditField === "prompt") getCanvasAgentRevisionMentions(original, candidate, mentions);
     await reviewCanvasAgentEdit(run, candidate);
     if (!isCanvasAgentRunActive(run.id)) return;
-    const trace = { id: crypto.randomUUID(), requests: [] };
+    const trace = { id: window.createId(), requests: [] };
     const data = await requestCanvasAgentEditStorage(run, `node?nodeId=${encodeURIComponent(nodeId)}`, trace);
     const { revision, ...stored } = data.node || {};
     if (stored.id !== nodeId || String(stored[key] || "") !== original
@@ -7069,6 +7073,96 @@
     return `请求 ID ${trace.id} · 节点 ${trace.nodeId} · ${trace.kind || "未确认类型"} / ${trace.field} · ${trace.started} → ${trace.ended || "处理中"} · 重试 ${trace.retries} 次 · 持久化 ${trace.persisted ? "已确认" : "未确认"} · 回读 ${trace.verified ? "一致" : "未确认"}${trace.errorCode ? ` · ${trace.errorCode}` : ""}。${requests}`;
   }
 
+  function readCanvasAgentApprovedPoster(items, reply) {
+    const approval = String(reply || "").replace(/(?:不|不要|先不|暂不|不用|别)(?:提交|实际|付费|图片|视频|\s)*(?:生成|出图|生图)/gu, "");
+    const idea = CanvasAgentCore.getCanvasPosterIdeaConfirmation(items, approval);
+    if (!idea) return null;
+    const recent = items.slice(-12);
+    const original = recent.findLastIndex(item => item.role === "user" && item.text === idea);
+    const proposal = recent.findLast(item => item.role === "assistant");
+    const proposalText = String(proposal?.text || "").trim();
+    if (original < 0 || !proposalText || !/^[a-zA-Z0-9:_-]{1,106}$/.test(proposal?.id || "")) return null;
+    const userTurns = recent.slice(original).filter(item => item.role === "user");
+    const requirements = userTurns.map(item => item.text).join("\n");
+    const sizeIn = text => {
+      const normalized = String(text).replace(/\s/g, "").replace(/：/g, ":").replace(/[×X]/g, "x");
+      const sizes = [...new Set(normalized.match(/(?<!\d)\d{2,5}x\d{2,5}(?!\d)/gu))];
+      if (sizes.length) return sizes.length === 1 ? sizes[0] : "";
+      const ratios = [...new Set(normalized.match(/(?<!\d)(?:1:1|2:3|3:[24]|4:[35]|5:4|9:16|16:9|21:9)(?!\d)/gu))];
+      return ratios.length === 1 ? ratios[0] : "";
+    };
+    const approvedScope = `${requirements}\n${proposalText}\n${reply}`;
+    const imageOnly = /(?:仅|只)(?:需|要)?(?:创建|保留|做)(?:一个|一张)?(?:图片|主视觉)(?:生成)?节点/u.test(reply);
+    const copy = !imageOnly && /(?:文字|文案|排版)[^，。\n]{0,9}节点|节点[^，。\n]{0,9}(?:文字|排版文案)/u.test(approvedScope);
+    const connect = copy && /连接|连线|关联/u.test(approvedScope) && !/不(?:要|用|必)?(?:连线|连接)/u.test(reply);
+    const attached = userTurns.findLast(item => item.attachments?.some(file => file.type === "image"));
+    const sourceNodeIds = [...new Set((attached?.attachments || []).filter(item => item.type === "image").map(item => item.nodeId))];
+    const omitSources = /纯文字|无参考图|不(?:使用|用|引用)(?:任何)?(?:参考|原)图/u.test(reply);
+    const resolution = [reply, ...userTurns.map(item => item.text).reverse(), proposalText].map(text =>
+      /(?:清晰度|分辨率)\s*(?:设为|用|为|[:：])?\s*([124])\s*K\b/iu.exec(text)?.[1]).find(Boolean) || "";
+    return { workflowId: `poster-${proposal.id}`, proposal: proposalText, requirements, sourceNodeIds, omitSources,
+      size: sizeIn(reply) || userTurns.map(item => sizeIn(item.text)).findLast(Boolean) || sizeIn(proposalText),
+      resolution, copy, connect };
+  }
+
+  async function executeCanvasAgentApprovedPoster(plan, run, sourceNodeIds, context) {
+    const { scope, assertActive } = context;
+    const { materials } = await readCanvasAgentMaterialSnapshot(sourceNodeIds);
+    assertActive(scope);
+    const preferences = CanvasAgentConversation.normalizeGenerationSettings(run.generationSettings);
+    const settings = preferences.type === "image" ? preferences : { automatic: true, type: "image" };
+    const dimensions = /^(\d+)x(\d+)$/u.exec(plan.size);
+    const draft = dimensions ? { values: { width: dimensions[1], height: dimensions[2] } } : null;
+    const parameters = await resolveCanvasAgentGenerationParameters({
+      settings: { ...settings, size: dimensions ? "custom" : plan.size || settings.size || "auto",
+        resolution: plan.resolution || settings.resolution || "" }, draft, requiresEdit: materials.length > 0,
+    });
+    assertActive(scope);
+    const expectedSize = dimensions ? `${parameters.width}x${parameters.height}` : parameters.size;
+    if (plan.size && (!expectedSize || expectedSize === "auto")) throw new Error("图片模型无法应用已确认的画幅。");
+    if (!parameters.resolution && expectedSize !== "auto") {
+      const choices = CanvasAgentCanvasApi.getImageParameterOptions?.(parameters.model, expectedSize)?.resolutions || [];
+      parameters.resolution = choices.find(item => item.value === "1")?.value
+        || choices.find(item => item.value && item.value !== "auto")?.value || "";
+    }
+    const confirmedDesignWorkflow = { skillId: "poster-design", workflowId: plan.workflowId, parameters,
+      referenceImages: materials.map(ref => ({ sourceNodeId: ref.nodeId, url: ref.url })) };
+    const imagePrompt = ["按已确认的海报方案制作主视觉。文案按方案预留位置。", plan.requirements, plan.proposal].join("\n\n");
+    const image = await CanvasAgentCanvasApi.createNode("image", CanvasAgentConversation.buildWorkflowNodeArguments({
+      workflowId: plan.workflowId, title: "海报主视觉", prompt: imagePrompt, sourceNodeIds, parameters,
+    }), { ...context, confirmedDesignWorkflow });
+    assertActive(scope);
+    if (!image?.node_id || image.ok === false || image.persisted !== true) throw new Error(image?.error || "海报主视觉未保存。");
+    let copy;
+    if (plan.copy) {
+      copy = await CanvasAgentCanvasApi.createNode("text", { title: "海报 Brief 与排版文案", content: plan.proposal,
+        x: image.x - 360, y: image.y }, { ...context, confirmedDesignWorkflow: { workflowId: `${plan.workflowId}-brief` } });
+      assertActive(scope);
+      if (!copy?.node_id || copy.ok === false || copy.persisted !== true) throw new Error(copy?.error || "海报文案未保存。");
+    }
+    if (plan.connect) {
+      const edge = await CanvasAgentCanvasApi.connect({ from_id: copy.node_id, to_id: image.node_id, to_port: "input" }, context);
+      assertActive(scope);
+      if (edge?.ok === false || edge?.persisted !== true) throw new Error(edge?.error || "海报文字连线未保存。");
+    }
+    const ids = [image.node_id, ...(copy ? [copy.node_id] : [])];
+    const saved = await CanvasAgentCanvasApi.queryPersistedNodes(ids, context);
+    assertActive(scope);
+    const visual = saved.nodes.find(node => node.id === image.node_id);
+    const text = copy && saved.nodes.find(node => node.id === copy.node_id);
+    const inputs = saved.connections.filter(edge => edge.to === image.node_id && edge.to_port === "input");
+    const expectedSources = [...sourceNodeIds, ...(plan.connect ? [copy.node_id] : [])];
+    if (saved.missing_node_ids.length || saved.next_connection_offset !== null || !Number.isSafeInteger(saved.board_revision)
+      || visual?.kind !== "image" || visual.model !== parameters.model || visual.size !== expectedSize
+      || plan.resolution && visual.resolution !== plan.resolution
+      || !visual.prompt || !(image.prompt || imagePrompt).startsWith(visual.prompt)
+      || copy && (text?.kind !== "text" || !text.text || !plan.proposal.startsWith(text.text))
+      || inputs.length !== expectedSources.length || !expectedSources.every(id => inputs.some(edge => edge.from === id))) {
+      throw new Error("海报节点、参数或连线保存回读不一致。");
+    }
+    return { ids, revision: saved.board_revision };
+  }
+
   async function executeCanvasAgentRun(options = {}) {
     const recovery = options.recovery || null;
     const confirmation = options.confirmedWorkflow || recovery?.confirmedWorkflow;
@@ -7097,7 +7191,14 @@
     const entry = options.submission;
     const collectedInput = options.collectedInput;
     const userEntry = options.submission?.userInitiated ? entry : null;
-    const inputPrompt = options.internalPrompt ?? (userEntry ? userEntry.prompt : "");
+    const submittedPrompt = options.internalPrompt ?? (userEntry ? userEntry.prompt : "");
+    const approvedPoster = !recovery && !entry?.skillId
+      ? readCanvasAgentApprovedPoster(state.conversation?.items, submittedPrompt) : null;
+    const confirmedPosterIdea = !recovery && (approvedPoster?.requirements
+      || CanvasAgentCore.getCanvasPosterIdeaConfirmation?.(state.conversation?.items, submittedPrompt));
+    const inputPrompt = confirmedPosterIdea
+      ? `制作已确认的海报，沿用本会话最近的设计方案，在画布搭建工作流并保存节点。不提交生成。\n创意需求「${confirmedPosterIdea}」\n本轮确认「${submittedPrompt}」`
+      : submittedPrompt;
     const enteredWithoutSkill = !recovery && !collectedInput && !options.wizardSubmission
       && !confirmedWorkflow && !revisionWorkflow && isCanvasAgentIndependentRequest(inputPrompt);
     const resumeSkill = !recovery && !enteredWithoutSkill
@@ -7136,9 +7237,14 @@
       return;
     }
     let intent = CanvasAgentCore.classifyAgentRequest(enteredPrompt);
+    const skillDecision = recovery || enteredWithoutSkill ? null : CanvasAgentCore.resolveSkillInvocation(state.skills, {
+      selectedId: directSkill?.id || "",
+      prompt: enteredPrompt,
+      canvas: { agent_materials: (entry?.references || []).map(ref => ({ type: ref.type, role: ref.role })) },
+    });
     const creativeBatchRequested = !enteredWithoutSkill && !intent.hold
       && (recovery ? recovery.creativeBatchPlanning === true
-        : directSkill?.id === CREATIVE_PRODUCT_BATCH_SKILL_ID && (!enteredPrompt
+        : skillDecision?.skill?.id === CREATIVE_PRODUCT_BATCH_SKILL_ID && (!enteredPrompt
           || /(?:十|10)(?:种|套|组|个)|产品摄影.{0,10}(?:方案|创意)|摄影创意|执行.{0,8}(?:Skill|技能|工作流)/iu.test(enteredPrompt)
             && !/^(?:怎么|如何|什么是|解释|分析|介绍)/u.test(enteredPrompt)));
     if (creativeBatchRequested) {
@@ -7150,11 +7256,7 @@
     }
     const dedicatedSkillAction = Boolean(confirmedWorkflow || revisionWorkflow || options.wizardSubmission
       || collectedInput || creativeBatchRequested || activeAdaptiveDraft);
-    let skillDecision = recovery || enteredWithoutSkill ? null : CanvasAgentCore.resolveSkillInvocation(state.skills, {
-      selectedId: enteredWithoutSkill ? "" : directSkill?.id || "",
-      prompt: enteredPrompt,
-      canvas: { agent_materials: (entry?.references || []).map(ref => ({ type: ref.type, role: ref.role })) },
-    });
+    const automaticallyMatched = skillDecision?.reason === "matched";
     if (!recovery && !dedicatedSkillAction) {
       if (skillDecision?.unavailable) {
         setCanvasAgentStatus("所选 Skill 已停用或当前不可用，请重新选择后开始新任务。", "warn");
@@ -7190,7 +7292,7 @@
         || /(?:设计|策划|制定|制作|创作).{0,28}(?:摄影|海报|推广|方案|主视觉)/u.test(enteredPrompt)
         || ["text", "general"].includes(skill?.category) && !intent.canvas);
       const explicitRun = ["named", "switch_requested", "matched", "combination_requested"].includes(skillDecision?.reason)
-        && (intent.execution || intent.workflow || intent.skillReference);
+        && (intent.execution || intent.workflow || intent.skillReference || automaticallyMatched);
       skill = appliesSelection || explicitRun || dedicatedSkillAction ? skillDecision?.skill || skill : null;
     }
     const selection = options.selection || readCanvasAgentLiveSelection();
@@ -7243,6 +7345,10 @@
     const originalPrompt = implicitSkillRun && !recovery
       ? `请依据当前已选择的「${skill.label || skill.name}」Skill 的专业资料及当前上下文执行标准工作流。${staticRequest}`
       : enteredPrompt;
+    const generalResume = !skill && !recovery && !dedicatedSkillAction && !contentRoutePrompt
+      ? CanvasAgentCore.getCanvasWorkflowInputResume?.(state.conversation, enteredPrompt)
+      : null;
+    if (generalResume) intent = CanvasAgentCore.classifyAgentRequest(generalResume.prompt);
     const prompt = activeAdaptiveDraft
       ? [
         `继续当前「${skill.label || skill.name}」Skill 的任务，沿用对话里已确认的信息和本轮随附的原始素材。`,
@@ -7251,7 +7357,7 @@
       ].filter(Boolean).join("\n")
       : collectedInput?.answers.length
       ? `${originalPrompt}\n\n用户在信息收集卡确认的输入：\n${collectedInput.answers.join("\n")}`
-      : originalPrompt;
+      : generalResume?.prompt || originalPrompt;
 
     const board = window.ensureCanvasBoardIdentity?.() || window.getActiveCanvasBoardInfo?.();
     const boardId = String(board?.id || "");
@@ -7358,9 +7464,29 @@
     const explicitImageNodes = explicitNodes.filter(node => getAgentNodeReferences([node]).some(ref => ref.type === "image"));
     const describedSelection = /(?:当前|画布|我)(?:已|所|刚)?选中(?:的)?(?:图片|素材|产品|参考图|节点)/u.test(enteredPrompt)
       ? clickedIds.filter(id => !state.excludedNodeIds.has(id)).map(getAgentNodeById).filter(Boolean) : [];
-    const imageContextNodes = !resumedReferenceIds && !isH3Commerce && !sourceWorkflow && !isWizardRun && explicitImageNodes.length
+    let imageContextNodes = !resumedReferenceIds && !isH3Commerce && !sourceWorkflow && !isWizardRun && explicitImageNodes.length
       ? [...new Set([...explicitImageNodes.slice().sort((a, b) => Number(state.attachmentOrigins.get(a.dataset.id) === "upload")
         - Number(state.attachmentOrigins.get(b.dataset.id) === "upload")), ...describedSelection])] : contextNodes;
+    const imageMethod = ["edit-image", "generate-image", "product-refinement", "ecommerce-image-set", "social-media-pack"].includes(skill?.id);
+    const scopePrompt = generalResume ? `${generalResume.prompt}\n${enteredPrompt}` : enteredPrompt;
+    const standaloneImageSetup = !intent.workflow && /(?:纯文字|纯文本|文生图|无参考图).{0,20}(?:图|节点)/u.test(scopePrompt);
+    let imageReferenceScope = recovery?.imageReferenceScope || null;
+    if (!sourceWorkflow && !isWizardRun && !isNaturalPhotoSkill && !isH3Commerce && !canvasWorkflow && !creativeBatchPlanning
+      && (imageMethod || !skill && (standaloneImageSetup || (intent.generate || intent.edit) && !intent.workflow && !intent.imageUtility))) {
+      const candidates = getSelectedCanvasImageReferenceNodeIds(contextNodes);
+      const attachedIds = resumedReferenceIds ? candidates : explicitImageNodes.map(node => node.dataset.id);
+      const namedIds = getAgentNodeReferences(contextNodes).filter(ref => ref.type === "image"
+        && ref.name?.length > 1 && scopePrompt.includes(ref.name)
+        && /(?:仅用|只用|指定|参考|引用|选用|以)/u.test(scopePrompt)).map(ref => ref.nodeId);
+      const orderedMentions = [...explicitMentions].sort(([left], [right]) => enteredPrompt.indexOf(`@${left}`) - enteredPrompt.indexOf(`@${right}`));
+      imageReferenceScope ||= CanvasAgentCore.resolveImageReferenceScope(scopePrompt, {
+        mentionedIds: orderedMentions.map(([, id]) => id).filter(id => candidates.includes(id)),
+        attachedIds, namedIds,
+        selectionIds: clickedIds.filter(id => candidates.includes(id)),
+        requiresImage: intent.edit || ["product-refinement", "ecommerce-image-set", "social-media-pack"].includes(skill?.id),
+      });
+      imageContextNodes = imageReferenceScope.nodeIds.map(getAgentNodeById).filter(Boolean);
+    }
     const pinnedPhoto = isNaturalPhotoSkill && (options.photoResume?.photoSources || recovery?.photoSources);
     const photoIds = isNaturalPhotoSkill && (sourceWorkflow?.sourceNodeIds || resumedReferenceIds || (isWizardRun && wizardDraft.sourceNodeIds));
     const currentPhotoReferences = isNaturalPhotoSkill ? pinnedPhoto || getCanvasAgentPhotoReferences(contextNodes)
@@ -7478,16 +7604,14 @@
       prompt,
       selectedImageNodeIds.length > 0,
     );
-    const initialPaidAllowances = contentRoutePrompt || implicitSkillRun || isNaturalPhotoSkill || isWizardRun || posterPlanning || creativeBatchPlanning
+    const initialPaidAllowances = approvedPoster || generalResume || contentRoutePrompt || implicitSkillRun || isNaturalPhotoSkill || isWizardRun || posterPlanning || creativeBatchPlanning
       ? { generate_image_to_gallery: 0, run_canvas_node: 0 }
       : selectedImageEditAllowance
       ? { generate_image_to_gallery: 0, run_canvas_node: selectedImageEditAllowance }
       : trustedPaidAllowances;
     if (!recovery) state.nextPaidAllowances = null;
-    const requestId = recovery?.requestId || recovery?.submission?.requestId || options.pending?.id || window.crypto?.randomUUID?.()
-      || `request_${Date.now()}_${Math.random().toString(36).slice(2, 12)}`;
-    const messageId = recovery?.messageId || recovery?.submission?.id || window.crypto?.randomUUID?.()
-      || `message_${Date.now()}_${Math.random().toString(36).slice(2, 12)}`;
+    const requestId = recovery?.requestId || recovery?.submission?.requestId || options.pending?.id || window.createId();
+    const messageId = recovery?.messageId || recovery?.submission?.id || window.createId();
     resetCanvasAgentRun({
       keepMessages: true,
       keepRecovery: Boolean(recovery),
@@ -7495,7 +7619,7 @@
       keepSubmissionFeedback: Boolean(options.pending),
     });
     state.currentRun = CanvasAgentCore.createRunState({
-      id: recovery?.runId || `canvas_agent_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      id: recovery?.runId || `canvas_agent_${window.createId()}`,
       requestId,
       messageId,
       prompt,
@@ -7504,7 +7628,7 @@
       maxToolCalls: skill?.execution?.limits?.maxToolCalls,
       ...(initialPaidAllowances ? { paidAllowances: initialPaidAllowances } : {}),
     });
-    const taskId = collectedInput?.taskId || recovery?.taskId || confirmedWorkflow?.workflowId
+    const taskId = collectedInput?.taskId || recovery?.taskId || generalResume?.taskId || confirmedWorkflow?.workflowId
       || revisionWorkflow?.workflowId || activeAdaptiveDraft?.taskId || (isWizardRun && wizardDraft.taskId) || requestId;
     state.currentRun.taskId = taskId;
     state.currentRun.approvedSkillIds = recovery?.skillReferenceResume
@@ -7537,8 +7661,9 @@
       || skillDecision?.reason === "selected" && !intent.hold && !contentRoutePrompt
       || intent.professional && intent.execution || recovery?.skillWorkflow));
     state.currentRun.creativeBatchPlanning = creativeBatchPlanning;
+    state.currentRun.imageReferenceScope = imageReferenceScope;
     state.currentRun.creativeBatchWorkflowId = creativeBatchPlanning
-      ? recovery?.creativeBatchWorkflowId || window.crypto?.randomUUID?.() || `creative_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`
+      ? recovery?.creativeBatchWorkflowId || window.createId()
       : "";
     state.currentRun.posterPlanning = posterPlanning;
     state.currentRun.posterRevisionText = posterPlanning ? String(options.revisionText || "") : "";
@@ -7549,6 +7674,7 @@
     state.currentRun.promptEditField = promptEditField;
     state.currentRun.editSnapshot = editSnapshot;
     state.currentRun.contentRoutePrompt = contentRoutePrompt;
+    state.currentRun.workflowInputReply = recovery?.workflowInputReply || (generalResume ? enteredPrompt : "");
     state.currentRun.wizardTaskId = isWizardRun ? wizardDraft.taskId : "";
     state.currentRun.workflowConfirmationRequired = isNaturalPhotoSkill;
     state.currentRun.workflowConfirmed = Boolean(confirmedWorkflow);
@@ -7605,7 +7731,9 @@
     state.creationIndex = 0;
     state.paidAttempts.clear();
     const runId = state.currentRun.id;
-    const materialReferences = resumedReferenceIds ? getAgentNodeReferences(contextNodes) : entry?.references || getAgentNodeReferences(contextNodes);
+    const materialReferences = imageReferenceScope
+      ? getAgentNodeReferences(imageContextNodes)
+      : resumedReferenceIds ? getAgentNodeReferences(contextNodes) : entry?.references || getAgentNodeReferences(contextNodes);
     state.currentRun.materialContext = Object.freeze(materialReferences
       .map(ref => Object.freeze({ ...ref, aliases: Object.freeze(explicitMentions.filter(([, id]) => id === ref.nodeId).map(([alias]) => `@${alias}`)) })));
     const skillLabel = skill?.label || skill?.name || skill?.id || "";
@@ -7677,15 +7805,48 @@
 
     let turn;
     try {
-      const rawBoard = window.serializeCanvasBoard();
+      if (approvedPoster && !skill) {
+        const run = state.currentRun;
+        await markCanvasAgentSubmissionAccepted(runId, requestId);
+        const sourceNodeIds = [...new Set((entry?.references || []).filter(ref => ref.type === "image").map(ref => ref.nodeId))];
+        let result;
+        try {
+          result = await executeCanvasAgentApprovedPoster(approvedPoster, run,
+            approvedPoster.omitSources ? [] : sourceNodeIds.length ? sourceNodeIds : approvedPoster.sourceNodeIds,
+            { scope: state.scope, assertActive: state.broker.assertActive,
+              nextFrame: () => new Promise(resolve => requestAnimationFrame(resolve)) });
+        } catch (error) {
+          if (!isCanvasAgentRunActive(runId)) return;
+          const failure = `海报工作流未确认完成：${error.message}`;
+          addCanvasAgentMessage("error", failure, { requestId, conversationId: run.conversationId });
+          await finishCanvasAgentRun("failed", failure, runId);
+          return;
+        }
+        run.agentCreatedNodeIds = result.ids;
+        const message = `海报工作流已保存并回读确认（修订 ${result.revision}）。未提交生成。`;
+        addCanvasAgentMessage("assistant", message, { requestId, conversationId: run.conversationId });
+        await finishCanvasAgentRun("completed", message, runId);
+        return;
+      }
+      if (imageReferenceScope?.question) {
+        addCanvasAgentMessage("assistant", imageReferenceScope.question, { requestId, conversationId: state.currentRun.conversationId });
+        await markCanvasAgentSubmissionAccepted(runId, requestId);
+        await finishCanvasAgentRun("waiting-input", "等待补充素材", runId);
+        return;
+      }
       const selectedIds = promptEditNodeId ? [promptEditNodeId] : contentEdit && clickedIds.length
         ? clickedIds : selectedNodes.map((node) => node.dataset.id);
+      const rawBoard = intent.canvasRead && !skill && !state.currentRun.skillWorkflow
+        ? { id: boardId, selected_node_ids: selectedIds, nodes: [], connections: [], scope: "query-by-page" }
+        : window.serializeCanvasBoard();
       const canvas = isNaturalPhotoSkill
         ? buildCanvasAgentPhotographyContext(rawBoard, selectedIds, Boolean(confirmedWorkflow))
-        : CanvasAgentCore.summarizeCanvasBoard(rawBoard, selectedIds, {
+        : rawBoard.scope === "query-by-page" ? rawBoard : CanvasAgentCore.summarizeCanvasBoard(rawBoard,
+          imageReferenceScope ? imageReferenceScope.nodeIds : selectedIds, {
           fullSelectedText: intent.textRevision || Boolean(contentEdit || promptEditNodeId),
         });
       const run = state.currentRun;
+      if (imageReferenceScope) canvas.agent_image_reference_scope = imageReferenceScope.nodeIds;
       canvas.agent_selection_node_ids = [...clickedIds];
       const materials = isNaturalPhotoSkill ? run.materialContext.filter(ref => selectedIds.includes(ref.nodeId)) : run.materialContext;
       canvas.agent_materials = materials.map(({ nodeId, name, origin, type, aliases, role, text }) => ({
@@ -7751,7 +7912,7 @@
         ...Array.from(run.photoReferenceDocs, ([path, doc]) => path + "\n" + doc.content),
       ].filter(Boolean).join("\n\n");
       turn = await requestCanvasAgentTurn({
-        skill_mode: skill ? "manual" : "auto",
+        skill_mode: skill && !automaticallyMatched ? "manual" : "auto",
         skill_id: skill?.id || "",
         prompt: [(recovery ? buildCanvasAgentRecoveryInstruction(prompt) : prompt) + photoContext, retainedPhotoContext].filter(Boolean).join("\n\n"),
         generation_settings: contentEdit || contentRoutePrompt ? undefined : state.currentRun.generationSettings,
@@ -7940,10 +8101,14 @@
         body: JSON.stringify({
           ...payload,
           ...(payload.prompt ? {
-            user_intent_prompt: state.currentRun.contentRoutePrompt || state.currentRun.prompt,
+            user_intent_prompt: getCanvasAgentToolIntent(state.currentRun),
             ...(state.currentRun.skillWorkflow ? { skill_workflow: true } : {}),
             prompt: [
               payload.prompt,
+              state.currentRun.workflowInputReply
+                && `用户补充资料：\n${state.currentRun.workflowInputReply}\n继续原画布任务，沿用原执行范围。先核对已有成果，只补齐尚未完成的步骤。`,
+              !state.currentRun.skillWorkflow && !state.currentRun.skillId
+                && "只使用已注册且当前可用的画布工具，按真实端口建立连线。现有视频生成节点可以作为终点，文字节点可记录剪辑交接。需要自动剪辑或视频汇合时说明当前工具不支持，不用其他节点模拟该能力。以实际工具回执和保存结果区分已完成、失败和待交接。",
               targetId
                 ? [
                   `本轮只修改${field === "content" ? "正文" : "提示词"}。唯一目标 ID 为 ${targetId}。提交完整改稿作为 update_node 的候选，changes 只包含 ${field}。`,
@@ -7995,6 +8160,14 @@
     } finally {
       if (state.abortController === controller) state.abortController = null;
     }
+  }
+
+  function getCanvasAgentToolIntent(run) {
+    const prompt = run.contentRoutePrompt || run.prompt;
+    if (!run.skillWorkflow && CanvasAgentCore.classifyAgentRequest(prompt).canvasRead) {
+      return "请只读检查当前画布的全部节点、分组、素材、节点内容和上下游连线。";
+    }
+    return prompt;
   }
 
   async function getCanvasAgentWorkflowCatalogInstruction(run) {
@@ -8139,7 +8312,7 @@
     let returnedCalls = Array.isArray(turn.tool_calls) ? turn.tool_calls : [];
     const route = CanvasAgentCore.classifyAgentRequest(run.contentRoutePrompt || run.prompt);
     if (route.canvasRead && !run.skillWorkflow) {
-      returnedCalls = returnedCalls.filter(call => ["query_canvas_nodes", "query_visual_presets", "query_canvas_asset_library"].includes(call.name));
+      returnedCalls = returnedCalls.filter(call => call.name === "query_canvas_nodes");
     }
     if (run.posterPlanning || run.creativeBatchPlanning) {
       returnedCalls = returnedCalls.filter(call => CanvasAgentCapabilities.getRisk(call.name, call.arguments || {}) !== "paid");
@@ -8228,7 +8401,7 @@
       const reply = String(turn.message || "").trim();
       const toolOutputs = [...state.completedToolOutputs.values()].map(item => item.output);
       const asksForInput = /[？?](?:\s|$|\p{Script=Han})|请(?:先)?(?:提供|补充|上传|告诉我)/u.test(reply);
-      if (run.skillWorkflow && !run.workflowConfirmed && !run.wizardTaskId && !run.promptEditNodeId
+      if ((run.skillWorkflow || route.workflow) && !run.workflowConfirmed && !run.wizardTaskId && !run.promptEditNodeId
         && asksForInput && !run.hadToolFailure && CanvasAgentCore.getCanvasExecutionOutcome(toolOutputs) === "not-executed") {
         await finishCanvasAgentRun("waiting-input", "等待补充信息", runId);
         return;
@@ -8332,6 +8505,53 @@
         }
         await settleCanvasAgentExecution(outcome, "", runId);
         return;
+      }
+      if (route.workflow && !run.skillId && !run.activeSkillId && !run.skillContract?.skillId
+        && run.agentCreatedNodeIds?.length > 1 && CanvasAgentCanvasApi.queryPersistedNodes) {
+        const ids = [...new Set(run.agentCreatedNodeIds)];
+        const nodes = [];
+        const allConnections = new Map();
+        let expectedRevision = null;
+        try {
+          for (let start = 0; start < ids.length; start += 8) {
+            const batch = ids.slice(start, start + 8);
+            let connectionOffset = 0;
+            let expectedConnectionCount = null;
+            const batchConnections = new Map();
+            let batchNodes = null;
+            do {
+              const snapshot = await CanvasAgentCanvasApi.queryPersistedNodes(batch,
+                { scope: state.scope, assertActive: state.broker.assertActive }, connectionOffset);
+              if (snapshot.missing_node_ids.length) throw new Error("部分已创建节点未能回读。");
+              if (!Number.isSafeInteger(snapshot.board_revision)) throw new Error("宿主未返回保存后的画布版本。");
+              expectedRevision ??= snapshot.board_revision;
+              if (snapshot.board_revision !== expectedRevision) throw new Error("画布在核验期间发生变化。");
+              expectedConnectionCount ??= snapshot.total_connection_count;
+              if (expectedConnectionCount !== snapshot.total_connection_count) throw new Error("连线在核验期间发生变化。");
+              if (connectionOffset === 0) batchNodes = snapshot.nodes;
+              for (const edge of snapshot.connections) {
+                const key = `${edge.from}\n${edge.to}\n${edge.from_port}\n${edge.to_port}`;
+                if (batchConnections.has(key)) throw new Error("连接分页中出现重复结果。");
+                batchConnections.set(key, edge);
+              }
+              connectionOffset = snapshot.next_connection_offset;
+            } while (connectionOffset !== null);
+            if (!batchNodes?.length) throw new Error("已创建节点详情未能回读。");
+            if (batchConnections.size !== expectedConnectionCount) throw new Error("部分已创建节点的连接尚未完整回读。");
+            nodes.push(...batchNodes);
+            for (const [key, edge] of batchConnections) allConnections.set(key, edge);
+          }
+          const graph = CanvasAgentCore.inspectCanvasWorkflowGraph(nodes, [...allConnections.values()]);
+          if (!graph.ok) {
+            const names = nodes.filter(node => graph.unconnected.includes(node.id)).map(node => node.title || node.id);
+            throw new Error(`以下新建节点尚未连线：${names.join("、")}。`);
+          }
+        } catch (error) {
+          if (isCanvasAgentRunActive(runId)) {
+            await settleCanvasAgentExecution("failed", `工作流核验未通过，已保留保存成果。${error.message}`, runId);
+          }
+          return;
+        }
       }
       const commerceStatus = state.currentRun.isH3Commerce
         ? state.currentRun.h3CommerceInputsFilled ? "节点已填充 · 等待生成"
@@ -8681,6 +8901,13 @@
       let output;
       try {
         const run = state.currentRun;
+        const imageScope = run.imageReferenceScope;
+        const imageTarget = call.name === "connect_nodes" ? call.arguments?.to_id : call.arguments?.node_id;
+        if (imageScope && run.agentCreatedNodeIds?.includes(imageTarget)
+          && (call.name === "connect_nodes" && !imageScope.nodeIds.includes(call.arguments?.from_id)
+            || call.name === "set_reference_order" && JSON.stringify(call.arguments?.reference_node_ids) !== JSON.stringify(imageScope.nodeIds))) {
+          throw Object.assign(new Error("素材操作超出了本轮已确认的范围。"), { code: "reference_scope_mismatch" });
+        }
         const promptEditError = getCanvasAgentPromptEditToolError(call, run?.promptEditNodeId, run?.promptEditField);
         if (promptEditError) {
           output = { ok: false, tool: call.name, code: "prompt_edit_target_mismatch", error: promptEditError };
@@ -8795,6 +9022,25 @@
               error: mcpResult?.isError ? "画布操作没有完成。" : undefined,
             };
         if (!isCanvasAgentRunActive(runId)) return;
+        if (call.name === "create_image_node" && run.imageReferenceScope && output.ok === true && output.node_id) {
+          const expected = run.imageReferenceScope.nodeIds;
+          const actual = output.reference_node_ids || [];
+          const context = { scope: state.scope, assertActive: state.broker.assertActive };
+          try {
+            const snapshot = await CanvasAgentCanvasApi.queryPersistedNodes([output.node_id], context);
+            const savedIds = [...new Set(snapshot.connections
+              .filter(edge => edge.to === output.node_id && edge.to_port === "input").map(edge => edge.from))];
+            if (snapshot.missing_node_ids.length || snapshot.next_connection_offset !== null
+              || !expected.every((id, index) => actual[index] === id && savedIds.includes(id))
+              || actual.length !== expected.length || savedIds.length !== expected.length) {
+              throw new Error("素材顺序或连线回读与本轮选择不一致。");
+            }
+          } catch (error) {
+            output = { ...output, ok: false, code: "reference_connection_failed",
+              error: `图片节点已创建，但素材核验未通过。${error.message}` };
+          }
+          if (!isCanvasAgentRunActive(runId)) return;
+        }
         const referencedSkillId = call.name === "read_skill_reference"
           ? String(call.arguments?.skill_id || run.skillId || "") : String(run.skillId || "");
         if (referencedSkillId) recordCanvasAgentSkillEvent({
@@ -9689,7 +9935,7 @@
       && (Number(output.image_count || 0) > 0 || output.gallery_node_id)) {
       run.imageGenerated = true;
     }
-    if (succeeded && name.startsWith("create_")) {
+    if (name.startsWith("create_") && (succeeded || output.persisted === true)) {
       const nodeId = String(output.node_id || "").trim();
       if (nodeId) {
         const created = Array.isArray(run.agentCreatedNodeIds) ? run.agentCreatedNodeIds : [];
@@ -9749,6 +9995,10 @@
   }
 
   function getCanvasAgentAllowedCapabilityIds() {
+    const run = state.currentRun;
+    if (run && !run.skillWorkflow && CanvasAgentCore.classifyAgentRequest(run.contentRoutePrompt || run.prompt).canvasRead) {
+      return CanvasAgentCapabilities.getCapabilityIdsForToolNames(["query_canvas_nodes"]);
+    }
     if (state.currentRun?.h3CommerceExplicitExecution) return CanvasAgentCapabilities.getCapabilityIdsForToolNames(["run_canvas_node"]);
     if (state.currentRun?.creativeBatchPlanning) {
       return CanvasAgentCapabilities.getCapabilityIdsForToolNames(["request_creative_batch_confirmation"]);
@@ -10388,7 +10638,7 @@
         sourceFingerprint,
         workflowId: conversation.wizardDraft?.skillId === NATURAL_PHOTO_SKILL_ID
           ? conversation.wizardDraft.taskId
-          : window.crypto?.randomUUID?.() || `proposal-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+          : window.createId(),
         questions,
         updatedAt: new Date().toISOString(),
       };
@@ -10492,7 +10742,7 @@
       }
       pending = {
         workflow: "skill", skillId: "poster-design", status: "awaiting-confirmation",
-        boardId, conversationId, runId, workflowId: crypto.randomUUID(),
+        boardId, conversationId, runId, workflowId: window.createId(),
         analysis: String(output.known_context || output.summary || "").trim(),
         proposal: String(output.summary || output.known_context || "").trim(),
         imagePrompt: String(output.image_prompt || "").trim(), questions,
@@ -11229,7 +11479,7 @@
       if (item?.nodeId && CanvasAgentCanvasApi.getBoardId() === pending.boardId) {
         try {
           await CanvasAgentCanvasApi.loadH3CommerceSourceNodes?.([item.nodeId]);
-          CanvasAgentCanvasApi.focusNodes([item.nodeId], {
+          await CanvasAgentCanvasApi.focusNodes([item.nodeId], {
             scope: { boardId: pending.boardId, runId: pending.workflowId },
             assertActive: () => {
               if (state.conversation?.conversationId !== pending.conversationId) throw new Error("当前会话已切换。");
@@ -11492,7 +11742,7 @@
         executionChoice,
         generationState: "not-started",
         generationError: "",
-        workflowId: pending.workflowId || window.crypto?.randomUUID?.() || `proposal-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+        workflowId: pending.workflowId || window.createId(),
         status: "confirmed",
         updatedAt: new Date().toISOString(),
       };
@@ -11688,26 +11938,52 @@
       }), context);
       assertActive();
       if (result?.ok === false || !result?.node_id || result.persisted !== true) throw new Error(result?.error || "主视觉节点未确认保存。");
+      const proposalParts = String(pending.proposal || "").split(/[。；\n]/u);
+      const connectCopy = proposalParts.some(part => /(?:文字|文案|排版)节点[^，]{0,24}(?:连接|连线|接入)[^，]{0,16}(?:主视觉|图片)/u.test(part)
+        && !/(?:不(?:要|必|需(?:要)?|用)?|无需)(?:连接|连线|接入)/u.test(part));
       const board = window.serializeCanvasBoard();
       const node = board.nodes.find(item => item.id === result.node_id);
-      const connected = new Set(board.connections.filter(link => link.to === result.node_id && (link.toPort || "input") === "input")
+      const connected = new Set(board.connections.filter(link => link.to === result.node_id && (link.toPort || "input") === "input"
+        && (!connectCopy || sourceNodeIds.includes(link.from)))
         .map(link => link.from));
       if (!node || node.prompt !== imagePrompt || connected.size !== sourceNodeIds.length || !sourceNodeIds.every(id => connected.has(id))) {
         throw new Error("主视觉提示词或素材连线未通过保存核对，未提交生成。");
       }
+      const copyContent = `${pending.proposal}\n\n${pending.analysis}`;
       const copy = await CanvasAgentCanvasApi.createNode("text", {
         title: "海报 Brief 与排版文案",
-        content: `${pending.proposal}\n\n${pending.analysis}`,
+        content: copyContent,
         x: node.x - 360, y: node.y,
       }, { ...context, confirmedDesignWorkflow: { skillId: pending.skillId, workflowId: workflowId + "-brief" } });
       if (copy?.ok === false || !copy?.node_id || copy.persisted !== true) throw new Error(copy?.error || "海报文案节点未确认保存。");
+      assertActive();
+      if (connectCopy) {
+        const edge = await CanvasAgentCanvasApi.connect({ from_id: copy.node_id, to_id: result.node_id, to_port: "input" }, context);
+        assertActive();
+        if (edge?.ok === false || edge?.persisted !== true) throw new Error(edge?.error || "海报文案连线未确认保存。");
+        const saved = await CanvasAgentCanvasApi.queryPersistedNodes([result.node_id, copy.node_id], context);
+        assertActive();
+        const visual = saved.nodes.find(item => item.id === result.node_id);
+        const text = saved.nodes.find(item => item.id === copy.node_id);
+        const inputs = saved.connections.filter(link => link.to === result.node_id && link.to_port === "input");
+        const expectedSize = parameters.size === "custom" ? `${parameters.width}x${parameters.height}` : parameters.size;
+        if (saved.missing_node_ids.length || saved.next_connection_offset !== null || !Number.isSafeInteger(saved.board_revision)
+          || visual?.kind !== "image" || visual.size !== expectedSize || text?.kind !== "text"
+          || !text.text || !copyContent.startsWith(text.text)
+          || inputs.length !== sourceNodeIds.length + 1
+          || ![...sourceNodeIds, copy.node_id].every(id => inputs.some(link => link.from === id))) {
+          throw new Error("海报文案、画幅或连线保存回读不一致。");
+        }
+      }
       const created = { ...confirmed, status: "workflow-created", outputNodeId: result.node_id };
       if (!await persistCanvasAgentPendingWorkflow(created, conversationId)) throw new Error("节点已保存，会话同步失败；未提交生成。");
       assertActive();
       state.pendingDesignBrief = null;
       card.remove();
       CanvasAgentCanvasApi.selectNodeForAgentPicker?.(result.node_id);
-      addCanvasAgentMessage("assistant", "已保存海报主视觉与可编辑文案，并核对产品参考连线。");
+      addCanvasAgentMessage("assistant", connectCopy
+        ? "已保存海报主视觉、可编辑文案及方案要求的连线，并完成回读。"
+        : "已保存海报主视觉与可编辑文案，并核对产品参考连线。");
       if (created.executionChoice === "create_and_generate") {
         await runCanvasAgentWorkflowGeneration(result.node_id, workflowId, conversationId);
       } else setCanvasAgentStatus("海报节点已保存，尚未生成");
@@ -11884,7 +12160,7 @@
     if (!isCanvasAgentRunActive(runId)) return;
     const run = state.currentRun;
     const normalizedOutputs = Array.isArray(outputs) ? outputs : [];
-    const noProgress = recordCanvasAgentToolBatchProgress(run, normalizedOutputs);
+    const noProgress = await recordCanvasAgentToolBatchProgress(run, normalizedOutputs);
     const latest = await buildCanvasAgentContinuationContext(run);
     if (!isCanvasAgentRunActive(runId)) return;
     state.currentRun.pendingToolCalls = [];
@@ -11945,7 +12221,17 @@
   }
 
   async function buildCanvasAgentContinuationContext(run) {
+    if (!run?.skillId && !run?.activeSkillId && !run?.skillWorkflow
+      && CanvasAgentCore.classifyAgentRequest(run?.contentRoutePrompt || run?.prompt).canvasRead) {
+      return { canvas: { id: run.boardId, scope: "query-by-page" }, visionImages: [] };
+    }
     const board = window.serializeCanvasBoard?.() || {};
+    if (run?.imageReferenceScope) {
+      const ids = run.imageReferenceScope.nodeIds;
+      const canvas = CanvasAgentCore.summarizeCanvasBoard(board, ids);
+      canvas.agent_image_reference_scope = ids;
+      return { canvas };
+    }
     if (run?.usesIntakeMaterials) {
       const sourceIds = run.materialContext.map(ref => ref.nodeId);
       const canvas = CanvasAgentCore.summarizeCanvasBoard(board, sourceIds);
@@ -12030,14 +12316,14 @@
     return stableSerializeCanvasAgentValue({ nodes, connections });
   }
 
-  function recordCanvasAgentToolBatchProgress(run, outputs) {
+  async function recordCanvasAgentToolBatchProgress(run, outputs) {
     if (!run) return false;
     const calls = new Map((Array.isArray(run.pendingToolCalls) ? run.pendingToolCalls : [])
       .map((call) => [String(call.call_id || ""), call]));
     const failures = new Map(run.failedToolDetails || []);
-    outputs.forEach((entry) => {
+    for (const entry of outputs) {
       const call = calls.get(String(entry?.call_id || ""));
-      if (!call) return;
+      if (!call) continue;
       const fingerprint = getCanvasAgentToolCallFingerprint(call);
       const args = call.arguments || {};
       const title = String(args.title || "").trim();
@@ -12054,17 +12340,21 @@
             && entry.output?.persisted && entry.output.node_ids?.includes(run.promptEditNodeId)
             && failure.code === "prompt_edit_target_mismatch";
           if (key !== fingerprint && !correctedParameters && !correctedPromptTarget) continue;
+          if (!failure.callId) {
+            failures.delete(key);
+            continue;
+          }
+          const saved = await updateCanvasAgentConversationItem(
+            `tool_${String(run.id || "run")}_${failure.callId}`,
+            { text: "已自动纠正", status: "completed" },
+            run.conversationId,
+          );
+          if (!saved) continue;
           failures.delete(key);
-          if (!failure.callId) continue;
           const step = document.querySelector(`#canvasAgentMessages [data-tool-run-id="${CSS.escape(run.id)}"][data-tool-call-id="${CSS.escape(failure.callId)}"]`);
           updateCanvasAgentToolStep(step, "recovered", "已自动纠正");
           const label = step?.querySelector(".canvas-agent-tool-status");
           if (label) label.textContent = "已自动纠正";
-          void updateCanvasAgentConversationItem(
-            `tool_${String(run.id || "run")}_${failure.callId}`,
-            { text: "已自动纠正", status: "completed" },
-            run.conversationId,
-          ).catch(() => {});
         }
         if (call.name === "request_design_brief") {
           for (const [key, failure] of failures) {
@@ -12072,7 +12362,7 @@
           }
         }
       }
-    });
+    }
     run.failedToolDetails = [...failures];
     run.failedToolFingerprints = [...failures.keys()];
     run.hadToolFailure = failures.size > 0;
@@ -12332,8 +12622,13 @@
       const recoveredOutput = state.recovery?.completedToolOutputs instanceof Map
         ? state.recovery.completedToolOutputs.get(fingerprint)
         : null;
-      return recoveredOutput
-        ? { state: "completed", output: recoveredOutput, recovered: true }
+      const partialCreation = !state.currentRun?.skillWorkflow && call.name.startsWith("create_")
+        ? [...state.completedToolOutputs.values()].find(item => item.fingerprint === fingerprint
+          && item.output?.code === "reference_connection_failed" && item.output.persisted === true && item.output.node_id)
+        : null;
+      const previousOutput = recoveredOutput || partialCreation?.output;
+      return previousOutput
+        ? { state: "completed", output: previousOutput }
         : { state: "missing", output: null };
     }
     if (entry.fingerprint !== fingerprint) {
@@ -12615,7 +12910,7 @@
       return;
     }
     resetCanvasAgentRun({ keepMessages: true });
-    const runId = "canvas_agent_h3_" + crypto.randomUUID();
+    const runId = "canvas_agent_h3_" + window.createId();
     state.currentRun = {
       ...CanvasAgentCore.createRunState({ id: runId, prompt, paidAllowances: { run_canvas_node: 0 } }),
       boardId, conversationId: state.conversation.conversationId, isH3Commerce: true,
@@ -13321,6 +13616,8 @@
       messageId: state.currentRun.messageId,
       promptEditNodeId: state.currentRun.promptEditNodeId,
       contentRoutePrompt: state.currentRun.contentRoutePrompt,
+      workflowInputReply: state.currentRun.workflowInputReply,
+      imageReferenceScope: state.currentRun.imageReferenceScope,
       conversationContext: state.currentRun.conversationContext,
       skillId: String(prior?.skillId || state.currentRun.skillId || ""),
       implicitSkillRun: Boolean(prior?.implicitSkillRun || state.currentRun.implicitSkillRun),

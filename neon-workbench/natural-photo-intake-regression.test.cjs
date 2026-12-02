@@ -80,29 +80,42 @@ test("空文字发送已选摄影 Skill 时立即生成含 Skill 和图片的用
       return { setAttribute() {}, textContent: "" };
     },
   };
-  const start = ui.indexOf("  function showCanvasAgentPendingSubmission(");
-  assert.ok(start >= 0);
-  const end = ui.indexOf("\n  }", start) + 4;
-  const render = vm.runInNewContext(`(${ui.slice(start, end)})`, {
+  const functions = [
+    "showCanvasAgentPendingSubmission", "isCanvasAgentIndependentRequest",
+    "getCanvasAgentSubmissionAttachments", "createCanvasAgentImageAttachment",
+  ].map(name => {
+    const start = ui.indexOf(`  function ${name}(`);
+    assert.ok(start >= 0, name);
+    const end = ui.indexOf("\n  }", start) + 4;
+    return ui.slice(start, end);
+  });
+  const origin = "http://127.0.0.1:33200";
+  const render = vm.runInNewContext(`${functions.join("\n")}\nshowCanvasAgentPendingSubmission`, {
     document,
+    URL,
+    window: { location: { href: `${origin}/`, origin } },
     performance: { now: () => 10 },
     crypto: { randomUUID: () => "request-photo-empty" },
     state: {
       currentRun: null,
       mentionedNodeIds: new Set(),
       excludedNodeIds: new Set(),
+      materialMentions: new Map(),
+      attachmentOrigins: new Map(),
       conversation: { activeSkillId: "natural-aesthetic-product-photography" },
       skills: [{ id: "natural-aesthetic-product-photography", label: "自然美学产品摄影" }],
     },
     NATURAL_PHOTO_SKILL_ID: "natural-aesthetic-product-photography",
-    CanvasAgentCore: { classifyAgentRequest: () => ({}) },
+    CanvasAgentCore: { classifyAgentRequest: () => ({}), isSkillInvocationProhibited: () => false },
     classifyCanvasAgentContentEdit: () => "",
-    getAgentContextNodes: () => [],
     getAgentNodeReferences: () => [],
+    getAgentNodeById: () => null,
     getCanvasAgentPhotoReferences: () => [{
       type: "image", nodeId: "product-1", name: "商品原图.png", url: "/output/product-1.png",
     }],
     CanvasAgentCanvasApi: { getBoardId: () => "canvas" },
+    showCanvasAgentWaiting: () => {},
+    setCanvasAgentStatus: () => {},
     renderCanvasAgentMessage: (...args) => {
       calls.push(args);
       return element;
@@ -113,10 +126,11 @@ test("空文字发送已选摄影 Skill 时立即生成含 Skill 和图片的用
 
   assert.ok(pending, "the pending user message exists before the Agent response");
   assert.equal(calls[0][0], "user");
-  assert.equal(calls[0][1], "按已选 Skill 执行标准工作流");
+  assert.equal(calls[0][1], "自然美学产品摄影");
   assert.equal(calls[0][2].skillId, "natural-aesthetic-product-photography");
   assert.equal(calls[0][2].skillLabel, "自然美学产品摄影");
   assert.deepEqual(JSON.parse(JSON.stringify(calls[0][2].attachments)), [{
-    type: "image", nodeId: "product-1", name: "商品原图.png", url: "/output/product-1.png",
+    nodeId: "product-1", name: "商品原图.png", url: "/output/product-1.png",
+    mimeType: "image/jpeg", source: "canvas", aliases: [],
   }]);
 });

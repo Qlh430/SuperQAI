@@ -5,6 +5,8 @@ import path from 'node:path'
 import http from 'node:http'
 import { once } from 'node:events'
 import { test } from 'node:test'
+import { execFileSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import { deployComponents } from './component-deploy.mjs'
 
 function fixture(t) {
@@ -23,6 +25,23 @@ function fixture(t) {
   write(runtime, 'neon-workbench.html', '<link href="./neon-workbench.css?v=old"><script src="./neon-workbench.js?v=old"></script>')
   return { root, source, runtime, write, args: { source, runtime, build: false } }
 }
+
+test('browser UUID compatibility files are served from the fixed Stage whitelist', async () => {
+  const { dailyComponents, frontendFiles } = await import('./daily-workbench.mjs')
+  const { componentTargets } = await import('./component-deploy.mjs')
+  const names = dailyComponents('browser-uuid-compatibility')
+  assert.deepEqual(names, ['browser-uuid-compatibility'])
+  for (const target of componentTargets(names)) assert.ok(frontendFiles.has(target), target)
+})
+
+test('development status preflight includes Stage-only components without rejecting read-only verification', () => {
+  const source = fileURLToPath(new URL('./deploy.mjs', import.meta.url))
+  assert.doesNotThrow(() => execFileSync(process.execPath, [source, '--verify-development=frontend'], {
+    cwd: path.dirname(source),
+    stdio: 'pipe',
+    timeout: 20_000,
+  }))
+})
 
 test('frontend group updates JS, CSS and bridge; invalidates both entry points; second update is a no-op', async t => {
   const f = fixture(t)

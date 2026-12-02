@@ -18,6 +18,8 @@
   ]);
   const IMAGE_RESOLUTION_DESCRIPTION = "图片输出档位；必须传标准值 512/1/2/4/auto，用户要求 2K 时传“2”，未指定时传 null";
   const TOOL_TITLES = Object.freeze({
+    query_canvas_nodes: "查询画布节点",
+    bind_canvas_image_history: "引用历史图片",
     create_text_node: "创建文字节点",
     create_image_node: "创建图片节点",
     generate_image_to_gallery: "生成图片并创建图集",
@@ -203,6 +205,19 @@
     defineCapability("canvas.node.focus", "focus_canvas_nodes", "定位、高亮并将当前画布节点居中显示；不会移动节点。", "safe", {
       node_ids: stringArraySchema("要定位的当前画布节点 ID", MAX_BATCH_TARGETS),
     }, MAX_BATCH_TARGETS),
+    defineCapability("canvas.node.query", "query_canvas_nodes", "分页读取当前画布（含离屏节点），不会定位或选中节点。无节点 ID 时按画布顺序浏览，用返回的 next_cursor 继续；按名称查找时也须读到最后一页。details 可读取本页节点的上下游连线、分组、提示词和当前结果摘要。", "safe", {
+      node_ids: stringArraySchema("指定节点 ID；遍历整个画布时传空数组", 20),
+      name: nullableStringSchema("名称包含的文字，不筛选时传 null"),
+      kind: nullableStringSchema("节点类型，不筛选时传 null"),
+      details: booleanSchema("是否读取参数、素材状态及上下游连线"),
+      cursor: nullableStringSchema("首访传 null，后续使用上页 next_cursor"),
+      connection_offset: integerSchema("详情连线分页偏移；默认 0，使用 next_connection_offset 继续", 0, 1000000),
+    }, 20, { baseline: true, readOnly: true }),
+    defineCapability("image.history.bind", "bind_canvas_image_history", "将指定历史原图固定为当前画布普通 API 图片节点的参考。不会切换来源节点版本，不提交生成。", "safe", {
+      node_id: stringSchema("目标图片生成节点 ID"),
+      source_node_id: stringSchema("历史来源节点 ID"),
+      history_id: stringSchema("源节点历史图片 ID"),
+    }, 1, { baseline: true }),
     defineCapability("canvas.node.organize", "organize_canvas_nodes", "将当前画布或指定节点按清晰布局自动整理，并可将视图居中到整理结果。未提供节点时整理当前画布的普通节点。", "safe", {
       node_ids: stringArraySchema("要整理的节点 ID；传空数组时整理当前画布", MAX_BATCH_TARGETS),
       direction: enumSchema("排列方式", ["auto", "row", "column", "grid"]),
@@ -314,6 +329,10 @@
   ]);
 
   const enabledCapabilities = CAPABILITY_REGISTRY.filter(item => creationPolicy?.isCapabilityAvailable?.(item.tool.name) !== false);
+  const nonGeneralCapabilities = new Set(["image.generate-to-gallery", "creative.batch.confirm",
+    "node.gallery.create", "node.loop.create", "grid.extract", "director3d.animate"]);
+  const GENERAL_CAPABILITY_IDS = Object.freeze(enabledCapabilities.filter(({ id }) =>
+    !id.startsWith("skill.") && !id.startsWith("video.h3-commerce.") && !nonGeneralCapabilities.has(id)).map(({ id }) => id));
   const CAPABILITY_BY_ID = new Map(enabledCapabilities.map((item) => [item.id, item]));
   const CAPABILITY_BY_TOOL = new Map(enabledCapabilities.map((item) => [item.tool.name, item]));
 
@@ -336,9 +355,9 @@
         }),
         outputSchema: MCP_TOOL_OUTPUT_SCHEMA,
         annotations: Object.freeze({
-          readOnlyHint: false,
+          readOnlyHint: Boolean(options.readOnly),
           destructiveHint: destructive,
-          idempotentHint: false,
+          idempotentHint: Boolean(options.readOnly),
           openWorldHint: options.openWorld === true || risk === "paid",
         }),
       }),
@@ -532,6 +551,7 @@
     DIRECTOR3D_SHOT_PRESETS,
     DIRECTOR3D_CAMERA_MOTIONS,
     CAPABILITY_REGISTRY: Object.freeze(enabledCapabilities),
+    GENERAL_CAPABILITY_IDS,
     getCapability,
     getCapabilityByToolName,
     getMcpTools,

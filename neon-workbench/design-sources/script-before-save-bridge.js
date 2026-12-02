@@ -5106,7 +5106,7 @@ function initializeOnlineStatus() {
 function getOnlineClientId() {
   let id = localStorage.getItem(ONLINE_CLIENT_STORAGE_KEY);
   if (!id) {
-    id = `client_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+    id = `client_${createId()}`;
     localStorage.setItem(ONLINE_CLIENT_STORAGE_KEY, id);
   }
   return id;
@@ -25479,8 +25479,10 @@ async function createAgentCanvasNode(kind, args = {}, context) {
     throw new Error("该节点在当前版本已停用，请使用标准组与独立素材节点。");
   }
   const anchorId = args.source_node_id || args.reference_node_ids?.[0] || "";
+  const referenceIds = Array.isArray(args.reference_node_ids) ? args.reference_node_ids : [];
+  await loadAgentCanvasOwnedNodes([anchorId, ...referenceIds].filter(Boolean), context);
   const anchor = anchorId ? findAgentOwnedCanvasNode(anchorId, context) : null;
-  (Array.isArray(args.reference_node_ids) ? args.reference_node_ids : []).forEach((id) => findAgentOwnedCanvasNode(id, context));
+  referenceIds.forEach((id) => findAgentOwnedCanvasNode(id, context));
   const hasExplicitPoint = hasCanvasAgentNumber(args.x) && hasCanvasAgentNumber(args.y);
   const point = getAgentCanvasPoint(args, anchor);
   let node;
@@ -25996,8 +25998,10 @@ async function arrangeAgentCanvasNodes(args = {}, context) {
   return { node_ids: nodes.map((node) => node.dataset.id), nodes: nodes.map(getAgentCanvasNodeResult), direction };
 }
 
-function focusAgentCanvasNodes(ids, context) {
-  const nodes = (Array.isArray(ids) ? ids : []).map((id) => findAgentOwnedCanvasNode(id, context));
+async function focusAgentCanvasNodes(ids, context) {
+  const nodeIds = Array.isArray(ids) ? ids : [];
+  await loadAgentCanvasOwnedNodes(nodeIds, context);
+  const nodes = nodeIds.map((id) => findAgentOwnedCanvasNode(id, context));
   if (!nodes.length) throw new Error("请先指定要定位的画布节点。");
   const focused = focusAgentCanvasNodesInViewport(nodes);
   assertCanvasAgentContext(context);
@@ -26062,6 +26066,182 @@ function resolveAgentCanvasOrganizationDirection(requested, nodes) {
   return "grid";
 }
 
+async function queryAgentCanvasNodes(args, context, { persistedOnly = false } = {}) {
+  const boardId = assertCanvasAgentContext(context);
+  const signal = context.scope.abortSignal;
+  const requested = [...new Set(args.node_ids || [])];
+  const pending = persistedOnly ? [] : canvasPagedStore.getPendingOperations();
+  const changedNodes = new Map(pending.filter(op => op.type.startsWith("node."))
+    .map(op => [String(op.entityId), op.type === "node.delete" ? null : op.after]));
+  const projections = model => ({
+    id: String(model.id), kind: model.kind, x: model.x, y: model.y,
+    title: String(model.nodeTitle || model.groupTitle || model.textName || model.imageName
+      || model.mediaName || model.text || "").trim().slice(0, 160),
+  });
+  const read = async (suffix, query) => {
+    const response = await fetch(`${CANVAS_BOARDS_API_URL}/${encodeURIComponent(boardId)}/${suffix}?${query}`, { signal });
+    const result = await response.json().catch(() => ({}));
+    assertCanvasAgentContext(context);
+    if (!response.ok) throw new Error(result.error || "无法读取当前画布。");
+    return result;
+  };
+  const cursor = String(args.cursor || "");
+  const cursorParts = /^(\d+):(\d+)$/.exec(cursor);
+  if (cursor && !cursorParts) throw new Error("请使用上页返回的查询游标。");
+  const persisted = canvasState.activeBoardPersisted;
+  let nextCursor = null;
+  let revision = null;
+  let page = [];
+  let detail = null;
+  if (!requested.length && persisted) {
+    const result = await read("export-page", new URLSearchParams({
+      entity: "agent-nodes", limit: args.details ? "8" : "20", cursor: cursorParts?.[2] || "",
+    }));
+    if (result.entity !== "agent-nodes" || !Array.isArray(result.items) || !Number.isSafeInteger(result.boardRevision)
+        || cursorParts && Number(cursorParts[1]) !== result.boardRevision) {
+      throw new Error("画布查询快照已改变或不可用，请从第一页重新读取。");
+    }
+    revision = result.boardRevision;
+    page = result.items.flatMap(item => {
+      if (!changedNodes.has(item.id)) return [item];
+      const updated = changedNodes.get(item.id);
+      return updated ? [projections(updated)] : [];
+    });
+    nextCursor = result.nextCursor ? `${revision}:${result.nextCursor}` : null;
+  } else if (!requested.length) {
+    const models = canvasVirtualStore.values();
+    const offset = Number(cursorParts?.[2] || 0);
+    const size = args.details ? 8 : 20;
+    page = models.slice(offset, offset + size).map(projections);
+    nextCursor = offset + size < models.length ? `0:${offset + size}` : null;
+  }
+  const ids = requested.length ? requested : args.details ? page.map(node => node.id) : [];
+  if (ids.length && persisted) {
+    const query = new URLSearchParams();
+    ids.filter(id => !changedNodes.has(id)).forEach(id => query.append("nodeId", id));
+    if (query.size) {
+      detail = await read("nodes", query);
+      if (!Array.isArray(detail.nodes) || revision !== null && detail.boardRevision !== revision) {
+        throw new Error("画布在读取详情时已改变，请重新查询。");
+      }
+    }
+  }
+  const storedNodes = new Map((detail?.nodes || []).map(node => [String(node.id), node]));
+  const models = ids.flatMap(id => {
+    const entry = changedNodes.has(id) ? changedNodes.get(id)
+      : storedNodes.get(id) || (!persistedOnly ? canvasVirtualStore.get(id) : null);
+    return entry ? [entry] : [];
+  });
+  if (requested.length) page = models.map(projections);
+  const name = String(args.name || "").trim().toLowerCase();
+  page = page.filter(node => (!args.kind || node.kind === args.kind) && (!name || node.title.toLowerCase().includes(name)));
+  const pageIds = new Set(page.map(node => node.id));
+  const edges = new Map([...(detail?.connections || []), ...(persistedOnly ? [] : canvasState.connections)]
+    .map(edge => [getCanvasConnectionId(edge), edge]));
+  for (const op of pending) {
+    if (op.type === "connection.delete") edges.delete(op.entityId);
+    if (op.type === "connection.upsert") edges.set(op.entityId, op.after);
+  }
+  const allConnections = args.details ? [...edges.values()]
+    .filter(edge => pageIds.has(String(edge.from)) || pageIds.has(String(edge.to)))
+    .sort((left, right) => getCanvasConnectionId(left).localeCompare(getCanvasConnectionId(right))) : [];
+  const connectionOffset = Math.max(0, Math.trunc(Number(args.connection_offset) || 0));
+  const connectionLimit = 80;
+  const connections = allConnections.slice(connectionOffset, connectionOffset + connectionLimit);
+  const summaries = args.details ? CanvasAgentCore.summarizeCanvasBoard({ id: boardId, nodes: models, connections: [] },
+    [...pageIds]).nodes : [];
+  const omitMediaUrls = value => {
+    if (Array.isArray(value)) return value.map(omitMediaUrls);
+    if (!value || typeof value !== "object") return value;
+    return Object.fromEntries(Object.entries(value).filter(([key]) => !/(?:^|_)(?:url|src)$/i.test(key))
+      .map(([key, item]) => [key, omitMediaUrls(item)]));
+  };
+  const byId = new Map(summaries.map(node => [String(node.id), node]));
+  const modelById = new Map(models.map(node => [String(node.id), node]));
+  return {
+    board_id: boardId,
+    board_revision: revision ?? detail?.boardRevision ?? null,
+    next_cursor: nextCursor,
+    nodes: page.map(node => {
+      const model = modelById.get(node.id);
+      const history = model?.generationHistory || model?.videoHistory;
+      return {
+        ...node, ...omitMediaUrls(byId.get(node.id)), title: node.title,
+        selected: canvasState.selectedIds.has(node.id),
+        ...(Array.isArray(history) ? {
+          history_count: history.length,
+          current_history_id: model.currentGenerationId || model.videoActiveId || "",
+          history: history.slice(-8).reverse().map(item => ({
+            id: item.id, kind: item.kind, name: String(item.name || "").slice(0, 160),
+          })),
+        } : {}),
+      };
+    }),
+    missing_node_ids: requested.filter(id => !models.some(node => String(node.id) === id)),
+    pending_new_node_ids: requested.length || cursor ? [] : pending.filter(op => op.type === "node.upsert" && !op.before)
+      .slice(0, 20).map(op => op.entityId),
+    connection_count: connections.length,
+    connections: connections.map(edge => ({
+      from: edge.from, to: edge.to, from_port: edge.fromPort || "output", to_port: edge.toPort || "input",
+    })),
+    total_connection_count: allConnections.length,
+    next_connection_offset: connectionOffset + connections.length < allConnections.length
+      ? connectionOffset + connections.length : null,
+  };
+}
+async function bindAgentCanvasImageHistory(args, context) {
+  if (args.node_id === args.source_node_id) throw new Error("不能将节点自身的历史图片连接到自身。");
+  await loadAgentCanvasOwnedNodes([args.node_id, args.source_node_id], context);
+  const target = findAgentOwnedCanvasNode(args.node_id, context);
+  const field = target.querySelector(".canvas-node-prompt");
+  if (!isCanvasImageGenerator(target) || !field || target.dataset.photoFidelity ||
+      (target.dataset.canvasEngine || "api") !== "api") throw new Error("请选普通 API 图片生成节点作为历史图参考目标。");
+  const history = getCanvasH3ImageHistory(args.source_node_id);
+  const version = history.find(item => item.kind === "image" && String(item.id) === args.history_id);
+  const url = version?.savedUrl || version?.src;
+  if (!url) throw new Error("指定的图片历史版本不存在或没有原图。");
+  const previous = readCanvasPromptMentions(target, field.value);
+  if (findUnboundCanvasPromptMentions(field.value, previous).length) throw new Error("目标提示词有未绑定的素材编号，请先处理。");
+  const existing = previous.find(item => item.sourceNodeId === args.source_node_id);
+  if (existing && existing.resultId !== args.history_id) throw new Error("已引用该节点的另一个版本，请先明确移除旧引用。");
+  const pinned = window.CanvasReferenceBridge.pinPromptMaterial({ targetNodeId: args.node_id,
+    item: { sourceNodeId: args.source_node_id, sourcePort: "output", type: "image", url, resultId: args.history_id } });
+  if (pinned.resultId !== args.history_id || pinned.url !== url) throw new Error("无法核验指定历史图片的原图。");
+  const used = new Set(previous.filter(item => item.type === "image").map(item => Number(item.label.match(/\d+$/)[0])));
+  const slot = [1, 2, 3, 4].find(number => !used.has(number));
+  if (!existing && !slot) throw new Error("图片引用已满，请先移除不需要的参考图。");
+  if (!existing) {
+    const incoming = getCanvasIncomingRefs(args.node_id);
+    const otherUrls = new Set([...previous.filter(item => item.type === "image").map(item => item.url),
+      ...incoming.filter(item => item.sourceNodeId !== args.source_node_id).map(item => item.originalUrl || item.url)]);
+    otherUrls.add(url);
+    if (otherUrls.size > 4) throw new Error("历史图加入后将超过四张参考图，未修改节点。");
+  }
+  const label = existing?.label || `@图${slot}`;
+  const result = await executeAndSaveAgentCanvasOperation(() => {
+    if (!existing) {
+      const prefix = field.value ? `${field.value}\n` : "";
+      field.value = `${prefix}${label}`;
+      setCanvasPromptMentions(target, [...previous, { ...pinned, label, offset: prefix.length }]);
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+      window.FloraGeneratorComposer?.sync?.(target);
+      updateCanvasNodeRefs(target);
+    }
+    return { node_id: args.node_id, source_node_id: args.source_node_id, history_id: args.history_id, label };
+  }, [], context);
+  if (!result.persisted) return result;
+  try {
+    const { node } = await CanvasAgentCanvasApi.readNodePersisted(args.node_id, context);
+    if (!node.promptMentions?.some(item => item.sourceNodeId === args.source_node_id &&
+        item.resultId === args.history_id && item.url === url && item.label === label)) {
+      throw new Error("历史原图绑定未保存。");
+    }
+    return result;
+  } catch (error) {
+    assertCanvasAgentContext(context);
+    return { ...result, ok: false, persisted: false, code: "history_reference_readback_failed", error: `历史参考回读失败：${error.message}` };
+  }
+}
 async function organizeAgentCanvasNodes(args = {}, context) {
   assertCanvasAgentContext(context);
   if (canvasOperationFlushPromise) await canvasOperationFlushPromise;
@@ -26366,7 +26546,8 @@ async function openAgentCanvasMaskEditor(id, context) {
   return { node_id: node.dataset.id, editor_open: true, focused: true };
 }
 
-function connectAgentCanvasNodes(args = {}, context) {
+async function connectAgentCanvasNodes(args = {}, context) {
+  await loadAgentCanvasOwnedNodes([args.from_id, args.to_id].filter(Boolean), context);
   const from = findAgentOwnedCanvasNode(args.from_id, context);
   const to = findAgentOwnedCanvasNode(args.to_id, context);
   connectCanvasNodes(from.dataset.id, to.dataset.id, args.to_port || "input");
@@ -27201,6 +27382,9 @@ const CanvasAgentCanvasApi = Object.freeze({
   updateGrid: updateAgentCanvasGrid,
   extractGrid: extractAgentCanvasGrid,
   focusNodes: focusAgentCanvasNodes,
+  queryNodes: queryAgentCanvasNodes,
+  queryPersistedNodes: (node_ids, context, connection_offset = 0) => queryAgentCanvasNodes({ node_ids, details: true, connection_offset }, context, { persistedOnly: true }),
+  bindImageHistory: bindAgentCanvasImageHistory,
   organizeNodes: organizeAgentCanvasNodes,
   cropImage: cropAgentCanvasImage,
   upscaleImage: upscaleAgentCanvasImage,
@@ -30884,9 +31068,18 @@ function resizeChatPrompt() {
 }
 
 function createId() {
-  if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
-  const random = Math.random().toString(36).slice(2, 10);
-  return `${Date.now().toString(36)}-${random}`;
+  const cryptoApi = globalThis.crypto;
+  if (typeof cryptoApi?.randomUUID === "function") return cryptoApi.randomUUID();
+  if (typeof cryptoApi?.getRandomValues !== "function") {
+    throw new Error("当前运行环境缺少安全随机数能力，无法安全创建素材或任务标识。");
+  }
+
+  const bytes = new Uint8Array(16);
+  cryptoApi.getRandomValues(bytes);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
 function fillSelect(select, values) {
@@ -32281,7 +32474,7 @@ async function uploadCanvasImageFile(file, options = {}) {
 async function uploadImageFileInChunks(file, options = {}) {
   const chunkSize = 4 * 1024 * 1024;
   const total = Math.ceil(file.size / chunkSize);
-  const uploadId = crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}_${Math.random().toString(16).slice(2)}`;
+  const uploadId = createId();
   let completed = null;
 
   for (let index = 0; index < total; index += 1) {
@@ -32342,7 +32535,7 @@ async function uploadCanvasMediaFile(file) {
 async function uploadMediaFileInChunks(file) {
   const chunkSize = 4 * 1024 * 1024;
   const total = Math.ceil(file.size / chunkSize);
-  const uploadId = crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}_${Math.random().toString(16).slice(2)}`;
+  const uploadId = createId();
   let completed = null;
   for (let index = 0; index < total; index += 1) {
     const chunk = file.slice(index * chunkSize, Math.min(file.size, (index + 1) * chunkSize));

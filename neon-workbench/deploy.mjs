@@ -188,6 +188,28 @@ export function patchQwenImage21Composition(text) {
   return patched;
 }
 const source = dirname(fileURLToPath(import.meta.url))
+if (process.argv.includes("--sync-desktop-frontend")) {
+  const valid = new Set(["--sync-desktop-frontend", "--verify-only"])
+  if (!process.argv.slice(2).every(arg => valid.has(arg))) throw new Error("桌面前端同步必须单独运行。")
+  const { development } = createRequire(import.meta.url)("../release-tools/release-source-sync.cjs")
+  const { frontendFiles } = await import("./daily-workbench.mjs")
+  const { syncVerifiedDesktopFrontend } = await import("./component-deploy.mjs")
+  const baseline = await development(resolve(source, ".."))
+  if (!baseline.active.startsWith("dev-preview-") || baseline.processState !== "一致且已验证") {
+    throw new Error("桌面同步只允许指纹一致的活动开发 Runtime，禁止写入稳定版或未验证进程。")
+  }
+  const pendingFrontend = baseline.pending.filter(entry => frontendFiles.has(entry.path))
+  if (pendingFrontend.length) throw new Error("固定工作台与源码存在差异：" + pendingFrontend.map(entry => entry.path).join("、"))
+  const result = syncVerifiedDesktopFrontend({
+    source,
+    runtime: baseline.app,
+    stage: baseline.stage,
+    files: baseline.effective.filter(file => file.origin === "fixed-stage"),
+    verifyOnly: process.argv.includes("--verify-only"),
+  })
+  console.log(JSON.stringify({ ...result, runtime: baseline.app }, null, 2))
+  process.exit(0)
+}
 if (process.argv.includes("--update-natural-photo-private-skill")) {
   const valid = new Set(["--update-natural-photo-private-skill", "--verify-only"])
   if (!process.argv.slice(2).every(arg => valid.has(arg))) throw new Error("私人摄影更新不能与其他部署选项合并。")
@@ -210,12 +232,22 @@ const dailyMode = process.argv.includes('--daily-workbench')
 const backendMode = process.argv.includes('--workbench-backend')
 const backendFilesArg = process.argv.find(arg => arg.startsWith('--backend-files='))
 const onlyBackendFiles = backendFilesArg?.slice('--backend-files='.length).split(',').filter(Boolean)
-if (backendFilesArg && (!backendMode || !onlyBackendFiles.length)) throw new Error('必须为开发后端指定有效的白名单文件。')
+const agentWorkflowBackend = ["canvas-agent-core.js", "canvas-agent-runtime.js", "canvas-agent-capabilities.js",
+  "canvas-query-service.js", "canvas-db-worker.js"]
+const completeAgentWorkflowBackend = onlyBackendFiles?.length === agentWorkflowBackend.length
+  && agentWorkflowBackend.every(file => onlyBackendFiles.includes(file))
+const updateCoreSkillBinding = ["canvas-agent-runtime.js", "skills/canvas-agent-core/SKILL.md", "skills/upscale-image/SKILL.md"]
+  .every(file => onlyBackendFiles?.includes(file))
+const updateAgentDecisions = ["canvas-agent-core.js", "canvas-agent-runtime.js", "canvas-agent-http-api.js", "skill-registry.js"]
+  .every(file => onlyBackendFiles?.includes(file))
+const isolatedCompatibilityPreview = process.argv.includes('--dev-preview=build') && process.argv.includes('--compatibility-preview')
+if (backendFilesArg && ((!backendMode && !isolatedCompatibilityPreview) || !onlyBackendFiles.length)) throw new Error('必须为开发后端或独立兼容性预览指定有效的白名单文件。')
 let backendRuntime
 if (backendMode) {
   const backendComponents = process.argv.find(arg => arg.startsWith('--components='))?.slice('--components='.length).split(',').filter(Boolean) || []
   const backendArgs = process.argv.slice(2).filter(arg => arg !== '--verify-components' && arg !== backendFilesArg)
-  if (backendArgs.length !== 2 || !backendComponents.length || backendComponents.some(name => !['qwen-tts-backend', 'canvas-redraw-backend', 'media-naming-backend', 'minimax-h3-quality-backend', 'canvas-agent-backend', 'skill-management-backend', 'chat-backend', 'release-host-sync', 'skill-wizard-backend', 'h3-commerce-backend', 'h3-commerce-package-backend'].includes(name))) throw new Error('后端/桌面独立部署仅允许显式宿主组件，禁止叠加前端、候选或任意目标参数。')
+  const nativeUuid = backendComponents.length === 1 && backendComponents[0] === 'browser-uuid-compatibility'
+  if (backendArgs.length !== 2 || !backendComponents.length || !nativeUuid && backendComponents.some(name => !['qwen-tts-backend', 'canvas-redraw-backend', 'media-naming-backend', 'minimax-h3-quality-backend', 'canvas-agent-backend', 'skill-management-backend', 'chat-backend', 'release-host-sync', 'skill-wizard-backend', 'h3-commerce-backend', 'h3-commerce-package-backend'].includes(name))) throw new Error('后端/桌面独立部署仅允许显式宿主组件，禁止叠加前端、候选或任意目标参数。')
   if (backendComponents.includes('h3-commerce-package-backend') && backendComponents.length !== 1) throw new Error('H3 方案后端只能单独定向同步。')
   const { runningBackend, dailyPaths } = await import('./daily-workbench.mjs')
   await runningBackend(source)
@@ -225,7 +257,7 @@ if (backendMode) {
 }
 let dailyTarget
 if (dailyMode) {
-  if (process.argv.slice(2).some(arg => arg !== '--daily-workbench' && !arg.startsWith('--components='))) throw new Error('日常开发入口只接受前端组件白名单，不能叠加候选、发布或自定义目标参数。')
+  if (process.argv.slice(2).some(arg => arg !== '--daily-workbench' && arg !== '--verify-components' && !arg.startsWith('--components='))) throw new Error('日常开发入口只接受前端组件白名单，不能叠加候选、发布或自定义目标参数。')
   const { assertDailyTarget, dailyPaths, dailyComponents } = await import('./daily-workbench.mjs')
   const names = dailyComponents(process.argv.find(arg => arg.startsWith('--components='))?.slice('--components='.length))
   dailyTarget = assertDailyTarget(source, dailyPaths(source).stage, names)
@@ -258,6 +290,12 @@ if (previewMode === 'build') {
     return !isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep)
   }
   if (isWithin(portableRoot, previewRoot) || isWithin(previewRoot, portableRoot)) throw new Error('开发预览构建目录不能与原工作台安装重叠。')
+  if (isolatedCompatibilityPreview) {
+    const previewPath = relativePath(resolve(source, '../.planning'), previewRoot).split(sep).join('/')
+    if (!/^(?!release-)[a-z0-9-]+\/portable-qa\/\.ai-runtime\/versions\/\d+\.\d+\.\d+-win-x64$/.test(previewPath)) {
+      throw new Error('兼容性预览仅允许写入独立验收目录。')
+    }
+  }
   for (const required of ['desktop-shell.js', 'script.js', 'server.js', 'package.json']) {
     if (!existsSync(join(runtime, required))) throw new Error(`开发预览构建目录缺少 ${required}，已停止部署。`)
   }
@@ -267,9 +305,14 @@ if (previewMode === 'build' && !selectedComponents) throw new Error('开发预�
 if (selectedComponents) {
   const { deployComponents, stageOnlyComponents } = await import('./component-deploy.mjs')
   const names = selectedComponents.slice('--components='.length).split(',')
-  if (names.some(name => stageOnlyComponents.includes(name)) && (!dailyMode || names.length !== 1)) throw new Error('定向组件只能单独同步到固定开发工作台。')
+  const compatibilityFrontendPreview = isolatedCompatibilityPreview && names.length === 1
+    && ['browser-uuid-compatibility', 'canvas-agent-decisions'].includes(names[0])
+  const nativeUuid = backendMode && names.length === 1 && names[0] === 'browser-uuid-compatibility'
+  if (isolatedCompatibilityPreview && !compatibilityFrontendPreview && !(names.length === 1 && names[0] === 'release-host-sync' && onlyBackendFiles?.length)) throw new Error('兼容性预览仅允许定向组件。')
+  if (!verifyDevelopment && !compatibilityFrontendPreview && !nativeUuid && names.some(name => stageOnlyComponents.includes(name)) && (!dailyMode || names.length !== 1)) throw new Error('定向组件只能单独同步到固定开发工作台。')
   const verifyOnly = Boolean(verifyDevelopment) || process.argv.includes('--verify-components')
-  const result = await deployComponents({ source, runtime, names, build: !verifyOnly, verifyOnly, onlyFiles: onlyBackendFiles, transforms: {
+  const result = await deployComponents({ source, runtime, names, build: !verifyOnly, verifyOnly, onlyFiles: onlyBackendFiles,
+    preserveNativeFrontend: nativeUuid, transforms: {
     ...(dailyMode && names.includes("canvas-agent-cutout") ? {
       "script.js": () => readFileSync(join(runtime, "script.js"), "utf8"),
       "canvas-agent-capabilities.js": () => readFileSync(join(runtime, "canvas-agent-capabilities.js"), "utf8"),
@@ -305,7 +348,7 @@ if (selectedComponents) {
           .replace(ensure, () => ensureReplacement).replace(guard, () => guardReplacement)
       },
     } : {}),
-    ...(backendMode && names.includes("release-host-sync") && onlyBackendFiles?.includes("canvas-agent-core.js") ? {
+    ...(backendMode && names.includes("release-host-sync") && !completeAgentWorkflowBackend && !updateAgentDecisions && onlyBackendFiles?.includes("canvas-agent-core.js") ? {
       "canvas-agent-core.js": text => {
         const active = readFileSync(join(runtime, "canvas-agent-core.js"), "utf8")
         const imageObject = /^    const imageObject = [^\r\n]*$/m
@@ -316,7 +359,8 @@ if (selectedComponents) {
         return active.replace(imageObject, () => replacement)
       },
     } : {}),
-    ...(backendMode && names.includes("release-host-sync") && onlyBackendFiles?.includes("skills/canvas-agent-core/SKILL.md") ? {
+    ...(backendMode && names.includes("release-host-sync") && !updateCoreSkillBinding
+      && onlyBackendFiles?.includes("skills/canvas-agent-core/SKILL.md") ? {
       "skills/canvas-agent-core/SKILL.md": text => {
         const active = readFileSync(join(runtime, "skills/canvas-agent-core/SKILL.md"), "utf8")
         const capabilities = /^  capabilities: \[[^\r\n]*\]$/m
@@ -328,7 +372,8 @@ if (selectedComponents) {
         return active.replace(capabilities, () => updated)
       },
     } : {}),
-    ...(backendMode && names.includes("release-host-sync") && onlyBackendFiles?.includes("canvas-agent-runtime.js") ? {
+    ...(backendMode && names.includes("release-host-sync") && !completeAgentWorkflowBackend
+      && !updateCoreSkillBinding && !updateAgentDecisions && onlyBackendFiles?.includes("canvas-agent-runtime.js") ? {
       "canvas-agent-runtime.js": text => {
         const active = readFileSync(join(runtime, "canvas-agent-runtime.js"), "utf8")
         const replacements = [

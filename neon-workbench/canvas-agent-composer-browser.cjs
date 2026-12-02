@@ -12,9 +12,14 @@ const footerPositionOnly = process.argv.includes("--footer-position");
 const attachmentsOnly = process.argv.includes("--attachments");
 const selectedPromptOnly = process.argv.includes("--selected-prompt");
 const intentOnly = process.argv.includes("--intent");
+const workflowResumeOnly = process.argv.includes("--workflow-resume");
+const workflowRequest = "请创建产品宣传视频工作流，只搭建，不生成。";
+const workflowInput = "产品是深青色随行杯，投放电商短视频。";
 const sidePanelsOnly = process.argv.includes("--side-panels");
 const skillCoversOnly = process.argv.includes("--skill-covers");
-const posterOnly = process.argv.includes("--poster");
+const approvedPosterOnly = process.argv.includes("--approved-poster");
+const posterConfirmationOnly = process.argv.includes("--poster-confirmation");
+const posterOnly = process.argv.includes("--poster") || approvedPosterOnly || posterConfirmationOnly;
 const creativeBatchOnly = process.argv.includes("--creative-batch");
 const governanceOnly = process.argv.includes("--governance");
 const skillSubmissionOnly = process.argv.includes("--skill-submission");
@@ -76,7 +81,9 @@ description: 自然美学产品摄影
 
 摄影知识：用漫射光保留真实材质。`);
     return createCanvasAgentHttpApi({
-      CanvasAgentConversation, CanvasAgentRuntime, conversationStore: { get() {} }, normalizeBoardId: String,
+      CanvasAgentConversation, CanvasAgentRuntime,
+      conversationStore: { get: (id, owner, conversationId) => ({ boardId: id, conversationId }) },
+      normalizeBoardId: String,
       skillRegistry: { loadAgentCatalog: () => ({ business: [photography] }) },
       agentModelSettings: { getRoute: () => ({ candidateOrder: [], autoFallback: false }) },
       ensureReferencedResource: async () => ({ id: boardId }),
@@ -160,7 +167,7 @@ async function run() {
     conversation.activeSkillId = "commercial-product-photography-10";
     conversation.generationSettings = { mode: "agent", automatic: true, type: "image", model: "", size: "auto", resolution: "" };
   }
-  if (posterOnly) conversation.activeSkillId = "poster-design";
+  if (posterOnly && !approvedPosterOnly) conversation.activeSkillId = "poster-design";
   page.on("pageerror", error => errors.push(error.message));
   let saveFault = "";
   let saveAttempts = [];
@@ -173,8 +180,8 @@ async function run() {
       return route.fulfill({ body: image, contentType: "image/png" });
     }
     if (posterOnly && url.pathname === "/output/qa-poster-result.png") return route.fulfill({ body: image, contentType: "image/png" });
-    if ((selectedPromptOnly || governanceOnly || skillSubmissionOnly) && process.argv.includes("--source")
-      && ["/canvas-agent-ui.js", "/canvas-agent-conversation.js", "/canvas-agent.css"].includes(url.pathname)) {
+    if ((selectedPromptOnly || governanceOnly || skillSubmissionOnly || intentOnly || workflowResumeOnly || approvedPosterOnly || posterConfirmationOnly) && process.argv.includes("--source")
+      && ["/canvas-agent-core.js", "/canvas-agent-ui.js", "/canvas-agent-conversation.js", "/canvas-agent.css"].includes(url.pathname)) {
       return route.fulfill({ path: path.join(__dirname, "../host-sources/app", url.pathname.slice(1)),
         contentType: url.pathname.endsWith(".css") ? "text/css" : "text/javascript" });
     }
@@ -298,6 +305,14 @@ async function run() {
       if (finishTurn) await finishTurn.promise;
       const body = request.postDataJSON();
       const images = body.vision_images || [];
+      if (workflowResumeOnly) {
+        promptTurns.push(body);
+        const response = promptTurns.length === 1 ? "请提供产品和投放渠道。" : "已收到资料，继续核对当前画布。";
+        return route.fulfill({ json: {
+          request_id: body.request_id, message_id: body.message_id,
+          response_id: `qa-workflow-${promptTurns.length}`, message: response, tool_calls: [],
+        } });
+      }
       if (skillSubmissionOnly) {
         promptTurns.push(body);
         if (body.prompt.includes("隔离模型失败")) return route.fulfill({ status: 400, json: { error: "隔离模型请求失败。" } });
@@ -443,7 +458,20 @@ async function run() {
           ...(images.length ? { vision_receipt: { count: images.length, mime_type: "image/jpeg" } } : {}),
         } });
       }
+      if (approvedPosterOnly) {
+        promptTurns.push(body);
+        return route.fulfill({ json: { request_id: body.request_id, message_id: body.message_id,
+          response_id: `qa-approved-poster-${promptTurns.length}`, tool_calls: [],
+          message: "海报方案：晨光下的米白保温杯，暖米白与深棕。主标题「带一口热」。将排版文案放入文字节点并连接图片节点。" } });
+      }
       if (posterOnly) {
+        if (body.prompt.startsWith("任务阶段：先理解已提交需求")) {
+          return route.fulfill({ json: { request_id: body.request_id, message_id: body.message_id,
+            response_id: "qa-poster-intake", tool_calls: [],
+            vision_receipt: { count: images.length, mime_type: "image/jpeg" },
+            message: JSON.stringify({ collection: { title: "海报信息收集", steps: [] },
+              knownValues: {}, collectFields: [], missingImageSteps: [], imageMatches: [], analysis: "已有产品资料足够策划。" }) } });
+        }
         promptTurns.push(body);
         assert.equal(body.skill_workflow, true);
         assert.equal(body.skill_id, "poster-design");
@@ -453,15 +481,15 @@ async function run() {
         assert.ok(images.every(pixel => /^data:image\/jpeg;base64,/.test(pixel)));
         assert.ok(attachments.every(item => /^[a-f0-9]{64}$/.test(item.fingerprint) && item.readable));
         const revised = body.prompt.includes("改用青色窗影");
+        const ratio = posterConfirmationOnly ? "3:4" : "4:5";
         return route.fulfill({ json: {
           request_id: body.request_id, message_id: body.message_id, response_id: "qa-poster",
           vision_receipt: { count: images.length, mime_type: "image/jpeg" },
           tool_calls: [{ call_id: "brief", name: "request_design_brief", arguments: {
             workflow: "poster", poster_type: "product", source_node_ids: [], questions: [],
             known_context: "产品原图为手机壳，保留镜头开孔和组件。风格图只作为布光参考。标题：新春好礼。",
-            summary: revised ? "青色窗影，4:5 竖版，上部标题安全区。" : "春节窗影，4:5 竖版，上部标题安全区。",
-            image_prompt: revised ? "青色窗影，4:5，保留 @图1 商品真实造型，留白，不生成文字。"
-              : `深红窗影，4:5，保留 @图1 商品真实造型，留白，不生成文字。${images.length > 1 ? "@图2 只参考窗影，不使用其中的商品。" : ""}`,
+            summary: `${revised ? "青色窗影" : "春节窗影"}，${ratio} 竖版，上部标题安全区。${posterConfirmationOnly ? "将排版文案放入文字节点并连接海报主视觉。" : ""}`,
+            image_prompt: `${revised ? "青色" : "深红"}窗影，${ratio}，保留 @图1 商品真实造型，留白，不生成文字。${!revised && images.length > 1 ? "@图2 只参考窗影，不使用其中的商品。" : ""}`,
           } }],
         } });
       }
@@ -524,6 +552,12 @@ async function run() {
         ...(images.length ? { vision_receipt: { count: images.length, mime_type: "image/jpeg" } } : {}),
       } });
     }
+    if (posterOnly && url.pathname === "/api/skills/detail" && url.searchParams.get("skill_id") === "poster-design") {
+      const root = path.join(__dirname, "../host-sources/app/skills/poster-design");
+      return route.fulfill({ json: { id: "poster-design", version: "1.1.0",
+        instructions: fs.readFileSync(path.join(root, "SKILL.md"), "utf8"),
+        references: fs.readdirSync(path.join(root, "references")).map(file => ({ path: `references/${file}` })) } });
+    }
     if (posterOnly && url.pathname === "/api/skills/reference") {
       const reference = url.searchParams.get("path");
       const skill_id = url.searchParams.get("skill_id");
@@ -531,6 +565,10 @@ async function run() {
       assert.match(reference, /^references\/(creative-brief|poster-playbook|festival-poster)\.md$/u);
       const content = fs.readFileSync(path.join(__dirname, "../host-sources/app/skills/poster-design", reference), "utf8");
       return route.fulfill({ json: { skill_id, path: reference, content, bytes: Buffer.byteLength(content) } });
+    }
+    if (approvedPosterOnly && request.method() === "POST" && /image-jobs|comfy|video-jobs|\/generate/u.test(url.pathname)) {
+      generationRequests.push(url.pathname);
+      return route.fulfill({ status: 400, json: { error: "海报确认专项禁止生成" } });
     }
     if (posterOnly && url.pathname === "/api/image-jobs" && request.method() === "POST") {
       const body = request.postDataJSON();
@@ -1013,6 +1051,40 @@ async function run() {
     }, null, 2));
   }
 
+  async function checkApprovedPosterOnly() {
+    const send = async text => {
+      await prompt.fill(text);
+      await prompt.press("Enter");
+    };
+    await send("我想设计一张产品海报，你有什么创意建议？");
+    await page.getByText(/海报方案：晨光下的米白保温杯/).last().waitFor();
+    await send("海报为竖版 3:4，咖啡店陈列。");
+    await page.getByText(/海报方案：晨光下的米白保温杯/).nth(1).waitFor();
+    await send("就按这个方案开始制作，先创建工作流，不提交生成。");
+    await page.getByText(/海报工作流已保存并回读确认/).first().waitFor().catch(async error => {
+      throw new Error(JSON.stringify({ messages: (await page.locator("#canvasAgentMessages").innerText()).slice(-2000),
+        status: await page.locator("#canvasAgentStatus").textContent(), errors }), { cause: error });
+    });
+    const image = boardNodes.find(node => node.nodeTitle === "海报主视觉");
+    const copy = boardNodes.find(node => node.textName === "海报 Brief 与排版文案");
+    assert.equal(image?.size, "3:4");
+    assert.match(image.prompt, /暖米白与深棕/);
+    assert.match(copy.text, /带一口热/);
+    assert.equal(boardOperations.filter(item => item.type === "connection.upsert"
+      && item.after?.from === copy.id && item.after?.to === image.id).length, 1);
+    assert.equal(promptTurns.length, 2, "批准后执行已确认方案，不重新规划");
+    assert.ok(promptTurns.every(turn => !turn.skill_id));
+    await openBoard();
+    await page.waitForFunction(id => serializeCanvasBoard().nodes.some(node => node.id === id && node.size === "3:4"), image.id);
+    const restored = await page.evaluate(() => serializeCanvasBoard());
+    assert.ok(restored.nodes.some(node => node.id === copy.id));
+    assert.ok(restored.connections.some(edge => edge.from === copy.id && edge.to === image.id));
+    assert.deepEqual(generationRequests, []);
+    assert.deepEqual(errors, []);
+    console.log(JSON.stringify({ title, ratio: image.size, imageId: image.id, textId: copy.id,
+      edges: 1, reloaded: true, generationRequests: generationRequests.length, errors }));
+  }
+
   async function checkPosterOnly() {
       await page.evaluate(() => window.CanvasAgentUi.useSkill("poster-design"));
       const fixtures = await page.evaluate(() => {
@@ -1025,26 +1097,63 @@ async function run() {
         await prompt.fill(text);
         await prompt.press("Enter");
       };
-      const card = page.locator(".canvas-agent-brief");
-      await send("以此产品生成一张春节海报。");
-      await card.getByText("确认海报方案").waitFor();
-      assert.equal(await card.getByRole("img", { name: "手机壳产品原图" }).count(), 1);
+      const card = page.locator(".canvas-agent-brief").filter({
+        has: page.locator('[data-agent-brief-submit][data-agent-workflow-choice="create_manually"]'),
+      });
+      const confirmNodes = card.locator('[data-agent-brief-submit][data-agent-workflow-choice="create_manually"]');
+      const materials = card.getByLabel("本轮海报素材");
+      const messages = page.locator("#canvasAgentMessages");
+      await send(posterConfirmationOnly ? "以此产品设计 3:4 竖版春节海报，创建文案节点并连接到海报主视觉节点，不提交生成。" : "以此产品生成一张春节海报。");
+      await confirmNodes.waitFor().catch(async error => {
+        throw new Error(JSON.stringify({ messages: (await page.locator("#canvasAgentMessages").innerText()).slice(-1000),
+          status: await page.locator("#canvasAgentStatus").textContent(),
+          requests: promptTurns.map(turn => ({ skill: turn.skill_id, intake: Boolean(turn.intake), phase: turn.step })), errors }), { cause: error });
+      });
+      await card.getByText(/等待用户确认/u).waitFor();
+      assert.equal(await materials.getByRole("img", { name: "手机壳产品原图" }).count(), 1);
       assert.deepEqual(promptTurns.at(-1).canvas.agent_image_attachments.map(ref => ref.node_id), [fixtures.phone]);
       assert.equal(generationRequests.length, 0);
       await card.screenshot({ path: path.join(output, "poster-brief.png") });
       await openBoard();
-      await card.getByText("确认海报方案").waitFor();
-      assert.equal(await card.getByRole("img", { name: "手机壳产品原图" }).count(), 1);
-      await card.getByRole("button", { name: "调整后再创建" }).click();
+      await confirmNodes.waitFor();
+      assert.equal(await materials.getByRole("img", { name: "手机壳产品原图" }).count(), 1);
+      if (posterConfirmationOnly) {
+        assert.ok(!boardNodes.some(node => node.nodeTitle === "海报主视觉"));
+        await confirmNodes.click();
+        await card.waitFor({ state: "hidden" });
+        const poster = boardNodes.find(node => node.nodeTitle === "海报主视觉");
+        const copy = boardNodes.find(node => node.textName === "海报 Brief 与排版文案");
+        assert.ok(poster?.prompt.includes("@图1"));
+        assert.equal(poster.size, "3:4");
+        assert.ok(copy?.text.includes("新春好礼"));
+        const edges = boardOperations.filter(operation => operation.type === "connection.upsert");
+        assert.ok(edges.some(({ after }) => after.from === fixtures.phone && after.to === poster.id));
+        await openBoard();
+        await page.waitForFunction(id => serializeCanvasBoard().nodes.some(node => node.id === id), poster.id);
+        const restored = await page.evaluate(() => serializeCanvasBoard());
+        const restoredPoster = restored.nodes.find(node => node.id === poster.id);
+        assert.equal(restoredPoster?.prompt, poster.prompt);
+        assert.equal(restoredPoster.size, "3:4");
+        assert.equal(restored.nodes.find(node => node.id === copy.id)?.text, copy.text);
+        assert.ok(restored.connections.some(edge => edge.from === fixtures.phone && edge.to === poster.id));
+        assert.deepEqual(generationRequests, []);
+        assert.deepEqual(errors, []);
+        const textConnected = restored.connections.some(edge => edge.from === copy.id && edge.to === poster.id);
+        console.log(JSON.stringify({ origin, imageId: poster.id, textId: copy.id, ratio: poster.size, textConnected,
+          restored: true, generationRequests: generationRequests.length }));
+        assert.ok(textConnected, "批准的文案节点到主视觉节点连线应随画布保存并恢复");
+        return;
+      }
+      await card.locator("[data-agent-brief-revise]").click();
       await card.locator("[data-agent-brief-revision]").fill("改用青色窗影");
-      await card.getByRole("button", { name: "更新方案" }).click();
-      await card.getByText("青色窗影，4:5 竖版，上部标题安全区。", { exact: true }).waitFor();
+      await card.locator("[data-agent-brief-revision-submit]").click();
+      await card.getByText("青色窗影，4:5 竖版，上部标题安全区。", { exact: true }).waitFor({ state: "attached" });
       posterImageVersion = 1;
-      await card.getByRole("button", { name: "确认并创建节点" }).click();
-      await page.getByText(/原图版本已变化/).waitFor();
+      await confirmNodes.click();
+      await messages.getByText(/原图版本已变化/).waitFor();
       assert.equal(boardOperations.filter(operation => operation.after?.nodeTitle === "海报主视觉").length, 0);
       posterImageVersion = 0;
-      await card.getByRole("button", { name: "确认创建并生成 1 张（付费）" }).click();
+      await card.locator('[data-agent-brief-submit][data-agent-workflow-choice="create_and_generate"]').click();
       await page.getByText(/生成失败，已创建的节点和参数仍保留/).waitFor().catch(async error => {
         throw new Error(JSON.stringify({ status: await page.locator("#canvasAgentStatus").textContent(),
           messages: (await page.locator("#canvasAgentMessages").innerText()).slice(-1000),
@@ -1060,8 +1169,8 @@ async function run() {
       assert.match(JSON.stringify(generationRequests[0]), /phone\.svg/u, "generation receives the actual original reference");
       assert.doesNotMatch(JSON.stringify(generationRequests[0]), /style\.svg/u);
       await page.screenshot({ path: path.join(output, "poster-saved.png") });
-      await card.getByRole("button", { name: "重试生成" }).click();
-      await page.getByText("图片已生成并保存到画布", { exact: true }).first().waitFor();
+      await messages.locator("[data-agent-generation-retry]").click();
+      await page.locator('#canvasAgentStatus').getByText("图片已生成并保存到画布", { exact: true }).waitFor({ state: "attached" });
       assert.equal(generationRequests.length, 2);
       assert.equal(generationRequests[1].node_id, poster.id);
       const saved = await page.evaluate(() => serializeCanvasBoard());
@@ -1093,13 +1202,13 @@ async function run() {
       }, fixtures);
       assert.deepEqual(await page.evaluate(() => [...canvasState.selectedIds]), [fixtures.phone, fixtures.style]);
       await send("用这两张图片设计春节海报，手机壳是产品，窗影图只作风格参考。");
-      await card.getByText("确认海报方案").waitFor();
+      await confirmNodes.waitFor();
       assert.deepEqual(promptTurns.at(-1).canvas.agent_image_attachments.map(ref => ref.node_id), [fixtures.phone, fixtures.style],
         JSON.stringify({ selection: promptTurns.at(-1).canvas.agent_selection_node_ids,
           attachments: promptTurns.at(-1).canvas.agent_image_attachments, fixtures }));
-      assert.equal(await card.getByRole("img").count(), 2);
-      assert.equal(await card.getByRole("button", { name: /付费/u }).count(), 0);
-      await card.getByRole("button", { name: "确认并创建节点" }).click();
+      assert.equal(await materials.getByRole("img").count(), 2);
+      assert.equal(await card.locator('[data-agent-brief-submit][data-agent-workflow-choice="create_and_generate"]').count(), 0);
+      await confirmNodes.click();
       await card.waitFor({ state: "hidden" });
       const combined = await page.evaluate(() => serializeCanvasBoard());
       const multi = combined.nodes.find(node => node.nodeTitle === "海报主视觉" && node.id !== poster.id);
@@ -1112,12 +1221,12 @@ async function run() {
       const mentionRequest = page.waitForRequest(request => request.url().endsWith("/api/canvas-agent/turn"));
       await prompt.press("Enter");
       const mentionPayload = (await mentionRequest).postDataJSON();
-      await card.getByText("确认海报方案").waitFor();
+      await confirmNodes.waitFor();
       assert.deepEqual(mentionPayload.canvas.agent_image_attachments.map(ref => ref.node_id), [fixtures.phone]);
       await page.evaluate(phone => deleteCanvasNodes([ensureCanvasNodeMounted(phone)]), fixtures.phone);
-      await card.getByRole("button", { name: "确认并创建节点" }).click();
-      await page.getByText(/参考图片节点已删除或不可访问/).waitFor();
-      await card.getByRole("button", { name: "取消" }).click();
+      await confirmNodes.click();
+      await messages.getByText(/参考图片节点已删除或不可访问/).waitFor();
+      await card.locator("[data-agent-brief-cancel]").click();
       await page.evaluate(() => clearCanvasSelection());
       await page.locator("#canvasAgentContextAdd").click();
       const [chooser] = await Promise.all([
@@ -1126,7 +1235,7 @@ async function run() {
       await chooser.setFiles([{ name: "聊天上传产品.png", mimeType: "image/png", buffer: image }]);
       await tile("聊天上传产品.png").waitFor();
       await send("帮我用上传的图片设计一张春节海报。");
-      await card.getByText("确认海报方案").waitFor();
+      await confirmNodes.waitFor();
       assert.equal(promptTurns.at(-1).canvas.agent_image_attachments[0].source, "upload");
       assert.equal(uploads.length, 1, "uploaded media is reused without re-uploading");
       assert.equal(generationRequests.length, 2);
@@ -1135,13 +1244,16 @@ async function run() {
   }
 
   async function checkIntentOnly() {
-      const [selected] = await addCanvasMedia();
-      await page.waitForFunction(id => {
-        const entry = serializeCanvasBoard().nodes.find(node => node.id === id);
-        return entry?.width > 0 && entry?.height > 0;
-      }, selected.id);
+      const [selected, videoNode] = await addCanvasMedia();
+      await page.evaluate(ids => {
+        ids.forEach(ensureCanvasNodeMounted);
+        selectCanvasNode(ensureCanvasNodeMounted(ids[0]));
+      }, [selected.id, videoNode.id]);
+      await page.waitForFunction(ids => {
+        const nodes = serializeCanvasBoard().nodes;
+        return ids.every(id => nodes.some(node => node.id === id && node.width > 0 && node.height > 0));
+      }, [selected.id, videoNode.id]);
       await page.evaluate(() => saveCanvasBoardNow({ recordUndo: false }));
-      await page.evaluate(id => selectCanvasNode(ensureCanvasNodeMounted(id)), selected.id);
       if (await page.evaluate(() => CanvasAgentUi.getActiveSkillId()) !== "natural-aesthetic-product-photography") {
         await skillTrigger.click();
         await page.locator('[data-agent-skill="natural-aesthetic-product-photography"]').click();
@@ -1183,6 +1295,24 @@ async function run() {
   }
 
   try {
+    if (workflowResumeOnly) {
+      await openBoard();
+      await prompt.fill(workflowRequest);
+      await page.locator("#canvasAgentSend").click();
+      await page.waitForFunction(() => document.querySelector("#canvasAgentStatus")?.textContent === "等待补充信息");
+      await prompt.fill(workflowInput);
+      await page.locator("#canvasAgentSend").click();
+      await page.getByText("已收到资料，继续核对当前画布。", { exact: true }).waitFor();
+      assert.equal(promptTurns.length, 2);
+      assert.equal(promptTurns[1].task_id, promptTurns[0].task_id);
+      assert.notEqual(promptTurns[1].request_id, promptTurns[0].request_id);
+      assert.equal(promptTurns[1].user_intent_prompt, workflowRequest);
+      assert.ok(promptTurns[1].prompt.includes(workflowInput));
+      assert.deepEqual(generationRequests, []);
+      assert.deepEqual(errors, []);
+      console.log("PASS: supplemental input resumes the original workflow task and tool scope");
+      return;
+    }
     if (skillCoversOnly) {
       await openBoard();
       const draft = "保留当前对话草稿";
@@ -1786,6 +1916,7 @@ async function run() {
       return;
     }
     if (creativeBatchOnly) return await checkCreativeBatchOnly();
+    if (approvedPosterOnly) return await checkApprovedPosterOnly();
     if (posterOnly) return await checkPosterOnly();
     if (intentOnly) return await checkIntentOnly();
     if (selectedPromptOnly) {

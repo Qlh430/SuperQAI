@@ -33,24 +33,28 @@ test("Agent only acknowledges images present in the provider request, in the sub
     readJson: async req => req.body,
     sendJson: (res, status, body) => Object.assign(res, { status, body }),
     canvasAgentProviderBridge: {
-      async runTurn({ messages, needsVision }) {
+      async runTurn({ messages, needsVision, tools }) {
         providerCalls++;
         assert.equal(needsVision, true);
         const content = messages.find(message => Array.isArray(message.content)).content;
         assert.deepEqual(content.filter(item => item.type === "image_url").map(item => item.image_url.url), images);
         assert.match(content[0].text, /1600_01\.jpg.*1600_02\.jpg/);
-        return { selection: {}, attempts: [], turn: { message: "识别完成" } };
+        const tool = tools[0]?.function?.name;
+        assert.ok(tool, "fixture must keep the execution session alive with a registered tool");
+        return { selection: {}, attempts: [], turn: { message: "识别完成", response_id: "previous",
+          tool_calls: providerCalls === 1 ? [{ call_id: "inspect", name: tool, arguments: {} }] : [] } };
       },
     },
   });
-  const send = async (run, visionImages) => {
+  const send = async (run, visionImages, continuation = {}) => {
     const req = Object.assign(new EventEmitter(), {
       method: "POST", headers: {}, url: "/api/canvas-agent/turn", auth: { user: { id: "owner" } },
       body: {
-        run_id: run, board_id: "board", prompt: "识别商品", vision_images: visionImages,
+        run_id: run, board_id: "board", prompt: "识别商品并在画布上创建文字节点", vision_images: visionImages,
         canvas: { agent_image_attachments: images.map((_, index) => ({
           node_id: `node-${index}`, name: `1600_0${index + 1}.jpg`, source: "canvas", mime_type: "image/jpeg",
         })) },
+        ...continuation,
       },
     });
     const res = new EventEmitter();
@@ -60,6 +64,9 @@ test("Agent only acknowledges images present in the provider request, in the sub
   const delivered = await send("valid", images);
   assert.equal(delivered.status, 200);
   assert.deepEqual(delivered.body.vision_receipt, { count: 2, mime_type: "image/jpeg" });
+  const replayed = await send("valid", [...images].reverse(), { previous_response_id: "previous" });
+  assert.equal(replayed.status, 200, replayed.body?.error);
+  assert.deepEqual(replayed.body.vision_receipt, { count: 2, mime_type: "image/jpeg" });
   for (const [id, malformed] of [
     ["missing", [images[0]]],
     ["filename", [images[0], "/output/1600_02.jpg"]],
@@ -69,5 +76,5 @@ test("Agent only acknowledges images present in the provider request, in the sub
     assert.equal(rejected.status, 400);
     assert.equal(rejected.body.code, "vision_input_unavailable");
   }
-  assert.equal(providerCalls, 1);
+  assert.equal(providerCalls, 2);
 });

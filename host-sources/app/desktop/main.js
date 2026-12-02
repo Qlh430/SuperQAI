@@ -6,7 +6,8 @@ const net = require("node:net");
 const path = require("node:path");
 const { app, BrowserWindow, Menu, Tray, clipboard, dialog, ipcMain, nativeImage, shell, net: electronNet } = require("electron");
 
-const { getAutostart, setAutostart } = require("./autostart");
+const { getAutostart, getLoginItemOptions, setAutostart } = require("./autostart");
+const { migratePortableLauncher, verifyLauncher, updateProductShortcuts, probePrefix } = require("./portable-launcher-migration");
 const { resolveDesktopPaths, getServerEnvironment, seedPortableWorkflows } = require("./runtime-paths");
 const { preparePortableData } = require("./portable-setup");
 const { createUpdater, createUpdateFetcher, pruneOrphanedUpdateArtifacts } = require("./updater");
@@ -589,7 +590,9 @@ function registerIpc() {
   ipcMain.handle("host.restart", () => restartNormally().then(() => true));
 }
 
-app.on("second-instance", showWindow);
+app.on("second-instance", (_event, argv) => {
+  if (!argv.some(argument => argument.startsWith(probePrefix))) showWindow();
+});
 app.on("window-all-closed", () => {});
 app.on("before-quit", event => {
   isQuitting = true;
@@ -645,6 +648,26 @@ if (hasSingleInstanceLock) {
       if (process.env.AI_OS_UPDATE_ID) writeCandidateStatus(runtimePaths.portableRoot, currentRuntimeName, "health", {serverPid:serverProcess?.pid,localUrl,version:currentVersion});
       delete process.env.AI_OS_UPDATE_ID;
       if (runtimePaths.portableRoot) {
+        const migrateLauncher = async () => {
+          if (process.platform !== "win32" || !/^\d+\.\d+\.\d+-win-x64$/.test(currentRuntimeName)) return;
+          const programs = "Microsoft/Windows/Start Menu/Programs";
+          const shortcutLocations = [
+            { directory: app.getPath("desktop"), rename: true },
+            { directory: process.env.PUBLIC && path.join(process.env.PUBLIC, "Desktop"), rename: true },
+            { directory: process.env.APPDATA && path.join(process.env.APPDATA, programs), recursive: true, rename: true },
+            { directory: process.env.ProgramData && path.join(process.env.ProgramData, programs), recursive: true, rename: true },
+            { directory: process.env.APPDATA && path.join(process.env.APPDATA, "Microsoft/Internet Explorer/Quick Launch/User Pinned/TaskBar") },
+          ];
+          await migratePortableLauncher({
+            root: runtimePaths.portableRoot,
+            appRoot: runtimePaths.appRoot,
+            verifyLaunch: launcher => verifyLauncher(app, launcher),
+            updateShortcuts: async root => {
+              await updateProductShortcuts(root, shortcutLocations);
+              if (app.getLoginItemSettings(getLoginItemOptions(app, false, true)).openAtLogin) setAutostart(app, true);
+            },
+          });
+        };
         const maintain = (attempt = 0) => {
           const updates = path.join(runtimePaths.portableRoot, ".ai-runtime/updates");
           if (["downloading", "preparing", "restarting"].includes(updater.getStatus().status) ||
@@ -654,6 +677,7 @@ if (hasSingleInstanceLock) {
             if (attempt < 30) setTimeout(() => maintain(attempt + 1), 2000).unref();
             return;
           }
+          migrateLauncher().catch(error => rememberServerOutput(`\nLauncher migration incomplete: ${error.message}`));
           try {
             pruneOrphanedUpdateArtifacts(runtimePaths.portableRoot, { completedOnly: true });
           } catch (error) {
