@@ -17,7 +17,7 @@ if(process.env.AI_OS_RELEASE_COMMIT&&process.env.AI_OS_RELEASE_COMMIT!==sourceLo
 const active=sourceLock.active,sourceRuntime=sourceLock.runtime;
 const sha=f=>crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex'),write=(f,v)=>fs.writeFileSync(f,JSON.stringify(v,null,2)+'\n',{flag:'wx'});
 const stageRuntime=sourceLock.stage;
-const stageEntries=['index.html','module-manifest.js','neon-workbench.html'].map(file=>({path:file,source:path.join(stageRuntime,file),size:fs.statSync(path.join(stageRuntime,file)).size,sha256:sha(path.join(stageRuntime,file))}));
+const stageEntries=['index.html','module-manifest.js','neon-workbench.html','desktop/startup.html'].map(file=>({path:file,source:path.join(stageRuntime,file),size:fs.statSync(path.join(stageRuntime,file)).size,sha256:sha(path.join(stageRuntime,file))}));
 const resume=fs.existsSync(portable);
 if(fs.existsSync(release))throw Error('Release output already exists; use a new AI_OS_RELEASE_OUTPUT to preserve prior artifacts');
 if(!resume)fs.mkdirSync(portable,{recursive:true});
