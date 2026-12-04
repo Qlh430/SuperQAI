@@ -471,32 +471,84 @@
 }
 
 .canvas-inline-outpaint-frame {
-  /* 外框按「节点里那张图 + 四边扩出」定位：原图大小不变，扩区只是长在四周。 */
   position: absolute;
-  border: 1px solid color-mix(in srgb, var(--canvas-neon-text, #fff) 26%, transparent);
+  outline: 1px solid color-mix(in srgb, var(--canvas-neon-text, #fff) 26%, transparent);
   border-radius: 8px;
-  background: transparent;
-}
-
-/* 扩区只画四条带子：原图所在的那块留空，节点自己的图片直接透出来，
-   所以打开扩图前后原图看起来完全一样。 */
-.canvas-inline-outpaint-band {
-  position: absolute;
   background:
-    linear-gradient(45deg, color-mix(in srgb, var(--canvas-neon-text, #fff) 6%, transparent) 25%, transparent 25%, transparent 75%, color-mix(in srgb, var(--canvas-neon-text, #fff) 6%, transparent) 75%) 0 0 / 24px 24px,
-    linear-gradient(45deg, color-mix(in srgb, var(--canvas-neon-text, #fff) 6%, transparent) 25%, transparent 25%, transparent 75%, color-mix(in srgb, var(--canvas-neon-text, #fff) 6%, transparent) 75%) 12px 12px / 24px 24px,
-    color-mix(in srgb, var(--canvas-neon-bg, #0f0f0f) 88%, transparent);
+    linear-gradient(45deg, color-mix(in srgb, var(--canvas-neon-text, #fff) 7%, transparent) 25%, transparent 25%, transparent 75%, color-mix(in srgb, var(--canvas-neon-text, #fff) 7%, transparent) 75%) 0 0 / 24px 24px,
+    linear-gradient(45deg, color-mix(in srgb, var(--canvas-neon-text, #fff) 7%, transparent) 25%, transparent 25%, transparent 75%, color-mix(in srgb, var(--canvas-neon-text, #fff) 7%, transparent) 75%) 12px 12px / 24px 24px,
+    var(--canvas-neon-bg, #0f0f0f);
+  isolation: isolate;
 }
 
-.canvas-inline-outpaint-band[hidden] {
-  display: none !important;
+/* 原图由编辑器预览接管，保留节点原有尺寸。 */
+.canvas-inline-outpaint-source {
+  visibility: hidden;
 }
 
 .canvas-inline-outpaint-image {
   position: absolute;
   border-radius: 2px;
-  /* 原图边界：只描一圈细线，说明这块就是没被动过的原图。 */
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--canvas-neon-text, #fff) 22%, transparent);
+  transform-origin: center;
+  cursor: grab;
+  touch-action: none;
+}
+
+.canvas-inline-outpaint-image:active { cursor: grabbing; }
+
+#canvasEditorScreen .canvas-node .canvas-inline-outpaint-image > img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  object-fit: fill;
+  pointer-events: none;
+  user-select: none;
+}
+
+#canvasInlineOutpaint .canvas-inline-outpaint-rotate {
+  position: absolute;
+  z-index: 4;
+  display: grid;
+  min-width: 34px;
+  min-height: 34px;
+  place-items: center;
+  padding: 2px 4px;
+  translate: -50% -50%;
+  transform: none;
+  border: 1px solid color-mix(in srgb, var(--canvas-neon-primary, #00ff41) 60%, var(--canvas-neon-border, #2a2a2a));
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--canvas-neon-card, #1a1a1a) 94%, transparent);
+  color: var(--canvas-neon-text, #fff);
+  cursor: grab;
+  touch-action: none;
+}
+
+.canvas-inline-outpaint-rotate span {
+  color: var(--canvas-neon-primary, #00ff41);
+  font-size: 18px;
+  line-height: 18px;
+}
+
+.canvas-inline-outpaint-rotate small {
+  font-size: 10px;
+  line-height: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.canvas-inline-outpaint-rotate:active { cursor: grabbing; }
+#canvasInlineOutpaint .canvas-inline-outpaint-rotate:is(:hover, :active) {
+  border-color: var(--canvas-neon-primary, #00ff41);
+  background: var(--canvas-neon-card, #1a1a1a);
+}
+
+.canvas-inline-outpaint-warning {
+  flex: 1 0 100%;
+  color: var(--neon-warning, #f4c95d);
+  font-size: 11px;
+  text-align: center;
 }
 
 /* 贴着外框四条边的拖动带：方块把手只有 14px，用户习惯去抓边线，抓空就以为「拉不动」。 */
@@ -587,6 +639,9 @@
 .canvas-inline-outpaint-ratios {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  min-width: 0;
   gap: 2px;
 }
 
@@ -637,6 +692,36 @@
   padding: 0;
   font-size: 17px;
   line-height: 1;
+}
+
+.canvas-inline-outpaint-reset {
+  min-height: 30px;
+  padding: 0 10px;
+}
+
+#canvasEditorScreen .canvas-inline-outpaint-bar .canvas-inline-outpaint-prompt {
+  box-sizing: border-box;
+  flex: 0 1 140px;
+  width: 140px;
+  max-width: 100%;
+  min-width: 110px;
+  min-height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--canvas-neon-border, #2a2a2a);
+  border-radius: 8px;
+  background: var(--canvas-neon-bg, #0f0f0f);
+  color: var(--canvas-neon-text, #fff);
+  font: inherit;
+}
+
+.canvas-inline-outpaint-submit:disabled {
+  opacity: .5;
+  cursor: default;
+}
+
+@media (max-width: 600px) {
+  .canvas-inline-outpaint-bar { gap: 6px; }
+  .canvas-inline-outpaint-hint { display: none; }
 }
 
 .canvas-inline-outpaint-submit {
@@ -2338,6 +2423,82 @@
   background: transparent !important;
 }
 
+#canvasEditorScreen .canvas-node img[data-canvas-original-src]:is([data-image-paint-quality="unloaded"], [data-image-paint-quality="error"], [data-image-paint-quality="loading"]) {
+  visibility: hidden;
+}
+
+#canvasEditorScreen .canvas-node :is(.canvas-image-upload, .canvas-node-result, .canvas-assets-visual):has(> img[data-canvas-original-src]) {
+  position: relative;
+}
+
+#canvasEditorScreen .canvas-node :is(.canvas-image-upload, .canvas-node-result, .canvas-assets-visual):has(> img[data-canvas-original-src][data-image-paint-quality="unloaded"])::before {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: var(--canvas-neon-muted, #9299a3);
+  content: "正在加载图片…";
+  font-size: 12px;
+  pointer-events: none;
+}
+
+.canvas-image-import-preview {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  z-index: 2;
+  overflow: hidden;
+  border-radius: inherit;
+  background: var(--canvas-neon-card, #1a1a1a);
+  pointer-events: none;
+}
+
+.canvas-image-import-preview.has-previous {
+  background: transparent;
+}
+
+#canvasEditorScreen .canvas-image-import-preview > img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+#canvasEditorScreen .canvas-image-import-preview > img[hidden] {
+  visibility: hidden !important;
+}
+
+.canvas-image-import-status, .canvas-image-load-retry {
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 12px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  color: var(--canvas-neon-muted, #9299a3);
+  background: var(--canvas-neon-card, #1a1a1a);
+  font-size: 12px;
+}
+
+.canvas-image-import-preview:has(> img:not([hidden])) .canvas-image-import-status,
+.canvas-image-import-preview.has-previous .canvas-image-import-status {
+  align-self: end;
+}
+
+.canvas-image-import-status button, .canvas-image-load-retry {
+  pointer-events: auto;
+}
+
+.canvas-image-load-retry {
+  position: absolute;
+  inset: auto 0 0;
+  width: fit-content;
+  margin-inline: auto;
+}
+
 #neonEngineSurface #canvasEditorScreen #canvasPlane .canvas-node[data-flora-node="true"] .flora-node-result-area > .canvas-image-upload.canvas-image-empty,
 #neonEngineSurface #canvasEditorScreen #canvasPlane .canvas-node[data-flora-node="true"] .flora-node-result-area > .canvas-media-shell:not(.has-media) {
   min-height: 0 !important;
@@ -4021,6 +4182,15 @@
   vertical-align: baseline;
 }
 
+.flora-prompt-mention-icon {
+  display: grid;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  place-items: center;
+  line-height: 1;
+}
+
 .flora-prompt-mention-chip img {
   width: 16px;
   height: 16px;
@@ -4028,13 +4198,20 @@
   border-radius: 3px;
 }
 
+.flora-prompt-mention-chip.is-invalid-reference {
+  background: color-mix(in srgb, var(--neon-warning, var(--canvas-neon-muted)) 14%, transparent);
+  color: var(--neon-warning, var(--canvas-neon-muted));
+}
+
+.flora-prompt-mention-chip.is-invalid-reference .flora-prompt-mention-icon { display: none; }
+
 .flora-prompt-mention-warning:not([hidden]) {
   display: block;
   color: var(--neon-warning, var(--canvas-neon-muted, #9299a3));
   font-size: 11px;
 }
 
-#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-prompt-mention-trigger {
+#neonEngineSurface #canvasEditorScreen #canvasPlane :is(.flora-prompt-mention-trigger, .flora-prompt-copy) {
   display: inline-grid;
   flex: 0 0 30px;
   width: 30px;
@@ -4049,26 +4226,15 @@
   cursor: pointer;
 }
 
-#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-prompt-mention-trigger:is(:hover, :focus-visible) {
+#neonEngineSurface #canvasEditorScreen #canvasPlane :is(.flora-prompt-mention-trigger, .flora-prompt-copy):is(:hover, :focus-visible) {
   border-color: var(--canvas-neon-accent, #79f283);
   color: var(--canvas-neon-accent, #79f283);
 }
 
+.flora-prompt-copy svg { width: 14px; height: 14px; }
+
 .flora-reference-picker [data-reference-type][hidden] {
   display: none;
-}
-
-.flora-reference-picker.is-prompt-mention {
-  width: min(350px, var(--flora-reference-max-width, calc(100vw - 16px)));
-}
-
-.flora-reference-picker.is-prompt-mention[popover] {
-  inset: auto;
-  margin: 0;
-}
-
-.flora-reference-picker.is-prompt-mention .flora-reference-picker-grid {
-  grid-template-columns: minmax(0, 1fr);
 }
 
 .flora-reference-picker-section {
@@ -5999,6 +6165,9 @@ body > .canvas-angle-dialog.is-over-canvas-workbench {
   box-shadow: 0 18px 48px rgba(0, 0, 0, .55);
 }
 .flora-reference-picker[hidden] { display: none !important; }
+.flora-reference-picker[popover] { inset: auto; margin: 0; }
+.flora-reference-picker.flora-prompt-copy-menu { display: block; width: max-content; padding: 4px; }
+.flora-reference-picker.flora-prompt-copy-menu:not(:popover-open) { display: none; }
 .flora-reference-picker > :not(.flora-reference-picker-grid) { flex: 0 0 auto; }
 .flora-reference-picker-header,
 .flora-reference-picker-tabs,
@@ -6135,6 +6304,72 @@ body > .canvas-angle-dialog.is-over-canvas-workbench {
   padding: 0 10px;
 }
 .flora-reference-picker-upload svg { width: 14px; height: 14px; }
+.flora-reference-picker.is-prompt-mention {
+  --flora-reference-thumb-size: 44px;
+  width: 350px;
+  max-height: min(520px, var(--flora-reference-max-height, calc(100svh - 16px)));
+  padding: 8px;
+  gap: 8px;
+  overflow: hidden;
+}
+.flora-reference-picker.is-prompt-mention .flora-reference-picker-toolbar { row-gap: 4px; }
+.flora-reference-picker.is-prompt-mention.is-height-constrained {
+  --flora-reference-thumb-size: 40px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  padding-block: 6px;
+  gap: 4px;
+}
+.flora-reference-picker.is-height-constrained :is(.flora-reference-picker-header, .flora-reference-picker-tabs) { grid-area: 1 / 1; }
+.flora-reference-picker.is-height-constrained .flora-reference-picker-tabs {
+  justify-self: end;
+  align-self: center;
+  margin-inline-end: 38px;
+}
+.flora-reference-picker.is-height-constrained .flora-reference-picker-toolbar { grid-row: 2; }
+.flora-reference-picker.is-height-constrained :is(.flora-reference-picker-grid, .flora-reference-picker-empty) { grid-row: 3; }
+.flora-reference-picker.is-height-constrained .flora-reference-picker-upload { grid-row: 4; justify-self: start; }
+.flora-reference-picker.is-prompt-mention.is-height-constrained :is(.flora-reference-picker-close,
+  .flora-reference-picker-tabs button, .flora-reference-picker-kinds button,
+  .flora-reference-picker-search, .flora-reference-picker-upload) { min-height: 24px; }
+.flora-reference-picker.is-height-constrained .flora-reference-picker-search input { height: 22px; min-height: 0; }
+.flora-reference-picker.is-prompt-mention.is-height-constrained .flora-reference-picker-section {
+  padding-block: 0;
+  line-height: 14px;
+}
+.flora-reference-picker.is-prompt-mention .flora-reference-picker-grid {
+  min-height: 0;
+  max-height: none;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  overflow-x: hidden;
+}
+.flora-reference-picker.is-prompt-mention .flora-reference-picker-item {
+  grid-template-columns: var(--flora-reference-thumb-size) minmax(0, 1fr);
+  box-sizing: border-box;
+  min-height: calc(var(--flora-reference-thumb-size) + 8px);
+  padding-block: 3px;
+  transform: none;
+}
+
+.flora-reference-picker.is-agent-reference-picker .flora-reference-picker-grid {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+
+.flora-reference-picker.is-agent-reference-picker .flora-reference-picker-item.is-selected {
+  border-color: var(--canvas-neon-accent, #79f283);
+  background: color-mix(in srgb, var(--canvas-neon-accent, #79f283) 14%, transparent);
+}
+.flora-reference-picker.is-prompt-mention.is-height-constrained .flora-reference-picker-item {
+  min-height: calc(var(--flora-reference-thumb-size) + 6px);
+  padding-block: 2px;
+}
+.flora-reference-picker.is-prompt-mention .flora-reference-picker-thumb {
+  width: var(--flora-reference-thumb-size);
+  height: var(--flora-reference-thumb-size);
+}
 @media (max-width: 600px) {
   .flora-reference-picker-grid { grid-template-columns: 1fr; }
 }

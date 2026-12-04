@@ -15,6 +15,7 @@ const WORKFLOW_DIR = path.join(__dirname, 'design-sources/workflows')
 const EDIT_FILE = path.join(WORKFLOW_DIR, 'qwen-image21-edit.json')
 const GENERATE_FILE = path.join(WORKFLOW_DIR, 'qwen-image21-generate.json')
 const SEEDVR2_FILE = path.join(__dirname, '../host-sources/app/workflows/SeedVR2-upscale2.json')
+const OUTPAINT_FILE = path.join(__dirname, '../host-sources/app/workflows/qwen2.1-turbo-outpaint.json')
 
 // design-sources 目录继承 neon-workbench 的 "type": "module"，而服务端模块是
 // CommonJS（运行时目录里就是 CJS）。这里按 CJS 编译源码，测的就是将要部署的那份。
@@ -26,11 +27,13 @@ function loadServiceModule() {
   return compiled.exports
 }
 
-function buildService({ onSubmit, requestBody = {}, onResponse, workflowOverrides = {}, objectInfo = {} } = {}) {
+function buildService({ onSubmit, requestBody = {}, onResponse, workflowOverrides = {}, objectInfo = {},
+  getImageReferenceDimensions = () => ({ width: 1024, height: 1024 }) } = {}) {
   const { createComfyWorkflowTaskService } = loadServiceModule()
   const tasks = new Map()
   const submitted = []
   const uploadedNames = []
+  const uploadedInputs = []
   const registered = []
   const comfyClient = {
     normalizeUrl: (value) => String(value || 'http://127.0.0.1:8188'),
@@ -38,6 +41,7 @@ function buildService({ onSubmit, requestBody = {}, onResponse, workflowOverride
     uploadDataUrl: async (url, dataUrl, name) => {
       const uploaded = { name: `uploaded_${uploadedNames.length}_${name}`, url, dataUrl }
       uploadedNames.push(uploaded.name)
+      uploadedInputs.push(dataUrl)
       return uploaded
     },
     submitPrompt: async (url, workflow) => {
@@ -64,7 +68,7 @@ function buildService({ onSubmit, requestBody = {}, onResponse, workflowOverride
       ttp: path.join(WORKFLOW_DIR, 'TTP-upscale.json'),
       seedvr2: SEEDVR2_FILE,
       shoeSwap: path.join(WORKFLOW_DIR, 'shoe-swap.json'),
-      outpaint: path.join(WORKFLOW_DIR, 'z-image-outpaint.json'),
+      outpaint: OUTPAINT_FILE,
       runninghubOutpaint: path.join(WORKFLOW_DIR, 'runninghub-outpaint.json'),
       flux2KleinEdit: path.join(WORKFLOW_DIR, 'flux2-klein-edit-9b.json'),
       qwenEditAngle: path.join(WORKFLOW_DIR, 'qwen-edit-angle-2511.json'),
@@ -74,7 +78,7 @@ function buildService({ onSubmit, requestBody = {}, onResponse, workflowOverride
     },
     comfyClient,
     comfyBackgroundRemoval: {},
-    getImageReferenceDimensions: () => ({ width: 1024, height: 1024 }),
+    getImageReferenceDimensions,
     runRunningHubOutpaintTask: async () => {},
     readJson: async () => requestBody,
     sendJson: (res, status, body) => onResponse?.(status, body),
@@ -82,14 +86,16 @@ function buildService({ onSubmit, requestBody = {}, onResponse, workflowOverride
     shoeSwapPrompt: '',
     shoeSwapApiKey: '',
   })
-  return { service, tasks, submitted, uploadedNames, registered }
+  return { service, tasks, submitted, uploadedNames, uploadedInputs, registered }
 }
 
 function readTemplate(file) {
   return JSON.parse(fs.readFileSync(file, 'utf8'))
 }
 
-;(async () => {
+module.exports = { buildService }
+
+if (require.main === module) (async () => {
   const results = []
   for (const reachable of [true, false]) {
     const workflow = readTemplate(SEEDVR2_FILE)

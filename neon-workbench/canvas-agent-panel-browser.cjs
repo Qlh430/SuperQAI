@@ -277,7 +277,7 @@ async function run() {
       await prompt.press("@");
       await page.locator(`[data-agent-mention-id="${id}"]`).click();
     }
-    const draft = await prompt.inputValue();
+    const draft = await prompt.evaluate(input => input.value);
     for (const alias of ["@图1", "@视频1", "@音频1"]) assert.ok(draft.includes(alias), draft);
     const contextOverflow = page.locator("[data-agent-context-overflow]");
     const expectReferenceChips = async () => {
@@ -328,11 +328,11 @@ async function run() {
     await row(activeId).click();
     await history.waitFor({ state: "hidden" });
     await messages.getByText("会话 1 的回复 8", { exact: true }).waitFor();
-    assert.equal(await prompt.inputValue(), "");
+    assert.equal(await prompt.evaluate(input => input.value), "");
     await trigger.click();
     await row(otherId).click();
     await history.waitFor({ state: "hidden" });
-    assert.equal(await prompt.inputValue(), draft);
+    assert.equal(await prompt.evaluate(input => input.value), draft);
     await expectReferenceChips();
     await page.locator('#canvasAgentContext .canvas-agent-context-chip[title="上传参考图.png"]').waitFor();
     await trigger.click();
@@ -477,7 +477,7 @@ async function run() {
     await prompt.fill("第一行");
     await prompt.press("Shift+Enter");
     await page.keyboard.type("second line");
-    assert.equal(await prompt.inputValue(), "第一行\nsecond line");
+    assert.equal(await prompt.evaluate(input => input.value), "第一行\nsecond line");
     holdTurn = true;
     const [turn] = await Promise.all([
       page.waitForRequest(request => request.url().endsWith("/api/canvas-agent/turn")),

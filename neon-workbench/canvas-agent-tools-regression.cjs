@@ -1151,7 +1151,7 @@ async function waitForPaidJobRequests(count, timeoutMs = 10000) {
       await prompt.fill('第一行')
       await prompt.press('Shift+Enter')
       await prompt.type('第二行')
-      assert.equal(await prompt.inputValue(), '第一行\n第二行', 'Shift+Enter inserts a newline')
+      assert.equal(await prompt.evaluate(input => input.value), '第一行\n第二行', 'Shift+Enter inserts a newline')
       await prompt.evaluate(input => {
         input.dataset.composing = 'true'
         input.dispatchEvent(new KeyboardEvent('keydown', {

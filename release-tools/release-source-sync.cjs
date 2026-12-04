@@ -102,6 +102,13 @@ async function development(root) {
     if (!owned.has(file)) throw Error('Unreviewed development output; establish ownership before releasing: ' + file);
   }
   const effective = effectivePaths.sort().map(file => ({ path: file, origin: frontendFiles.has(file) ? 'fixed-stage' : 'active-runtime', size: fs.statSync(resolveFile(file)).size, sha256: P.hashFile(resolveFile(file)) }));
+  const ownershipByPath = new Map(ownership.files.map(file=>[file.path,file.owner]));
+  for (const component of require('./portable-baseline.cjs').componentRecords(effective, '0.0.0')) {
+    for (const file of component.files) {
+      file.component=component.id;
+      file.owner=ownershipByPath.get(file.path)||component.id;
+    }
+  }
   const inputPaths = new Set(ownership.files.flatMap(file => file.inputs.map(input => input.path)));
   for (const file of componentInputs()) inputPaths.add(path.relative(root, path.resolve(workbench, file)).replaceAll('\\', '/'));
   for (const directory of ['host-sources/app', 'neon-workbench/src', 'neon-workbench/design-sources']) {
@@ -109,6 +116,8 @@ async function development(root) {
   }
   for (const file of fs.readdirSync(workbench)) if (/\.(mjs|cjs|json|ts)$/.test(file)) inputPaths.add('neon-workbench/' + file);
   for (const file of fs.readdirSync(path.join(root, 'release-tools'))) if (/\.(cjs|cs|json|ps1)$/.test(file)) inputPaths.add('release-tools/' + file);
+  if(fs.existsSync(path.join(root,'docs/NEXT_RELEASE_FIXES.md')))inputPaths.add('docs/NEXT_RELEASE_FIXES.md');
+  if(fs.existsSync(path.join(workbench,'dist/workbench-build-proof.json')))inputPaths.add('neon-workbench/dist/workbench-build-proof.json');
   const inputs = fileRecords(root, [...inputPaths]);
   let processState = '尚无法验证', processError = '', loadedDifferences = [], proxiedFrontend = [];
   try {
@@ -152,7 +161,12 @@ async function lockDevelopment(root, version) {
 }
 function verifyLock(root, lock) {
   if (lock.format !== 1 || lock.root !== path.resolve(root) || !lock.checkpoint?.commit || lock.status !== '一致且已验证') throw Error('Invalid release source lock');
+  if(lock.rehearsal)throw Error('Rehearsal snapshot cannot be published');
   assertCheckpoint(root, lock.gitInputs, lock.checkpoint.commit);
+  verifyDevelopmentSnapshot(root,lock);
+}
+function verifyDevelopmentSnapshot(root, lock) {
+  if(lock.root!==path.resolve(root)||lock.status!=='一致且已验证')throw Error('Invalid development snapshot');
   verifyRecords(root, lock.inputs);
   const nativePaths = nativeReleasePaths(lock.runtime);
   if (JSON.stringify(nativePaths) !== JSON.stringify(lock.nativeFiles.map(file => file.path))) throw Error('Locked native file set changed');
@@ -180,6 +194,7 @@ function verifyEffective(app, lock) {
 function verifyRelease(root, directory, remote = false) {
   const manifest = JSON.parse(fs.readFileSync(path.join(directory, 'release-files.json'), 'utf8'));
   const lock = JSON.parse(fs.readFileSync(path.join(directory, 'release-source-lock.json'), 'utf8'));
+  if(lock.rehearsal||manifest.status==='REHEARSAL')throw Error('Rehearsal archives cannot be published');
   if (manifest.version !== lock.version || manifest.sourceCommit !== lock.checkpoint.commit) throw Error('Release source checkpoint mismatch');
   verifyRecords(directory, manifest.files);
   const git = args => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
@@ -199,7 +214,7 @@ function verifyRelease(root, directory, remote = false) {
   }
   return { status: '一致且已验证', tag, commit: manifest.sourceCommit, assets: expected.length, url: release.html_url, remote: '一致且已验证' };
 }
-module.exports={assess,fileRecords,verifyRecords,syncOwned,assertCheckpoint,development,lockDevelopment,verifyLock,verifyEffective,verifyRelease};
+module.exports={assess,fileRecords,verifyRecords,syncOwned,assertCheckpoint,development,lockDevelopment,verifyLock,verifyDevelopmentSnapshot,verifyEffective,verifyRelease,nativeReleasePaths};
 if (require.main === module) {
   const root = path.resolve(__dirname, '..'), [command, version, option] = process.argv.slice(2);
   (async () => {

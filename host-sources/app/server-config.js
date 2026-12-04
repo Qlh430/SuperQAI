@@ -138,7 +138,7 @@ function createServerConfig({
   const UPSCALE_WORKFLOW_FILE = pathImpl.join(WORKFLOW_DIR, "TTP-upscale.json");
   const UPSCALE2_WORKFLOW_FILE = pathImpl.join(WORKFLOW_DIR, "SeedVR2-upscale2.json");
   const SHOE_SWAP_WORKFLOW_FILE = pathImpl.join(WORKFLOW_DIR, "shoe-swap.json");
-  const OUTPAINT_WORKFLOW_FILE = pathImpl.join(WORKFLOW_DIR, "z-image-outpaint.json");
+  const OUTPAINT_WORKFLOW_FILE = pathImpl.join(WORKFLOW_DIR, "qwen2.1-turbo-outpaint.json");
   const RUNNINGHUB_OUTPAINT_WORKFLOW_FILE = pathImpl.join(WORKFLOW_DIR, "runninghub-outpaint.json");
   const FLUX2_KLEIN_EDIT_WORKFLOW_FILE = pathImpl.join(WORKFLOW_DIR, "flux2-klein-edit-9b.json");
   const QWEN_EDIT_ANGLE_WORKFLOW_FILE = pathImpl.join(WORKFLOW_DIR, "qwen-edit-angle-2511.json");

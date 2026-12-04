@@ -3,6 +3,8 @@
 const defaultCrypto = require("node:crypto");
 const defaultFs = require("node:fs");
 const path = require("node:path");
+const QWEN_OUTPAINT_VERSION = "qwen2.1-turbo-outpaint-v1";
+const OUTPAINT_LONG_EDGE = 5120;
 
 function createComfyWorkflowTaskService({
   mediaTaskService,
@@ -437,6 +439,15 @@ function createComfyWorkflowTaskService({
   async function handleUpscale(req, res, workflowType = "ttp") {
     try {
       const workflowFile = getWorkflowFile(workflowType);
+      if (req.method === "GET" && workflowType === "outpaint") {
+        const available = fs.existsSync(workflowFile);
+        sendJson(res, available ? 200 : 503, {
+          available,
+          workflow_version: QWEN_OUTPAINT_VERSION,
+          ...(available ? {} : { error: "开发宿主缺少 Qwen2.1 Turbo 扩图模板。" }),
+        });
+        return;
+      }
       if (req.method === "GET" && workflowType === "seedvr2") {
         try {
           const workflow = JSON.parse(fs.readFileSync(workflowFile, "utf8"));
@@ -479,11 +490,12 @@ function createComfyWorkflowTaskService({
         images: [],
       });
 
+      const taskLabel = ({ "remove-background": "抠图", outpaint: "扩图" })[workflowType] || "放大";
       runTask(taskId, { ...payload, workflowType }).catch((error) => {
         updateWorkflowTask(taskId, {
           status: "failed",
           progress: 0,
-          message: `${workflowType === "remove-background" ? "抠图" : "放大"}失败：${formatErrorMessage(error)}`,
+          message: `${taskLabel}失败：${formatErrorMessage(error)}`,
           error: formatErrorMessage(error),
         });
       });
@@ -919,73 +931,216 @@ function createComfyWorkflowTaskService({
     });
   }
 
+  function freezeOutpaintGeometry(payload) {
+    const input = payload?.geometry || {};
+    const prefix = String(payload.image || "").match(/^data:image\/png;base64,([A-Za-z0-9+/]{36})/i)?.[1];
+    const header = prefix ? Buffer.from(prefix, "base64") : Buffer.alloc(0);
+    if (header.length < 26 || header.toString("hex", 0, 8) !== "89504e470d0a1a0a"
+      || header.toString("ascii", 12, 16) !== "IHDR" || header[25] !== 6) {
+      throw new Error("扩图快照必须为带透明遮罩的 PNG，请重新打开扩图工具后提交。");
+    }
+    const dimensions = { width: header.readUInt32BE(16), height: header.readUInt32BE(20) };
+    const padding = input.padding || {
+      left: payload?.left || 0,
+      top: payload?.top || 0,
+      right: payload?.right || 0,
+      bottom: payload?.bottom || 0,
+    };
+    const outputWidth = Math.round(Number(input.outputWidth || payload?.outputWidth || dimensions?.width));
+    const outputHeight = Math.round(Number(input.outputHeight || payload?.outputHeight || dimensions?.height));
+    const values = [outputWidth, outputHeight, padding.left, padding.top, padding.right, padding.bottom];
+    if (!values.every(value => Number.isFinite(Number(value))) || outputWidth < 1 || outputHeight < 1
+      || Object.values(padding).some(value => Number(value) < 0)) {
+      throw new Error("扩图尺寸或外扩遮罩无效，请复位后重试。");
+    }
+    const geometry = Object.freeze({
+      sourceWidth: Math.round(Number(input.sourceWidth || outputWidth - Number(padding.left) - Number(padding.right))),
+      sourceHeight: Math.round(Number(input.sourceHeight || outputHeight - Number(padding.top) - Number(padding.bottom))),
+      outputWidth,
+      outputHeight,
+      imageX: Number(input.imageX ?? padding.left),
+      imageY: Number(input.imageY ?? padding.top),
+      rotation: Number(input.rotation) || 0,
+      ratio: input.ratio || null,
+      ...(input.sourceAssetId ? { sourceAssetId: String(input.sourceAssetId) } : {}),
+      ...(input.sourceNodeId ? { sourceNodeId: String(input.sourceNodeId) } : {}),
+      mask: "rgba-alpha",
+      workflowVersion: QWEN_OUTPAINT_VERSION,
+      padding: Object.freeze({
+        left: Math.round(Number(padding.left)),
+        top: Math.round(Number(padding.top)),
+        right: Math.round(Number(padding.right)),
+        bottom: Math.round(Number(padding.bottom)),
+      }),
+    });
+    if (![geometry.sourceWidth, geometry.sourceHeight, geometry.imageX, geometry.imageY, geometry.rotation].every(Number.isFinite)
+      || geometry.sourceWidth < 1 || geometry.sourceHeight < 1) {
+      throw new Error("原图尺寸与扩图边界不匹配，请重新打开扩图工具。");
+    }
+    const hasExtension = Object.values(geometry.padding).some(Boolean) || geometry.rotation % 90 !== 0;
+    if (!hasExtension) throw new Error("当前没有扩图区域，请调整外框后再提交。");
+    if (dimensions.width !== outputWidth || dimensions.height !== outputHeight) {
+      throw new Error(`本次扩图快照声明 ${outputWidth} × ${outputHeight}px，但实际遮罩画布为 ${dimensions.width} × ${dimensions.height}px，未提交任务。`);
+    }
+    const radians = geometry.rotation * Math.PI / 180;
+    const rotatedWidth = Math.abs(geometry.sourceWidth * Math.cos(radians)) + Math.abs(geometry.sourceHeight * Math.sin(radians));
+    const rotatedHeight = Math.abs(geometry.sourceWidth * Math.sin(radians)) + Math.abs(geometry.sourceHeight * Math.cos(radians));
+    const left = geometry.imageX + (geometry.sourceWidth - rotatedWidth) / 2;
+    const top = geometry.imageY + (geometry.sourceHeight - rotatedHeight) / 2;
+    if (geometry.padding.left + Math.ceil(rotatedWidth - 1e-9) + geometry.padding.right !== outputWidth
+      || geometry.padding.top + Math.ceil(rotatedHeight - 1e-9) + geometry.padding.bottom !== outputHeight
+      || left < -1e-6 || top < -1e-6 || left + rotatedWidth > outputWidth + 1e-6
+      || top + rotatedHeight > outputHeight + 1e-6) {
+      throw new Error("扩图遮罩、旋转边界与输出尺寸不一致，请重新打开扩图工具。");
+    }
+    return geometry;
+  }
+
+  function buildQwenOutpaintWorkflow(workflow, uploaded, geometry, payload, seed, outputPrefix) {
+    const mapped = JSON.parse(JSON.stringify(workflow));
+    const source = mapped["339"];
+    const outpaint = mapped["338"];
+    if (source?.class_type !== "LoadImageGoohai" || !source.inputs
+      || outpaint?.class_type !== "孤海外补画板可视化" || !outpaint.inputs
+      || !mapped["356"]?.inputs || !mapped["348"]?.inputs || !mapped["337"]?.inputs
+      || !mapped["334"]?.inputs || !mapped["331"]?.inputs) {
+      throw new Error("Qwen2.1 Turbo 扩图工作流节点映射无效，未提交任务。");
+    }
+    // The composed RGBA input already contains all geometry. The core loader
+    // exposes 1 - alpha as the fill mask for the existing crop/restore graph.
+    mapped["339"] = { class_type: "LoadImage", inputs: { image: uploaded.name } };
+    mapped["358"] = { class_type: "EmptyImage", inputs: {
+      width: geometry.outputWidth, height: geometry.outputHeight, batch_size: 1, color: 0x808080,
+    } };
+    mapped["359"] = { class_type: "InvertMask", inputs: { mask: ["339", 1] } };
+    mapped["360"] = { class_type: "ImageCompositeMasked", inputs: {
+      destination: ["358", 0], source: ["339", 0], mask: ["359", 0], x: 0, y: 0, resize_source: false,
+    } };
+    // The native board forwards the image and mask at zero padding. The
+    // editor's sample layout would extend the already-composed canvas twice.
+    outpaint.inputs["图像"] = ["360", 0];
+    outpaint.inputs["遮罩"] = ["339", 1];
+    outpaint.inputs["单位"] = "像素";
+    for (const edge of ["左", "右", "上", "下"]) outpaint.inputs[edge] = 0;
+    outpaint.inputs["最大输出长边"] = OUTPAINT_LONG_EDGE;
+    outpaint.inputs.gh_visual_ratio = "自由比例";
+    delete outpaint.inputs.gh_visual_layout;
+    mapped["337"].inputs["值"] = 2048;
+    delete mapped["337"].inputs.ghs_dom;
+    mapped["352"].inputs.value = String(payload.prompt || "");
+    mapped["357"].inputs.seed = seed;
+    mapped["331"].inputs.filename_prefix = outputPrefix;
+    return mapped;
+  }
+
+  function checkQwenOutpaintWorkflowCapabilities(workflow, objectInfo) {
+    const missing = [];
+    const modelInputs = new Set(["unet_name", "lora_name", "clip_name", "vae_name"]);
+    for (const node of Object.values(workflow)) {
+      const info = objectInfo?.[node.class_type];
+      if (!info) {
+        missing.push(node.class_type);
+        continue;
+      }
+      const schema = info.input || info.inputs || {};
+      const available = { ...schema.required, ...schema.optional, ...schema.hidden };
+      for (const name of Object.keys(schema.required || {})) {
+        if (!Object.hasOwn(node.inputs, name)) missing.push(`${node.class_type} 缺少必填输入 ${name}`);
+      }
+      for (const [name, value] of Object.entries(node.inputs)) {
+        if (!Object.hasOwn(available, name)) {
+          missing.push(`${node.class_type}.${name}`);
+          continue;
+        }
+        const [choices, options] = available[name] || [];
+        const installed = Array.isArray(choices) ? choices : options?.options;
+        if (modelInputs.has(name) && Array.isArray(installed)) {
+          const normalized = String(value).replaceAll("\\", "/");
+          const match = installed.find(item => String(item).replaceAll("\\", "/") === normalized);
+          if (match) node.inputs[name] = match;
+          else missing.push(String(value));
+        }
+      }
+    }
+    return [...new Set(missing)];
+  }
+
+  function verifyOutpaintGeometryResult(geometry, image) {
+    const width = Math.round(Number(image?.width || image?.naturalWidth || 0));
+    const height = Math.round(Number(image?.height || image?.naturalHeight || 0));
+    const matches = width === geometry.outputWidth && height === geometry.outputHeight;
+    return {
+      width,
+      height,
+      expectedWidth: geometry.outputWidth,
+      expectedHeight: geometry.outputHeight,
+      matches,
+    };
+  }
+
   async function runOutpaintTask(taskId, payload) {
-    updateWorkflowTask(taskId, { status: "running", progress: 10, message: "正在上传图片到 ComfyUI..." });
     const comfyUrl = comfyClient.normalizeUrl(payload.comfy_url);
-    const uploaded = await comfyClient.uploadDataUrl(comfyUrl, payload.image, payload.name || "outpaint_input.png");
-    const workflow = JSON.parse(fs.readFileSync(workflowFiles.outpaint, "utf8"));
+    const geometry = freezeOutpaintGeometry(payload);
+    const longest = Math.max(geometry.outputWidth, geometry.outputHeight);
+    if (longest > OUTPAINT_LONG_EDGE) {
+      throw new Error(`当前构图为 ${geometry.outputWidth} × ${geometry.outputHeight}px，超过工作流 ${OUTPAINT_LONG_EDGE}px 长边上限。请调整扩图范围后重试，未上传图片。`);
+    }
+    const workflowTemplate = JSON.parse(fs.readFileSync(workflowFiles.outpaint, "utf8"));
     const seed = Number(payload.seed || crypto.randomInt(1, 2147483647));
-    const padding = normalizeOutpaintPadding(payload);
-
-    updateWorkflowTask(taskId, { progress: 22, message: "正在准备扩图工作流..." });
-    if (!workflow["562"]?.inputs || !workflow["595"]?.inputs || !workflow["576"]?.inputs || !workflow["591"]?.inputs) {
-      throw new Error("Unsupported outpaint workflow: required nodes 562, 595, 576, or 591 were not found.");
+    const outputPrefix = `qwen_turbo_outpaint_${now()}_${taskId}`;
+    const workflow = buildQwenOutpaintWorkflow(workflowTemplate, { name: "" }, geometry, payload, seed, outputPrefix);
+    let objectInfo;
+    try {
+      objectInfo = await comfyClient.fetchObjectInfo(comfyUrl);
+    } catch (error) {
+      throw new Error(`无法读取 ComfyUI 扩图依赖，请检查 ComfyUI 连接。原因：${formatErrorMessage(error)}`);
     }
-
-    workflow["562"].inputs.image = uploaded.name;
-    if (payload.alphaMaskInput) {
-      replaceWorkflowReference(workflow, "595", 0, "562", 0);
-      replaceWorkflowReference(workflow, "595", 1, "562", 1);
-    } else {
-      workflow["595"].inputs.left = padding.left;
-      workflow["595"].inputs.top = padding.top;
-      workflow["595"].inputs.right = padding.right;
-      workflow["595"].inputs.bottom = padding.bottom;
-      workflow["595"].inputs.feathering = Number(payload.feathering || 100);
-    }
-    workflow["576"].inputs.seed = seed;
-    workflow["591"].inputs.filename_prefix = `z_image_outpaint_${now()}`;
-    if (workflow["566"]?.inputs) {
-      workflow["566"].inputs.background_color = "#ffffff";
-    }
-    if (workflow["356"]?.inputs) {
-      workflow["356"].inputs.temperature = 0.35;
-      workflow["356"].inputs.text = [
-        "你是一位专业的AI扩图提示词工程师。请只描述输入图中已经存在的主体、场景、色调、材质、光影和构图，用于向外延展画面。",
-        "扩展区域必须自然延续原图，不要改变主体身份、服装颜色、材质和场景氛围。",
-        "保持原图的浅色、柔和、干净基调，避免新增黑色衣物、大块深色阴影、暗背景、陌生人物、突兀头发或与原图不一致的物体。",
-        "中文提示词，不要描述水印、文字、边框或无关符号，不需要总结，限制在500字以内。",
-      ].join("\n");
-    }
-    if (workflow["566"]?.inputs && payload.scale_to_length) {
-      workflow["566"].inputs.scale_to_length = Number(payload.scale_to_length);
-    }
-
-    updateWorkflowTask(taskId, { progress: 30, message: "正在提交 ComfyUI 扩图队列..." });
+    const missing = checkQwenOutpaintWorkflowCapabilities(workflow, objectInfo);
+    if (missing.length) throw new Error(`当前 ComfyUI 缺少扩图节点或输入：${missing.join("、")}。未上传图片，也未提交任务。`);
+    updateWorkflowTask(taskId, {
+      status: "running",
+      progress: 8,
+      message: "工作流与扩图尺寸已核验，正在上传构图快照…",
+      geometry,
+      expected_dimensions: { width: geometry.outputWidth, height: geometry.outputHeight },
+    });
+    const uploaded = await comfyClient.uploadDataUrl(comfyUrl, payload.image, `outpaint_${taskId}.png`);
+    workflow["339"].inputs.image = uploaded.name;
+    updateWorkflowTask(taskId, { progress: 28, message: "正在提交 Qwen2.1 Turbo 扩图工作流…" });
     const promptId = await comfyClient.submitPrompt(comfyUrl, workflow);
     updateWorkflowTask(taskId, {
       progress: 38,
-      message: "ComfyUI 已接收扩图任务，正在处理...",
+      message: "ComfyUI 已接收 Qwen2.1 Turbo 扩图任务，正在处理…",
       prompt_id: promptId,
       seed,
-      padding,
+      geometry,
       input: uploaded.name,
     });
 
     const history = await comfyClient.waitForHistory(comfyUrl, promptId, (status) => updateWorkflowTask(taskId, {
       ...status,
-      message: status.message || "ComfyUI 正在处理扩图，可能需要几分钟...",
+      message: status.message || "ComfyUI 正在处理扩图，可能需要几分钟…",
     }));
-    updateWorkflowTask(taskId, { progress: 94, message: "ComfyUI 已完成，正在保存扩图结果..." });
-    const images = await saveTaskImages(taskId, comfyUrl, history, `outpaint_${now()}_`, ["591"]);
-    if (!images.length) throw new Error("ComfyUI completed, but no outpaint output image was found.");
+    updateWorkflowTask(taskId, { progress: 94, message: "扩图完成，正在保存结果…" });
+    const images = await saveTaskImages(taskId, comfyUrl, history, `${outputPrefix}_`, ["331"], { strictPreferred: true, lastOnly: true, filenamePrefix: outputPrefix });
+    if (!images.length) throw new Error("Qwen2.1 Turbo 扩图已完成，但没有找到保存节点 331 的输出图片。");
+    const firstImage = images[0];
+    const actualDimensions = getImageReferenceDimensions(typeof firstImage === "string" ? firstImage : firstImage.url || firstImage.local_url);
+    const dimensions = verifyOutpaintGeometryResult(geometry, actualDimensions || {});
+    if (!dimensions.matches) {
+      const actual = actualDimensions ? `${dimensions.width} × ${dimensions.height}px` : "无法读取";
+      throw new Error(`工作流输出尺寸为 ${actual}，预期 ${geometry.outputWidth} × ${geometry.outputHeight}px。请检查节点 336 的裁剪恢复配置。`);
+    }
 
     updateWorkflowTask(taskId, {
       status: "success",
       progress: 100,
-      message: "扩图完成。",
+      message: "Qwen2.1 Turbo 扩图完成。",
       images,
       comfy: comfyUrl,
+      geometry,
+      expected_dimensions: { width: geometry.outputWidth, height: geometry.outputHeight },
+      actual_dimensions: dimensions,
     });
   }
 
@@ -1080,6 +1235,10 @@ function createComfyWorkflowTaskService({
     applyQwenImage21CustomSize,
     QWEN_IMAGE21_REFERENCE_LIMIT,
     normalizeOutpaintPadding,
+    freezeOutpaintGeometry,
+    buildQwenOutpaintWorkflow,
+    checkQwenOutpaintWorkflowCapabilities,
+    verifyOutpaintGeometryResult,
     makeUploadToken,
     makeUploadFilename,
     setWorkflowSeed,

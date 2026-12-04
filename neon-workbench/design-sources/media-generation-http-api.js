@@ -81,7 +81,8 @@ function createMediaGenerationHttpApi({
       return true;
     }
 
-    if ((req.method === "POST" || req.method === "GET" && pathname === "/api/upscale2") && upscaleRoutes.has(pathname)) {
+    if ((req.method === "POST" || req.method === "GET" && ["/api/upscale2", "/api/outpaint"].includes(pathname))
+      && upscaleRoutes.has(pathname)) {
       await handleUpscale(req, res, upscaleRoutes.get(pathname));
       return true;
     }

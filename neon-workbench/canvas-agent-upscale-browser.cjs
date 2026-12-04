@@ -235,7 +235,7 @@ async function main() {
       await ask("解释一下曝光。");
       await expectStatus("消息未提交。验收会话暂不可写。");
       await send.waitFor({ state: "visible" });
-      assert.equal(await prompt.inputValue(), "解释一下曝光。");
+      assert.equal(await prompt.evaluate(input => input.value), "解释一下曝光。");
     }
     assert.equal(turn, turnBeforeFailure);
     assert.equal(await messages.locator("[data-submission-error]").count(), 1);

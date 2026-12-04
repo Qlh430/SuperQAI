@@ -1344,7 +1344,7 @@ async function run() {
       await preview.waitFor({ state: "detached" });
       await skillDetail.getByText("结合商品信息和参考图，准备带货视频方案。").waitFor();
       assert.equal(await page.evaluate(() => window.CanvasAgentUi.getActiveSkillId()), activeBefore);
-      assert.equal(await prompt.inputValue(), draft);
+      assert.equal(await prompt.evaluate(input => input.value), draft);
       assert.equal((await skillPopover.boundingBox()).width, listWidth);
       await skillDetail.getByText("1 / 3").waitFor();
       await skillDetail.getByRole("button", { name: "下一个预览" }).click();
@@ -1438,7 +1438,7 @@ async function run() {
       await skillDetail.waitFor({ state: "detached" });
       await skillPopover.waitFor({ state: "hidden" });
       await page.waitForFunction(() => window.CanvasAgentUi?.getActiveSkillId() === "h3-commerce-video");
-      assert.equal(await prompt.inputValue(), draft);
+      assert.equal(await prompt.evaluate(input => input.value), draft);
       await skillTrigger.click();
       assert.equal(await h3.getAttribute("aria-pressed"), "true");
       await detailButton("h3-commerce-video").click();
@@ -1515,7 +1515,7 @@ async function run() {
       await check(null);
       await switchTo("agent");
       await check("agent");
-      assert.equal(await prompt.inputValue(), "尚未发送的验收草稿");
+      assert.equal(await prompt.evaluate(input => input.value), "尚未发送的验收草稿");
       assert.equal(await page.evaluate(() => window.CanvasAgentUi.getActiveSkillId()), "qa-skill");
       assert.equal(await messages.evaluate(el => el.scrollTop), chatScroll);
       await preferenceTrigger.click();
@@ -1813,11 +1813,11 @@ async function run() {
       await page.evaluate(id => window.selectCanvasNode(window.ensureCanvasNodeMounted(id)), reference.id);
       await prompt.fill("@画布参考图");
       await prompt.press("Enter");
-      assert.equal(await prompt.inputValue(), "@图1 ");
+      assert.equal(await prompt.evaluate(input => input.value), "@图1 ");
       await capture("materials-1440");
       await nativeClick(tile(reference.name).getByRole("button", { name: `移除 ${reference.name}` }));
       await tile(reference.name).waitFor({ state: "detached" });
-      assert.equal(await prompt.inputValue(), "");
+      assert.equal(await prompt.evaluate(input => input.value), "");
       assert.ok(await page.evaluate(id => Boolean(window.ensureCanvasNodeMounted(id)), reference.id));
 
       const old = boardNodes.find(node => node.id === "qa-lower").prompt;
@@ -1872,7 +1872,7 @@ async function run() {
       assert.equal(await documentTile.getAttribute("data-agent-material-origin"), "conversation_upload");
       await prompt.fill("@产品资料");
       await prompt.press("Enter");
-      assert.equal(await prompt.inputValue(), "@文档1 ");
+      assert.equal(await prompt.evaluate(input => input.value), "@文档1 ");
       await documentTile.getByRole("button", { name: "查看素材 产品资料.txt" }).click();
       await page.getByRole("dialog", { name: "产品资料.txt" }).getByText("商品：手机壳。").waitFor();
       await page.getByRole("dialog", { name: "产品资料.txt" }).getByRole("button", { name: "关闭" }).click();
@@ -2181,7 +2181,7 @@ async function run() {
       await prompt.press("Enter");
       await page.locator("#canvasAgentMessages .is-error").getByText(/模拟素材传递失败/).waitFor();
       assert.equal(await tile("附件验收.png").count(), 1);
-      assert.equal(await prompt.inputValue(), "识别附件中的商品。");
+      assert.equal(await prompt.evaluate(input => input.value), "识别附件中的商品。");
       let releaseAttachmentTurn;
       finishTurn = { promise: new Promise(resolve => { releaseAttachmentTurn = resolve; }), release: () => releaseAttachmentTurn() };
       const request = page.waitForRequest(request => request.url().endsWith("/api/canvas-agent/turn"));
@@ -2216,7 +2216,7 @@ async function run() {
       assert.equal(await bubble.innerText(), "");
       assert.equal(await bubble.locator("li").getAttribute("title"), "附件验收.png");
       await tile("附件验收.png").waitFor({ state: "detached" });
-      assert.equal(await prompt.inputValue(), "");
+      assert.equal(await prompt.evaluate(input => input.value), "");
       try {
         await assistantSave;
         assert.equal(await userStatuses.count(), 0);
@@ -2305,13 +2305,13 @@ async function run() {
     assert.deepEqual(sourceIds, sources.map(source => source.id));
     assert.doesNotMatch(await media.innerText(), /@(?:图|视频|音频)\d+/u);
     for (const { name, kind } of sources) {
-      assert.ok(!(await prompt.inputValue()).includes(`@${name}`));
+      assert.ok(!(await prompt.evaluate(input => input.value)).includes(`@${name}`));
       await tile(name).locator(kind === "audio" ? "svg" : kind === "video" ? "video" : "img").first().waitFor({ state: "attached" });
     }
     await tile(sources[1].name).hover();
     await tile(sources[1].name).getByRole("button", { name: `移除 ${sources[1].name}` }).click();
     assert.equal(await tile(sources[1].name).count(), 0);
-    assert.ok(!(await prompt.inputValue()).includes(`@${sources[1].name}`));
+    assert.ok(!(await prompt.evaluate(input => input.value)).includes(`@${sources[1].name}`));
     await page.locator("#canvasAgentContextAdd").click();
     await page.locator('[data-agent-attachment="canvas"]').click();
     const pick = await page.evaluate(id => {
@@ -2372,9 +2372,9 @@ async function run() {
     await page.screenshot({ path: path.join(output, "after-video.png") });
     await preferenceTrigger.click();
     boardNodes = await page.evaluate(() => serializeCanvasBoard().nodes);
-    const savedDraft = await prompt.inputValue();
+    const savedDraft = await prompt.evaluate(input => input.value);
     await openBoard();
-    assert.equal(await prompt.inputValue(), savedDraft);
+    assert.equal(await prompt.evaluate(input => input.value), savedDraft);
     await tile("库内视频").waitFor();
     await tile("上传音频.wav").waitFor();
     await preferenceTrigger.click();

@@ -573,6 +573,8 @@ const canvasSceneOriginalDemand = new Set();
 let canvasSceneOriginalPixels = 0;
 const canvasMediaTaskKeys = new WeakMap();
 const canvasDetailImageDisposers = new WeakMap();
+const canvasImageImportJobs = new Map();
+const canvasImportedImageLinks = new Map();
 let canvasVirtualBoard = null;
 let canvasVirtualRestoreContext = null;
 let canvasPendingRestoreRefsBoardId = "";
@@ -685,6 +687,16 @@ function getCanvasRepresentationProtection() {
   add(canvasInlineCropState?.node, 'crop-interaction');
   add(canvasInlineOutpaintState?.node, 'outpaint-interaction');
   if (canvasH3MentionState) add(canvasH3MentionState.node, 'mention-menu');
+  if (canvasImageImportJobs.size) {
+    const { mountRect } = canvasVirtualizer.getRects();
+    for (const job of canvasImageImportJobs.values()) {
+      const model = getCanvasNodeModel(job.id);
+      if (!model) continue;
+      const bounds = CanvasVirtualizationRules.getNodeRect(model);
+      if (bounds.left < mountRect.right && bounds.right > mountRect.left
+        && bounds.top < mountRect.bottom && bounds.bottom > mountRect.top) add(job.node, "image-import-preview");
+    }
+  }
   return reasons;
 }
 
@@ -2494,6 +2506,7 @@ outpaintForm.addEventListener("submit", async (event) => {
   setOutpaintLoading(true);
   try {
     const submitPadding = getSnappedOutpaintPadding();
+    await requireCanvasQwenOutpaintBackend();
     const expandedInput = await createOutpaintAlphaInput(outpaintImage.url, submitPadding);
     setOutpaintProgress(14, "正在提交扩图任务到 ComfyUI...");
     const response = await fetch(OUTPAINT_API_URL, {
@@ -2508,6 +2521,9 @@ outpaintForm.addEventListener("submit", async (event) => {
         top: expandedInput.padding.top,
         right: expandedInput.padding.right,
         bottom: expandedInput.padding.bottom,
+        outputWidth: expandedInput.width,
+        outputHeight: expandedInput.height,
+        geometry: expandedInput.geometry,
       }),
     });
     const data = await response.json().catch(() => ({}));
@@ -2519,7 +2535,7 @@ outpaintForm.addEventListener("submit", async (event) => {
     if (!images.length) throw new Error("ComfyUI 没有返回扩图图片。");
 
     renderOutpaintImages(images, outpaintImage.name, outpaintImage.url, task.padding || expandedInput.padding);
-    await saveImageHistory(`扩图：${outpaintImage.name}`, images, "Z-Image扩图 / ComfyUI", "outpaint");
+    await saveImageHistory(`扩图：${outpaintImage.name}`, images, "Qwen2.1 Turbo扩图 / ComfyUI", "outpaint");
     setOutpaintProgress(100);
     setOutpaintStatus(`扩图完成 · ${task.comfy || "ComfyUI"}`);
   } catch (error) {
@@ -5931,14 +5947,6 @@ function initializeCanvasBoard() {
       return;
     }
     if (!event.ctrlKey || event.altKey || event.metaKey) return;
-    if (event.key.toLowerCase() === "c") {
-      copySelectedCanvasNodes(event);
-      return;
-    }
-    if (event.key.toLowerCase() === "v") {
-      // Native paste carries external files. Classify it in the paste event.
-      return;
-    }
     if (event.key.toLowerCase() === "z") {
       if (event.shiftKey) redoCanvasChange();
       else undoCanvasChange(event);
@@ -5947,6 +5955,10 @@ function initializeCanvasBoard() {
     if (event.key.toLowerCase() === "g") {
       createCanvasGroupFromSelection(event);
     }
+  });
+  document.addEventListener("copy", (event) => {
+    if (!document.querySelector("#canvasView.active") || !lightbox.hidden || event.defaultPrevented) return;
+    copySelectedCanvasNodes(event);
   });
   document.addEventListener("paste", handleCanvasClipboardPaste);
 
@@ -6082,7 +6094,7 @@ function initializeCanvasBoard() {
     if (canvasState.draggedGalleryImage
       || event.dataTransfer?.types?.includes(CANVAS_ASSET_DRAG_TYPE)
       || event.dataTransfer?.types?.includes("application/x-canvas-gallery-image")
-      || event.dataTransfer?.types?.includes("text/plain")
+      || event.dataTransfer?.types?.some(type => ["text/plain", "text/html", "text/uri-list"].includes(type))
       || event.dataTransfer?.types?.includes("Files")
       || Array.from(event.dataTransfer?.items || []).some((item) => /^(image|video|audio)\//.test(item.type))) {
       event.preventDefault();
@@ -6098,9 +6110,13 @@ function initializeCanvasBoard() {
   viewport.addEventListener("drop", async (event) => {
     if (isCanvasTypingTarget(event.target) || event.defaultPrevented) return;
     const externalFiles = window.CanvasFileImport?.files(event.dataTransfer) || [];
-    if (externalFiles.length) {
+    const imageLink = !externalFiles.length && !canvasState.draggedGalleryImage
+      && !event.dataTransfer?.getData(CANVAS_ASSET_DRAG_TYPE)
+      && !event.dataTransfer?.getData("application/x-canvas-gallery-image")
+      && window.CanvasFileImport?.imageSource(event.dataTransfer);
+    if (externalFiles.length || imageLink) {
       event.preventDefault(); viewport.classList.remove("drag-over");
-      try { await window.CanvasFileImport.importFiles(externalFiles, getCanvasPointFromEvent(event)); }
+      try { await window.CanvasFileImport.importFiles(imageLink ? [imageLink] : externalFiles, getCanvasPointFromEvent(event)); }
       catch (error) { setCanvasStatus(`文件导入失败：${error.message}`); }
       return;
     }
@@ -6379,9 +6395,10 @@ function insertCanvasAsset(asset, point = getCanvasViewportCenterPoint()) {
   };
   if (!normalized.id || !normalized.url) throw new Error("资产信息不完整。");
   if (!["image", "video", "audio"].includes(normalized.kind)) throw new Error("不支持的资产类型。");
+  if (normalized.kind === "image") window.imageResources?.rememberCanvasThumbnail(normalized.url, asset.thumbnailUrl, asset.width, asset.height);
   const node = addCanvasAssetCollection(point, {
     title: "素材", mode: "single",
-    members: [{ id: createId(), kind: normalized.kind, src: normalized.url,
+    members: [{ id: createId(), kind: normalized.kind, src: normalized.url, savedUrl: normalized.url, assetId: normalized.id,
       name: normalized.name, mimeType: normalized.mimeType, source: "upload" }],
   });
   node.dataset.assetId = String(asset.id);
@@ -6666,6 +6683,9 @@ function syncCanvasImageDependencyStatus(node) {
 
 function getCanvasImageReferenceSignature(node) {
   const mentions = readCanvasPromptMentions(node);
+  if (mentions.some(item => item.referencePosition)) {
+    return JSON.stringify([mentions, getCanvasImageReferenceSlots(node).map(ref => [ref.key, ref.url, ref.originalUrl, ref.maskUrl, ref.openaiMaskUrl])]);
+  }
   if (mentions.length) {
     const request = getCanvasPromptImageRequest(node, undefined, getCanvasIncomingRefs(node.dataset.id));
     return JSON.stringify([mentions, request.error || request.refs.map(ref => [ref.url, ref.maskUrl, ref.openaiMaskUrl])]);
@@ -7164,11 +7184,13 @@ function renderCanvasAssetCollectionNode(node, value = {}) {
   const plugin = window.AiOsCanvasNodePlugins?.get?.("asset-collection");
   if (plugin?.render) {
     plugin.render(node, value, getCanvasNodePluginContext());
-    return;
+  } else {
+    const renderer = window.CanvasAssetCollectionNodeRenderer;
+    if (!renderer?.render) throw new Error("Canvas asset collection node renderer is unavailable.");
+    renderer.render(node, value, getCanvasNodePluginContext());
   }
-  const renderer = window.CanvasAssetCollectionNodeRenderer;
-  if (!renderer?.render) throw new Error("Canvas asset collection node renderer is unavailable.");
-  renderer.render(node, value, getCanvasNodePluginContext());
+  const pending = canvasImageImportJobs.get(node.dataset.id);
+  if (pending) paintCanvasImageImport(node, pending);
 }
 
 function appendCanvasAssetCollectionMember(node, value) {
@@ -7259,18 +7281,191 @@ function addCanvasMaterialNodeBeside(node) {
   return addCanvasMaterialPlaceholder(nextFreeCanvasMaterialPoint(origin, width, height, 1));
 }
 
+function disposeCanvasImageImport(job) {
+  if (!job || canvasImageImportJobs.get(job.id) !== job) return;
+  canvasImageImportJobs.delete(job.id);
+  job.controller.abort();
+  job.view?.remove();
+  if (job.node) delete job.node.dataset.canvasImageImporting;
+  if (job.local?.url) URL.revokeObjectURL(job.local.url);
+}
+
+function paintCanvasImageImport(node, job) {
+  job.node = node;
+  node.dataset.canvasImageImporting = "true";
+  if (!job.view) {
+    const view = document.createElement("div");
+    view.className = "canvas-image-import-preview";
+    const image = document.createElement("img");
+    image.alt = "";
+    image.draggable = false;
+    image.decoding = "async";
+    image.hidden = true;
+    const status = document.createElement("div");
+    status.className = "canvas-image-import-status";
+    const label = document.createElement("span");
+    label.setAttribute("role", "status");
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.textContent = "重试";
+    retry.addEventListener("pointerdown", event => event.stopPropagation());
+    retry.addEventListener("click", event => {
+      event.stopPropagation();
+      void runCanvasImageImport(job).catch(() => {});
+    });
+    status.append(label, retry);
+    view.append(image, status);
+    Object.assign(job, { view, image, label, retry });
+  }
+  const hasPrevious = Boolean(node.querySelector(".canvas-image-upload img:not([hidden])")?.naturalWidth);
+  job.view.classList.toggle("has-previous", hasPrevious);
+  job.label.textContent = job.error || (job.committed ? "正在切换为已保存图片…" : job.local ? "正在保存图片…" : "正在准备图片…");
+  job.retry.hidden = !job.error;
+  if (!node.contains(job.view)) {
+    const host = node.querySelector(".canvas-image-upload") || node.querySelector(".flora-node-result-area") || node;
+    host.append(job.view);
+  }
+  if (job.local && !hasPrevious && !job.committed) {
+    applyCanvasAdaptiveMediaSize(node, job.local.width, job.local.height);
+    updateCanvasNodeVirtualGeometry(node);
+  }
+}
+
+function beginCanvasImageImport(node, input, replaceMemberId = "") {
+  const id = node.dataset.id;
+  disposeCanvasImageImport(canvasImageImportJobs.get(id));
+  const scope = `${canvasState.activeBoardId}:${canvasState.externalClipboardEpoch || 0}:${canvasState.boardOpening}`;
+  const job = { id, input, replaceMemberId, scope, controller: new AbortController(), node };
+  canvasImageImportJobs.set(id, job);
+  paintCanvasImageImport(node, job);
+  return { preview: (job.preview = prepareCanvasImageImport(job)), completion: runCanvasImageImport(job) };
+}
+
+function canvasImageImportIsCurrent(job) {
+  return canvasImageImportJobs.get(job.id) === job && !job.controller.signal.aborted
+    && job.scope === `${canvasState.activeBoardId}:${canvasState.externalClipboardEpoch || 0}:${canvasState.boardOpening}`;
+}
+
+async function prepareCanvasImageImport(job) {
+  const signal = job.controller.signal;
+  const source = job.input;
+  if (typeof source === "string") {
+    const url = new URL(source);
+    if (url.origin === location.origin && url.pathname.startsWith("/output/")) {
+      job.uploaded = { url: url.pathname + url.search, filename: decodeURIComponent(url.pathname.split("/").at(-1)) };
+      return;
+    }
+    if (/^https?:/i.test(source)) job.linkKey = `${job.scope}:${source}`;
+    if (job.linkKey && !job.uploaded) {
+      job.uploaded = canvasImportedImageLinks.get(job.linkKey);
+      job.fromCache = Boolean(job.uploaded);
+    }
+    if (job.uploaded && !job.file) return;
+    job.file ||= await CanvasFileImport.readImageLink(source, signal);
+  } else job.file = source;
+  job.local ||= await CanvasFileImport.prepareImagePreview(job.file, signal);
+  if (!canvasImageImportIsCurrent(job)) {
+    disposeCanvasImageImport(job);
+    return;
+  }
+  const node = getCanvasNode(job.id) || job.node;
+  if (node?.isConnected) paintCanvasImageImport(node, job);
+  job.image.src = job.local.url;
+  await job.image.decode();
+  if (canvasImageImportIsCurrent(job)) job.image.hidden = false;
+}
+
+function runCanvasImageImport(job) {
+  if (job.running) return job.running;
+  const node = getCanvasNode(job.id) || job.node;
+  job.error = "";
+  if (node?.isConnected) {
+    paintCanvasImageImport(node, job);
+    setCanvasNodeStatus(node, "正在导入图片…");
+  }
+  const preview = job.preview ||= prepareCanvasImageImport(job);
+  const transfer = preview.then(() => CanvasFileImport.queueImageTransfer(async () => {
+    if (!canvasImageImportIsCurrent(job)) return;
+    const signal = job.controller.signal;
+    job.uploaded ||= await uploadCanvasImageFile(job.file, { returnAsset: true, signal });
+    signal.throwIfAborted();
+    const prepared = await window.imageResources.prepareCanvasSource(job.uploaded.url);
+    if (!canvasImageImportIsCurrent(job)) return;
+    if (job.linkKey) canvasImportedImageLinks.set(job.linkKey, job.uploaded);
+    const target = getCanvasNode(job.id) || (job.node?.isConnected ? job.node : ensureCanvasNodeMounted(job.id));
+    if (!target?.isConnected) { disposeCanvasImageImport(job); return; }
+    job.committed = true;
+    if (target.classList.contains("canvas-node-asset-collection")) {
+      commitCanvasAssetImageImport(target, job.uploaded, job.replaceMemberId);
+    } else {
+      const name = job.uploaded.filename || job.file?.name || "图片";
+      if (job.uploaded.assetId) target.dataset.assetId = job.uploaded.assetId;
+      if (target.dataset.uploadOnly === "true") renderCanvasUploadNode(target, { src: job.uploaded.url, name });
+      else renderCanvasImageNode(target, { src: job.uploaded.url, name });
+      paintCanvasImageImport(target, job);
+      refreshCanvasConnectedNodes(target.dataset.id);
+      scheduleCanvasSave();
+    }
+    if (isCanvasAdaptiveMaterialNode(target)) applyCanvasAdaptiveMediaSize(target, job.local?.width || prepared.width, job.local?.height || prepared.height);
+    else applyCanvasNodeSize(target);
+    const image = target.querySelector("img[data-canvas-original-src]:not(.canvas-image-mask-preview)");
+    if (image) void window.imageResources.showPreparedCanvasSource(image, prepared);
+    else disposeCanvasImageImport(job);
+  }));
+  job.running = transfer.catch(error => {
+    if (!canvasImageImportIsCurrent(job)) return;
+    if (job.fromCache) {
+      canvasImportedImageLinks.delete(job.linkKey);
+      job.uploaded = null;
+      job.fromCache = false;
+    }
+    job.preview = null;
+    job.error = `图片导入失败：${error.message || "请重试"}`;
+    const target = getCanvasNode(job.id) || job.node;
+    if (target?.isConnected) {
+      paintCanvasImageImport(target, job);
+      setCanvasNodeStatus(target, job.error);
+    }
+    setCanvasStatus(job.error);
+    throw error;
+  }).finally(() => { job.running = null; });
+  return job.running;
+}
+
+function commitCanvasAssetImageImport(node, uploaded, replaceMemberId) {
+  const member = window.CanvasAssetCollectionRules.normalizeMember({
+    id: replaceMemberId || createId(), kind: "image",
+    name: uploaded.filename || "图片", assetId: uploaded.assetId, src: uploaded.url, savedUrl: uploaded.url,
+    mimeType: uploaded.mimeType, source: "upload", createdAt: new Date().toISOString(),
+  });
+  if (!member) throw new Error("上传未返回有效的图片资源。");
+  if (replaceMemberId) {
+    const current = getCanvasAssetCollection(node);
+    if (!current.members.some(item => item.id === replaceMemberId)) throw new Error("要替换的素材已经不存在。");
+    renderCanvasAssetCollectionNode(node, { ...current,
+      members: current.members.map(item => item.id === replaceMemberId ? member : item), activeMemberId: replaceMemberId });
+    refreshCanvasConnectedNodes(node.dataset.id);
+    scheduleCanvasSave(node);
+  } else if (!appendCanvasAssetCollectionMember(node, member)) {
+    throw new Error("这张图片未能关联到节点。");
+  }
+  setCanvasAssetCollectionStatus(node);
+}
+
 async function fillCanvasAssetCollectionFromFile(node, file, { replaceMemberId = "" } = {}) {
   const kind = window.CanvasAssetCollectionRules.detectKind({ mimeType: file.type, name: file.name });
   if (!kind) { setCanvasStatus("不支持此文件，请选择图片、视频或音频。"); return; }
   if (!replaceMemberId && !canvasMaterialNodeAcceptsFile(node)) {
     return fillCanvasAssetCollectionFromFile(addCanvasMaterialNodeBeside(node), file);
   }
+  if (kind === "image") {
+    await beginCanvasImageImport(node, file, replaceMemberId).completion.catch(() => {});
+    return;
+  }
   const boardId = node.dataset.boardId;
   setCanvasNodeStatus(node, "上传中...");
   try {
-    const uploaded = kind === "image"
-      ? await uploadCanvasImageFile(file, { returnAsset: true })
-      : await uploadCanvasMediaFile(file);
+    const uploaded = await uploadCanvasMediaFile(file);
     if (!node.isConnected || canvasState.activeBoardId !== boardId) return;
     const member = {
       id: replaceMemberId || createId(),
@@ -7346,6 +7541,9 @@ async function fillCanvasAssetCollectionNodesFromFiles(files, { targetNode = nul
   if (!entries.length) {
     setCanvasStatus("不支持此文件，请选择图片、视频或音频。");
     return [];
+  }
+  if (!targetNode && entries.every(entry => entry.kind === "image")) {
+    return CanvasFileImport.importFiles(entries.map(entry => entry.file), point || getCanvasViewportCenterPoint());
   }
 
   // 只有还空着的素材节点才能接收文件，其余多选文件各建一个节点。
@@ -9168,11 +9366,7 @@ function createCanvasGalleryContainerWithSourceConnection(sourceNode, point, opt
 }
 
 async function fillCanvasImageNode(node, file) {
-  const url = await uploadCanvasImageFile(file);
-  if (node.dataset.uploadOnly === "true") renderCanvasUploadNode(node, { src: url, name: file.name || "图片" });
-  else renderCanvasImageNode(node, { src: url, name: file.name || "图片" });
-  refreshCanvasConnectedNodes(node.dataset.id);
-  scheduleCanvasSave();
+  await beginCanvasImageImport(node, file).completion.catch(() => {});
 }
 
 function renderCanvasUploadNode(node, { src, name }) {
@@ -11787,11 +11981,166 @@ async function submitCanvasInlineCrop() {
   }
 }
 
+/* 扩图像素坐标和变换 */
+(function installCanvasOutpaintGeometry(root) {
+  "use strict";
+
+  const ratios = Object.freeze({
+    "21:9": 21 / 9, "16:9": 16 / 9, "4:3": 4 / 3,
+    "1:1": 1, "3:4": 3 / 4, "9:16": 9 / 16,
+  });
+  const maxLongEdge = 5120;
+  const pixels = (value) => Math.ceil(value - 1e-9);
+  const clamp = (value, min, max) => Math.min(Math.max(value, min), Math.max(min, max));
+  const ratioValue = (state) => state.ratio === "source"
+    ? state.sourceWidth / state.sourceHeight : ratios[state.ratio];
+
+  function createInitialGeometry(width, height) {
+    const sourceWidth = Math.max(1, Math.round(width || 1));
+    const sourceHeight = Math.max(1, Math.round(height || 1));
+    return {
+      width: sourceWidth, height: sourceHeight, frameX: 0, frameY: 0,
+      imageX: 0, imageY: 0, rotation: 0, ratio: null, sourceWidth, sourceHeight,
+    };
+  }
+
+  function getRotatedBounds(state) {
+    const radians = state.rotation * Math.PI / 180;
+    const cosine = Math.abs(Math.cos(radians));
+    const sine = Math.abs(Math.sin(radians));
+    const width = state.sourceWidth * cosine + state.sourceHeight * sine;
+    const height = state.sourceWidth * sine + state.sourceHeight * cosine;
+    const centerX = state.frameX + state.imageX + state.sourceWidth / 2;
+    const centerY = state.frameY + state.imageY + state.sourceHeight / 2;
+    return {
+      width, height, centerX, centerY,
+      left: centerX - width / 2, right: centerX + width / 2,
+      top: centerY - height / 2, bottom: centerY + height / 2,
+    };
+  }
+
+  // Reframing changes the canvas origin, while retaining the image's world position.
+  function withFrame(state, frameX, frameY, width, height) {
+    return {
+      ...state, frameX, frameY, width, height,
+      imageX: state.frameX + state.imageX - frameX,
+      imageY: state.frameY + state.imageY - frameY,
+    };
+  }
+
+  function setAspectRatio(state, key) {
+    const next = { ...state, ratio: key };
+    const ratio = ratioValue(next);
+    if (!ratio) return state;
+    const bounds = getRotatedBounds(state);
+    const width = Math.max(bounds.width, bounds.height * ratio);
+    const height = width / ratio;
+    const preferredX = (state.ratio ? state.frameX + state.width / 2 : bounds.centerX) - width / 2;
+    const preferredY = (state.ratio ? state.frameY + state.height / 2 : bounds.centerY) - height / 2;
+    return withFrame(next, clamp(preferredX, bounds.right - width, bounds.left),
+      clamp(preferredY, bounds.bottom - height, bounds.top), width, height);
+  }
+
+  function moveImage(state, dx, dy) {
+    const bounds = getRotatedBounds(state);
+    return {
+      ...state,
+      imageX: state.imageX + clamp(dx, state.frameX - bounds.left, state.frameX + state.width - bounds.right),
+      imageY: state.imageY + clamp(dy, state.frameY - bounds.top, state.frameY + state.height - bounds.bottom),
+    };
+  }
+
+  function rotateImage(state, angle) {
+    const next = { ...state, rotation: ((angle % 360) + 540) % 360 - 180 };
+    const bounds = getRotatedBounds(next);
+    const left = Math.min(next.frameX, bounds.left);
+    const top = Math.min(next.frameY, bounds.top);
+    const width = Math.max(next.frameX + next.width, bounds.right) - left;
+    const height = Math.max(next.frameY + next.height, bounds.bottom) - top;
+    const ratio = ratioValue(next);
+    if (!ratio) return withFrame(next, left, top, width, height);
+    const lockedWidth = Math.max(width, height * ratio);
+    const lockedHeight = lockedWidth / ratio;
+    return withFrame(next, left - (lockedWidth - width) / 2, top - (lockedHeight - height) / 2,
+      lockedWidth, lockedHeight);
+  }
+
+  function resizeFrame(state, handle, dx, dy) {
+    const horizontal = handle.includes("left") ? -1 : handle.includes("right") ? 1 : 0;
+    const vertical = handle.includes("top") ? -1 : handle.includes("bottom") ? 1 : 0;
+    if (!horizontal && !vertical) return state;
+
+    const bounds = getRotatedBounds(state);
+    const right = state.frameX + state.width;
+    const bottom = state.frameY + state.height;
+    const centerX = state.frameX + state.width / 2;
+    const centerY = state.frameY + state.height / 2;
+    const minWidth = horizontal < 0 ? right - bounds.left : horizontal > 0 ? bounds.right - state.frameX
+      : 2 * Math.max(centerX - bounds.left, bounds.right - centerX);
+    const minHeight = vertical < 0 ? bottom - bounds.top : vertical > 0 ? bounds.bottom - state.frameY
+      : 2 * Math.max(centerY - bounds.top, bounds.bottom - centerY);
+
+    const ratio = ratioValue(state);
+    let width = state.width;
+    let height = state.height;
+    if (ratio) {
+      const widthDelta = horizontal * dx;
+      const heightDelta = vertical * dy;
+      const delta = horizontal && vertical ? (widthDelta + heightDelta / ratio) / (1 + 1 / (ratio * ratio))
+        : horizontal ? widthDelta : heightDelta * ratio;
+      const minimum = Math.max(minWidth, minHeight * ratio);
+      width = clamp(width + delta, minimum, Math.min(maxLongEdge, maxLongEdge * ratio));
+      height = width / ratio;
+    } else {
+      if (horizontal) width = clamp(width + horizontal * dx, minWidth, maxLongEdge);
+      if (vertical) height = clamp(height + vertical * dy, minHeight, maxLongEdge);
+    }
+
+    const frameX = horizontal < 0 ? right - width : horizontal > 0 ? state.frameX : centerX - width / 2;
+    const frameY = vertical < 0 ? bottom - height : vertical > 0 ? state.frameY : centerY - height / 2;
+    return withFrame(state, frameX, frameY, width, height);
+  }
+
+  function snapshot(state) {
+    const bounds = getRotatedBounds(state);
+    const outputWidth = Math.max(pixels(state.width), pixels(bounds.width));
+    const outputHeight = Math.max(pixels(state.height), pixels(bounds.height));
+    const minX = (bounds.width - state.sourceWidth) / 2;
+    const minY = (bounds.height - state.sourceHeight) / 2;
+    const orthogonal = state.rotation % 90 === 0;
+    const snapPlacement = (value, min) => orthogonal ? Math.round(value - min) + min : value;
+    const imageX = clamp(snapPlacement(state.imageX, minX), minX, outputWidth - state.sourceWidth - minX);
+    const imageY = clamp(snapPlacement(state.imageY, minY), minY, outputHeight - state.sourceHeight - minY);
+    const paddingLeft = clamp(Math.round(imageX - minX), 0, outputWidth - pixels(bounds.width));
+    const paddingTop = clamp(Math.round(imageY - minY), 0, outputHeight - pixels(bounds.height));
+    return Object.freeze({
+      sourceWidth: state.sourceWidth, sourceHeight: state.sourceHeight,
+      outputWidth, outputHeight, imageX, imageY, rotation: state.rotation, ratio: state.ratio,
+      padding: Object.freeze({
+        left: paddingLeft, top: paddingTop,
+        right: outputWidth - pixels(bounds.width) - paddingLeft,
+        bottom: outputHeight - pixels(bounds.height) - paddingTop,
+      }),
+    });
+  }
+
+  const api = Object.freeze({
+    createInitialGeometry, getRotatedBounds, setAspectRatio, moveImage, rotateImage, resizeFrame,
+    getPadding: (state) => snapshot(state).padding,
+    hasExtension: (geometry) => Object.values(geometry.padding).some(Boolean) || geometry.rotation % 90 !== 0,
+    unlockAspectRatio: (state) => ({ ...state, ratio: null }),
+    resetGeometry: (state) => createInitialGeometry(state.sourceWidth, state.sourceHeight),
+    snapshot, ratios, maxLongEdge,
+  });
+
+  if (root) root.CanvasOutpaintGeometry = api;
+})(window);
+/* 扩图像素坐标和变换结束 */
+
 function getCanvasInlineOutpaint() {
   return document.querySelector("#canvasInlineOutpaint");
 }
 
-// 扩图比例：原比例 = 不强制（保持手动边距），其余按目标比例把扩图量补足。
 const CANVAS_INLINE_OUTPAINT_RATIOS = Object.freeze([
   ["source", "原比例", null],
   ["21:9", "21:9", 21 / 9],
@@ -11801,14 +12150,6 @@ const CANVAS_INLINE_OUTPAINT_RATIOS = Object.freeze([
   ["3:4", "3:4", 3 / 4],
   ["9:16", "9:16", 9 / 16],
 ]);
-// 原比例 = 上下左右按同一比例外扩一点：每条边的扩图量取边长的 6.25%，
-// 总尺寸比原图大 12.5%，比例与原图一致。
-const CANVAS_INLINE_OUTPAINT_SOURCE_SCALE = 0.0625;
-
-function getCanvasInlineOutpaintRatio(node) {
-  const key = String(node?.dataset?.comfyOutpaintRatio || "source");
-  return CANVAS_INLINE_OUTPAINT_RATIOS.find(([value]) => value === key) || CANVAS_INLINE_OUTPAINT_RATIOS[0];
-}
 
 function buildCanvasInlineOutpaintRatioStrip() {
   return CANVAS_INLINE_OUTPAINT_RATIOS.map(([value, label, ratio]) => {
@@ -11821,134 +12162,119 @@ function buildCanvasInlineOutpaintRatioStrip() {
 function renderCanvasInlineOutpaintRatioStrip(node) {
   const host = getCanvasInlineOutpaint();
   if (!host || !node) return;
-  const active = getCanvasInlineOutpaintRatio(node)[0];
+  const active = canvasInlineOutpaintState?.node === node ? canvasInlineOutpaintState.geometry.ratio : null;
   host.querySelectorAll("[data-inline-outpaint-ratio]").forEach((button) => {
-    button.classList.toggle("is-active", button.dataset.inlineOutpaintRatio === active);
+    const locked = Boolean(active) && button.dataset.inlineOutpaintRatio === active;
+    button.classList.toggle("is-active", locked);
+    button.setAttribute("aria-pressed", String(locked));
   });
 }
 
-// 按目标比例补足扩图量：原图居中，多出来的量左右（或上下）平分。
 function setCanvasInlineOutpaintRatio(node, key) {
   if (!node?.classList?.contains("canvas-node")) return false;
+  const state = canvasInlineOutpaintState;
   const entry = CANVAS_INLINE_OUTPAINT_RATIOS.find(([value]) => value === key);
-  if (!entry) return false;
-  node.dataset.comfyOutpaintRatio = entry[0];
-  const ratio = entry[2];
-  const sourceWidth = Math.max(1, Number(node.dataset.comfyOutpaintSourceWidth || 1024));
-  const sourceHeight = Math.max(1, Number(node.dataset.comfyOutpaintSourceHeight || 768));
-  if (ratio) {
-    const sourceRatio = sourceWidth / sourceHeight;
-    let left = 0;
-    let top = 0;
-    if (sourceRatio < ratio) {
-      const totalWidth = Math.round(sourceHeight * ratio);
-      left = Math.max(0, Math.round((totalWidth - sourceWidth) / 2));
-    } else {
-      const totalHeight = Math.round(sourceWidth / ratio);
-      top = Math.max(0, Math.round((totalHeight - sourceHeight) / 2));
-    }
-    setCanvasComfyPadding(node, { left, right: left, top, bottom: top });
-  } else {
-    // 原比例不是「什么都不做」：四边同时按同一比例外扩，图片比例保持不变。
-    const padX = Math.max(8, Math.round(sourceWidth * CANVAS_INLINE_OUTPAINT_SOURCE_SCALE));
-    const padY = Math.max(8, Math.round(sourceHeight * CANVAS_INLINE_OUTPAINT_SOURCE_SCALE));
-    setCanvasComfyPadding(node, { left: padX, right: padX, top: padY, bottom: padY });
-  }
+  if (!entry || !state?.geometry || state.node !== node || state.submitting) return false;
+  state.geometry = state.geometry.ratio === entry[0]
+    ? window.CanvasOutpaintGeometry.resetGeometry(state.geometry)
+    : window.CanvasOutpaintGeometry.setAspectRatio(state.geometry, entry[0]);
   layoutCanvasInlineOutpaint(node);
+  ensureCanvasInlineOutpaintVisible(node);
   renderCanvasInlineOutpaintRatioStrip(node);
-  scheduleCanvasSave();
   return true;
 }
 
-// 锁了比例以后再拖把手：改一条边就按比例回算另一轴，保证总比例不漂。
-function lockCanvasOutpaintPaddingToRatio(padding, sourceWidth, sourceHeight, ratio, side) {
-  if (!ratio) return padding;
-  const next = { ...padding };
-  const horizontal = String(side).includes("left") || String(side).includes("right");
-  if (horizontal) {
-    const totalWidth = sourceWidth + next.left + next.right;
-    const extra = Math.max(0, Math.round(totalWidth / ratio) - sourceHeight);
-    next.top = Math.round(extra / 2);
-    next.bottom = extra - next.top;
-  } else {
-    const totalHeight = sourceHeight + next.top + next.bottom;
-    const extra = Math.max(0, Math.round(totalHeight * ratio) - sourceWidth);
-    next.left = Math.round(extra / 2);
-    next.right = extra - next.left;
+function resetCanvasInlineOutpaint() {
+  const state = canvasInlineOutpaintState;
+  if (!state?.geometry || state.submitting) return false;
+  state.geometry = window.CanvasOutpaintGeometry.resetGeometry(state.geometry);
+  layoutCanvasInlineOutpaint(state.node);
+  renderCanvasInlineOutpaintRatioStrip(state.node);
+  return true;
+}
+
+function updateCanvasInlineOutpaintSubmit(state) {
+  const host = getCanvasInlineOutpaint();
+  if (!host || !state?.geometry) return;
+  const geometry = window.CanvasOutpaintGeometry.snapshot(state.geometry);
+  const limit = window.CanvasOutpaintGeometry.maxLongEdge;
+  const overLimit = Math.max(geometry.outputWidth, geometry.outputHeight) > limit;
+  const noExtension = !window.CanvasOutpaintGeometry.hasExtension(geometry);
+  const size = host.querySelector("[data-inline-outpaint-size]");
+  const warning = host.querySelector("[data-inline-outpaint-warning]");
+  const submit = host.querySelector("[data-inline-outpaint-submit]");
+  if (size) size.textContent = `${geometry.outputWidth} × ${geometry.outputHeight} · 扩图`;
+  if (warning) {
+    warning.hidden = !overLimit && !noExtension && !state.error;
+    warning.textContent = state.error || (overLimit
+      ? `超过工作流 ${limit}px 长边上限，请缩小画幅`
+      : noExtension ? "当前没有扩图区域" : "");
   }
-  return next;
+  if (submit) {
+    submit.disabled = overLimit || noExtension || state.submitting;
+    submit.title = overLimit
+      ? `当前画幅 ${geometry.outputWidth} × ${geometry.outputHeight}px，工作流上限为 ${limit}px`
+      : noExtension ? "扩展画幅后再执行" : "";
+  }
 }
 
 function layoutCanvasInlineOutpaint(node, { keepScale = false } = {}) {
   const stage = node?.querySelector("#canvasInlineOutpaint [data-inline-outpaint-stage]");
   const frame = stage?.querySelector("[data-inline-outpaint-frame]");
   const imageWrap = stage?.querySelector("[data-inline-outpaint-image]");
-  if (!stage || !frame || !imageWrap) return;
-  const padding = getCanvasComfyPadding(node);
-  const sourceWidth = Math.max(1, Number(node.dataset.comfyOutpaintSourceWidth || 1024));
-  const sourceHeight = Math.max(1, Number(node.dataset.comfyOutpaintSourceHeight || 768));
-  const totalWidth = sourceWidth + padding.left + padding.right;
-  const totalHeight = sourceHeight + padding.top + padding.bottom;
+  const state = canvasInlineOutpaintState;
+  if (!stage || !frame || !imageWrap || state?.node !== node || !state.geometry) return;
+  const geometry = state.geometry;
+  const sourceWidth = geometry.sourceWidth;
+  const sourceHeight = geometry.sourceHeight;
+  const bounds = window.CanvasOutpaintGeometry.getRotatedBounds(geometry);
+  const totalWidth = geometry.width;
+  const totalHeight = geometry.height;
   const box = stage.getBoundingClientRect();
   // box 是屏幕像素，而下面写回的是节点本地像素：画布缩放不为 1 时必须先换算，
   // 否则外框会整体放大一个缩放倍数。
   const canvasScale = box.width / Math.max(1, stage.offsetWidth) || 1;
-  const toLocal = (value) => value / canvasScale;
-  // 缩放基准＝节点里那张图现在的显示比例：打开扩图时原图大小和位置都不变，
-  // 只有扩出的那一圈长在它四周（以前是把「原图＋扩出」整体塞进节点，原图必然被缩小）。
-  const displayRect = getCanvasInlineOutpaintSourceRect(node, stage, { canvasScale, sourceWidth, sourceHeight });
-  const fitted = Math.max(0.02, displayRect.width / sourceWidth);
-  const previous = Number(node.dataset.comfyOutpaintVisualScale || 0);
+  const displayRect = keepScale && state.displayRect
+    ? state.displayRect : getCanvasInlineOutpaintSourceRect(node, stage, { canvasScale, sourceWidth, sourceHeight });
+  const fitted = Math.max(0.02, Math.min(displayRect.width / sourceWidth, displayRect.height / sourceHeight));
+  const previous = state.visualScale || 0;
   const scale = keepScale && previous > 0 ? previous : fitted;
-  frame.style.width = `${Math.round(totalWidth * scale)}px`;
-  frame.style.height = `${Math.round(totalHeight * scale)}px`;
-  frame.style.left = `${Math.round(displayRect.left - padding.left * scale)}px`;
-  frame.style.top = `${Math.round(displayRect.top - padding.top * scale)}px`;
-  imageWrap.style.left = `${Math.round(padding.left * scale)}px`;
-  imageWrap.style.top = `${Math.round(padding.top * scale)}px`;
-  imageWrap.style.width = `${Math.round(sourceWidth * scale)}px`;
-  imageWrap.style.height = `${Math.round(sourceHeight * scale)}px`;
-  // 扩区四条带：只有这一圈画棋盘格，原图那块留空，让节点自己的图片透出来。
-  const bands = {
-    top: { left: 0, top: 0, width: Math.round(totalWidth * scale), height: Math.round(padding.top * scale) },
-    bottom: {
-      left: 0,
-      top: Math.round((padding.top + sourceHeight) * scale),
-      width: Math.round(totalWidth * scale),
-      height: Math.round(padding.bottom * scale),
-    },
-    left: {
-      left: 0,
-      top: Math.round(padding.top * scale),
-      width: Math.round(padding.left * scale),
-      height: Math.round(sourceHeight * scale),
-    },
-    right: {
-      left: Math.round((padding.left + sourceWidth) * scale),
-      top: Math.round(padding.top * scale),
-      width: Math.round(padding.right * scale),
-      height: Math.round(sourceHeight * scale),
-    },
-  };
-  Object.entries(bands).forEach(([side, size]) => {
-    const band = frame.querySelector(`[data-inline-outpaint-band="${side}"]`);
-    if (!band) return;
-    band.style.left = `${size.left}px`;
-    band.style.top = `${size.top}px`;
-    band.style.width = `${size.width}px`;
-    band.style.height = `${size.height}px`;
-    band.hidden = size.width <= 0 || size.height <= 0;
-  });
-  const size = node.querySelector("#canvasInlineOutpaint [data-inline-outpaint-size]");
-  if (size) size.textContent = `${totalWidth} × ${totalHeight} · 扩图`;
+  frame.style.width = `${totalWidth * scale}px`;
+  frame.style.height = `${totalHeight * scale}px`;
+  frame.style.left = `${displayRect.left + geometry.frameX * scale}px`;
+  frame.style.top = `${displayRect.top + geometry.frameY * scale}px`;
+  imageWrap.style.left = `${geometry.imageX * scale}px`;
+  imageWrap.style.top = `${geometry.imageY * scale}px`;
+  imageWrap.style.width = `${sourceWidth * scale}px`;
+  imageWrap.style.height = `${sourceHeight * scale}px`;
+  imageWrap.style.transform = `rotate(${geometry.rotation}deg)`;
+  const rotationHandle = node.querySelector("#canvasInlineOutpaint [data-inline-outpaint-rotate]");
+  if (rotationHandle) {
+    rotationHandle.style.left = `${(bounds.right - geometry.frameX) * scale + 20}px`;
+    rotationHandle.style.top = `${(bounds.top - geometry.frameY) * scale - 20}px`;
+    rotationHandle.querySelector("[data-inline-outpaint-angle]").textContent = `${geometry.rotation.toFixed(1)}°`;
+  }
+  updateCanvasInlineOutpaintSubmit(canvasInlineOutpaintState);
   // 操作条跟着外框下沿走，别压到底部扩区上。
   const bar = node.querySelector("#canvasInlineOutpaint .canvas-inline-outpaint-bar");
   if (bar) {
     const frameTop = Number.parseFloat(frame.style.top || "0") || 0;
     const frameBottom = frameTop + totalHeight * scale;
-    bar.style.setProperty("--inline-outpaint-bar-top", `${Math.round(Math.max(box.height / canvasScale, frameBottom) + 12)}px`);
+    const viewport = document.getElementById("infiniteCanvas").getBoundingClientRect();
+    const viewportLeft = Math.max(0, viewport.left);
+    const viewportRight = Math.min(document.documentElement.clientWidth, viewport.right);
+    const availableWidth = Math.max(1, (viewportRight - viewportLeft - 24) / canvasScale);
+    bar.style.maxWidth = `${Math.min(availableWidth, 1060)}px`;
+    const desiredCenter = displayRect.left + (geometry.frameX + totalWidth / 2) * scale;
+    const barWidth = bar.offsetWidth * canvasScale;
+    const minCenter = viewportLeft + 12 + barWidth / 2;
+    const maxCenter = viewportRight - 12 - barWidth / 2;
+    const center = Math.min(Math.max(box.left + desiredCenter * canvasScale, minCenter), maxCenter);
+    bar.style.left = `${(center - box.left) / canvasScale}px`;
+    bar.style.setProperty("--inline-outpaint-bar-top", `${Math.round(frameBottom + 12)}px`);
   }
-  node.dataset.comfyOutpaintVisualScale = String(scale);
+  state.visualScale = scale;
+  state.displayRect = displayRect;
 }
 
 // 节点里那张（正在编辑的）图的显示矩形，换算成舞台本地像素；
@@ -11956,14 +12282,15 @@ function layoutCanvasInlineOutpaint(node, { keepScale = false } = {}) {
 function getCanvasInlineOutpaintSourceRect(node, stage, { canvasScale = 1, sourceWidth = 1, sourceHeight = 1 } = {}) {
   const stageBox = stage.getBoundingClientRect();
   const toLocal = (value) => value / canvasScale;
-  const image = node.querySelector(".flora-node-result-area img, .canvas-image-upload img, .canvas-media-shell img");
+  const image = canvasInlineOutpaintState?.originalImage;
   const imageBox = image?.getBoundingClientRect?.();
   if (imageBox && imageBox.width > 1 && imageBox.height > 1) {
+    const fit = Math.min(toLocal(imageBox.width) / sourceWidth, toLocal(imageBox.height) / sourceHeight);
     return {
-      left: toLocal(imageBox.left - stageBox.left),
-      top: toLocal(imageBox.top - stageBox.top),
-      width: toLocal(imageBox.width),
-      height: toLocal(imageBox.height),
+      left: toLocal(imageBox.left - stageBox.left) + (toLocal(imageBox.width) - sourceWidth * fit) / 2,
+      top: toLocal(imageBox.top - stageBox.top) + (toLocal(imageBox.height) - sourceHeight * fit) / 2,
+      width: sourceWidth * fit,
+      height: sourceHeight * fit,
     };
   }
   const styles = getComputedStyle(stage);
@@ -11971,61 +12298,87 @@ function getCanvasInlineOutpaintSourceRect(node, stage, { canvasScale = 1, sourc
   const innerHeight = Math.max(40, toLocal(stageBox.height) - parseFloat(styles.paddingTop || "0") - parseFloat(styles.paddingBottom || "0"));
   const fit = Math.min(innerWidth / sourceWidth, innerHeight / sourceHeight);
   return {
-    left: toLocal(parseFloat(styles.paddingLeft || "0")) + Math.max(0, (innerWidth - sourceWidth * fit) / 2),
-    top: toLocal(parseFloat(styles.paddingTop || "0")) + Math.max(0, (innerHeight - sourceHeight * fit) / 2),
+    left: parseFloat(styles.paddingLeft || "0") + Math.max(0, (innerWidth - sourceWidth * fit) / 2),
+    top: parseFloat(styles.paddingTop || "0") + Math.max(0, (innerHeight - sourceHeight * fit) / 2),
     width: sourceWidth * fit,
     height: sourceHeight * fit,
   };
 }
 
 function startCanvasInlineOutpaintDrag(event, node) {
-  // 除了 14px 的方块把手，贴着外框的四条边也能拖（线太细，只认方块很容易抓空）。
+  const state = canvasInlineOutpaintState;
+  if (!state?.geometry || state.node !== node || state.submitting || state.stopDrag || event.button !== 0) return;
   const handle = event.target.closest?.("[data-inline-outpaint-side], [data-inline-outpaint-edge]");
-  if (!handle) return;
+  const rotationHandle = event.target.closest?.("[data-inline-outpaint-rotate]");
+  const imageWrap = event.target.closest?.("[data-inline-outpaint-image]");
+  if (!handle && !rotationHandle && !imageWrap) return;
   event.preventDefault();
   event.stopPropagation();
-  const side = handle.dataset.inlineOutpaintSide || handle.dataset.inlineOutpaintEdge || "";
+  const mode = rotationHandle ? "rotate" : imageWrap ? "move" : "resize";
+  const side = handle?.dataset.inlineOutpaintSide || handle?.dataset.inlineOutpaintEdge || "";
   const startX = event.clientX;
   const startY = event.clientY;
-  const start = getCanvasComfyPadding(node);
-  const imageWrap = node.querySelector("#canvasInlineOutpaint [data-inline-outpaint-image]");
-  const imageRect = imageWrap?.getBoundingClientRect();
-  const sourceWidth = Math.max(1, Number(node.dataset.comfyOutpaintSourceWidth || 1024));
-  const sourceHeight = Math.max(1, Number(node.dataset.comfyOutpaintSourceHeight || 768));
-  const visualScaleX = Math.max(0.01, Number(imageRect?.width || 1) / sourceWidth);
-  const visualScaleY = Math.max(0.01, Number(imageRect?.height || 1) / sourceHeight);
-  // 选了比例就锁死：拖一条边，另一轴按比例回算。
-  const lockedRatio = getCanvasInlineOutpaintRatio(node)[2];
-  handle.setPointerCapture?.(event.pointerId);
+  const start = state.geometry;
+  const image = node.querySelector("#canvasInlineOutpaint [data-inline-outpaint-image]");
+  const imageRect = image?.getBoundingClientRect();
+  const center = { x: imageRect.left + imageRect.width / 2, y: imageRect.top + imageRect.height / 2 };
+  const startAngle = Math.atan2(startY - center.y, startX - center.x);
+  const stage = node.querySelector("#canvasInlineOutpaint [data-inline-outpaint-stage]");
+  const canvasScale = (stage?.getBoundingClientRect().width || 1) / Math.max(1, stage?.offsetWidth || 1);
+  const visualScale = state.visualScale * canvasScale;
+  const target = handle || rotationHandle || imageWrap;
+  target.setPointerCapture?.(event.pointerId);
+  let animationFrame = 0;
+  state.error = "";
   const move = (moveEvent) => {
-    const dx = (moveEvent.clientX - startX) / visualScaleX;
-    const dy = (moveEvent.clientY - startY) / visualScaleY;
-    const next = { ...start };
-    if (side.includes("left")) next.left = start.left - dx;
-    if (side.includes("right")) next.right = start.right + dx;
-    if (side.includes("top")) next.top = start.top - dy;
-    if (side.includes("bottom")) next.bottom = start.bottom + dy;
-    const locked = lockCanvasOutpaintPaddingToRatio(next, sourceWidth, sourceHeight, lockedRatio, side);
-    setCanvasComfyPadding(node, normalizeCanvasComfyPadding(locked));
-    layoutCanvasInlineOutpaint(node, { keepScale: true });
+    if (moveEvent.pointerId !== event.pointerId) return;
+    moveEvent.preventDefault();
+    moveEvent.stopPropagation();
+    const dx = moveEvent.clientX - startX;
+    const dy = moveEvent.clientY - startY;
+    if (mode === "move") {
+      state.geometry = window.CanvasOutpaintGeometry.moveImage(start, dx / visualScale, dy / visualScale);
+    } else if (mode === "rotate") {
+      const currentAngle = Math.atan2(moveEvent.clientY - center.y, moveEvent.clientX - center.x);
+      let rotation = start.rotation + (currentAngle - startAngle) * 180 / Math.PI;
+      if (moveEvent.shiftKey) rotation = Math.round(rotation / 15) * 15;
+      state.geometry = window.CanvasOutpaintGeometry.rotateImage(start, rotation);
+    } else {
+      state.geometry = window.CanvasOutpaintGeometry.resizeFrame(start, side, dx / visualScale, dy / visualScale);
+    }
+    if (!animationFrame) animationFrame = requestAnimationFrame(() => {
+      animationFrame = 0;
+      layoutCanvasInlineOutpaint(node, { keepScale: true });
+    });
   };
-  const stop = () => {
-    handle.releasePointerCapture?.(event.pointerId);
+  const stop = (endEvent) => {
+    if (endEvent && endEvent.pointerId !== event.pointerId) return;
+    if (target.hasPointerCapture?.(event.pointerId)) target.releasePointerCapture(event.pointerId);
     window.removeEventListener("pointermove", move);
     window.removeEventListener("pointerup", stop);
     window.removeEventListener("pointercancel", stop);
-    // 松手后再按可用空间重新贴合一次。
-    layoutCanvasInlineOutpaint(node);
-    scheduleCanvasSave();
+    target.removeEventListener("lostpointercapture", stop);
+    if (animationFrame) cancelAnimationFrame(animationFrame);
+    state.stopDrag = null;
+    if (endEvent) {
+      layoutCanvasInlineOutpaint(node);
+      if (mode !== "move") ensureCanvasInlineOutpaintVisible(node);
+    }
   };
+  state.stopDrag = stop;
   window.addEventListener("pointermove", move);
-  window.addEventListener("pointerup", stop, { once: true });
-  window.addEventListener("pointercancel", stop, { once: true });
+  window.addEventListener("pointerup", stop);
+  window.addEventListener("pointercancel", stop);
+  target.addEventListener("lostpointercapture", stop);
 }
 
 async function openCanvasInlineOutpaint(node) {
   if (!node?.classList?.contains("canvas-node")) return false;
-  const source = resolveCanvasImageToolSource(node);
+  if (!window.CanvasOutpaintGeometry) {
+    setCanvasNodeStatus(node, "扩图构图组件暂不可用，请刷新后重试。");
+    return false;
+  }
+  const source = resolveCanvasImageToolSource(node, { preferOriginal: true });
   if (!source) {
     setCanvasNodeStatus(node, "请先让节点上有一张图片再使用这个工具。");
     return false;
@@ -12037,13 +12390,10 @@ async function openCanvasInlineOutpaint(node) {
     dialog.id = "canvasInlineOutpaint";
     dialog.className = "canvas-inline-outpaint";
     dialog.dataset.floraRegion = "inline-outpaint";
+    dialog.hidden = true;
     dialog.innerHTML = `
       <div class="canvas-inline-outpaint-stage" data-inline-outpaint-stage>
         <div class="canvas-inline-outpaint-frame" data-inline-outpaint-frame>
-          <i class="canvas-inline-outpaint-band is-top" data-inline-outpaint-band="top" aria-hidden="true"></i>
-          <i class="canvas-inline-outpaint-band is-right" data-inline-outpaint-band="right" aria-hidden="true"></i>
-          <i class="canvas-inline-outpaint-band is-bottom" data-inline-outpaint-band="bottom" aria-hidden="true"></i>
-          <i class="canvas-inline-outpaint-band is-left" data-inline-outpaint-band="left" aria-hidden="true"></i>
           <div class="canvas-inline-outpaint-image" data-inline-outpaint-image></div>
           <i class="canvas-inline-outpaint-edge is-top" data-inline-outpaint-edge="top" aria-hidden="true"></i>
           <i class="canvas-inline-outpaint-edge is-right" data-inline-outpaint-edge="right" aria-hidden="true"></i>
@@ -12057,14 +12407,18 @@ async function openCanvasInlineOutpaint(node) {
           <button class="canvas-inline-outpaint-handle is-top-right" type="button" data-inline-outpaint-side="top-right" aria-label="向右上扩展"></button>
           <button class="canvas-inline-outpaint-handle is-bottom-right" type="button" data-inline-outpaint-side="bottom-right" aria-label="向右下扩展"></button>
           <button class="canvas-inline-outpaint-handle is-bottom-left" type="button" data-inline-outpaint-side="bottom-left" aria-label="向左下扩展"></button>
+          <button class="canvas-inline-outpaint-rotate" type="button" data-inline-outpaint-rotate aria-label="旋转原图" title="拖动旋转，按住 Shift 每次旋转 15°"><span aria-hidden="true">↻</span><small data-inline-outpaint-angle>0°</small></button>
         </div>
       </div>
       <div class="canvas-inline-outpaint-bar">
         <button type="button" class="canvas-inline-outpaint-close" data-inline-outpaint-close aria-label="退出扩图">×</button>
-        <span class="canvas-inline-outpaint-hint">拖动外框进行扩图</span>
+        <span class="canvas-inline-outpaint-hint">拖动外框或原图</span>
         <span class="canvas-inline-outpaint-ratios" data-inline-outpaint-ratios>${buildCanvasInlineOutpaintRatioStrip()}</span>
+        <button type="button" class="canvas-inline-outpaint-reset" data-inline-outpaint-reset aria-label="复位扩图构图" title="清除扩边、旋转和比例锁定">复位</button>
         <span class="canvas-inline-outpaint-size" data-inline-outpaint-size>扩图</span>
+        <input class="canvas-inline-outpaint-prompt" data-inline-outpaint-prompt type="text" placeholder="补充提示词（可选）" aria-label="扩图补充提示词">
         <button type="button" class="canvas-inline-outpaint-submit" data-inline-outpaint-submit>执行</button>
+        <span class="canvas-inline-outpaint-warning" data-inline-outpaint-warning role="status" hidden></span>
       </div>
     `;
     ["pointerdown", "wheel", "click"].forEach((type) => dialog.addEventListener(type, (event) => event.stopPropagation()));
@@ -12074,6 +12428,7 @@ async function openCanvasInlineOutpaint(node) {
         return;
       }
       if (event.target.closest("[data-inline-outpaint-submit]")) submitCanvasInlineOutpaint();
+      if (event.target.closest("[data-inline-outpaint-reset]")) resetCanvasInlineOutpaint();
       const ratio = event.target.closest("[data-inline-outpaint-ratio]")?.dataset.inlineOutpaintRatio;
       if (ratio && canvasInlineOutpaintState) setCanvasInlineOutpaintRatio(canvasInlineOutpaintState.node, ratio);
     });
@@ -12084,26 +12439,32 @@ async function openCanvasInlineOutpaint(node) {
   const shell = node.querySelector(":scope > .flora-node-shell");
   if (!shell) return false;
   shell.append(dialog);
-  const state = canvasInlineOutpaintState = { node };
+  const originalImage = node.querySelector(".flora-node-result-area img, .canvas-image-upload img, .canvas-media-shell img");
+  const state = canvasInlineOutpaintState = { node, source, originalImage };
   node.dataset.inlineTool = "outpaint";
   try {
-    const image = await loadImageElement(source.savedUrl || source.url || "");
+    const originalWidth = Number(originalImage?.dataset.originalWidth);
+    const originalHeight = Number(originalImage?.dataset.originalHeight);
+    const previewSrc = originalWidth && originalHeight && originalImage?.naturalWidth ? originalImage.currentSrc : source.url;
+    const image = await loadImageElement(previewSrc || source.url);
     if (canvasImageToolInteraction !== interaction || canvasInlineOutpaintState !== state || !node.isConnected) return false;
-    node.dataset.comfyOutpaintSourceWidth = String(Math.round(Number(image.naturalWidth) || 1024));
-    node.dataset.comfyOutpaintSourceHeight = String(Math.round(Number(image.naturalHeight) || 768));
+    state.geometry = window.CanvasOutpaintGeometry.createInitialGeometry(
+      originalWidth || image.naturalWidth, originalHeight || image.naturalHeight,
+    );
+    image.alt = source.name || "原图";
+    image.draggable = false;
+    dialog.querySelector("[data-inline-outpaint-image]").replaceChildren(image);
   } catch {
     if (canvasImageToolInteraction !== interaction || canvasInlineOutpaintState !== state || !node.isConnected) return false;
     setCanvasNodeStatus(node, "原图加载失败，暂时无法扩图。");
     closeCanvasInlineOutpaint();
     return false;
   }
-  // 从没设过扩图边距的节点，按「原比例」开：四边同一比例外扩一点，比例不变；
-  // 已经手动设过的节点保留它自己的边距。
-  if (node.dataset.comfyOutpaintLeft === undefined) setCanvasInlineOutpaintRatio(node, "source");
-  else setCanvasComfyPadding(node, getCanvasComfyPadding(node));
+  dialog.hidden = false;
+  state.originalImage?.classList.add("canvas-inline-outpaint-source");
   renderCanvasInlineOutpaintRatioStrip(node);
-  // 原图保持不动：扩区只画在原图四周的带子里，节点自己那张图继续显示。
   node.classList.add("is-inline-outpainting");
+  updateCanvasInlineOutpaintSubmit(state);
   // 外框按节点里那张图的实际显示尺寸定位；节点被缩放/改尺寸后必须重算。
   const relayout = () => {
     if (canvasInlineOutpaintState === state && node.isConnected) layoutCanvasInlineOutpaint(node);
@@ -12121,22 +12482,40 @@ async function openCanvasInlineOutpaint(node) {
   window.addEventListener("resize", relayoutAndReveal);
   state.relayout = relayoutAndReveal;
   state.observer = observer;
-  requestAnimationFrame(relayoutAndReveal);
+  relayoutAndReveal();
   return true;
 }
 
-// 扩图外框超出可视区时把画布平移过去：只调整 canvasState.x/y，不动缩放级别。
 function ensureCanvasInlineOutpaintVisible(node) {
   const frame = getCanvasInlineOutpaint()?.querySelector("[data-inline-outpaint-frame]");
   const viewport = document.querySelector("#infiniteCanvas");
-  const frameBox = frame?.getBoundingClientRect?.();
+  let frameBox = frame?.getBoundingClientRect?.();
   const viewportBox = viewport?.getBoundingClientRect?.();
   if (!node?.isConnected || !frameBox || !viewportBox || !(frameBox.width > 0) || !(frameBox.height > 0)) return false;
   const inset = 24;
   const left = viewportBox.left + inset;
   const right = viewportBox.right - inset;
   const top = viewportBox.top + inset;
-  const bottom = viewportBox.bottom - inset;
+  const barHeight = getCanvasInlineOutpaint()?.querySelector(".canvas-inline-outpaint-bar")?.getBoundingClientRect().height || 0;
+  const bottom = viewportBox.bottom - inset - barHeight;
+  let fitted = false;
+  // A narrow screen may have no room for the edge handles at the current zoom.
+  if (viewportBox.width < 600) {
+    const fit = Math.min((right - left) / frameBox.width, (bottom - top) / frameBox.height);
+    const nextScale = Math.max(CANVAS_SCALE_MIN, canvasState.scale * fit);
+    if (nextScale < canvasState.scale - 0.001) {
+      const x = frameBox.left + frameBox.width / 2 - viewportBox.left;
+      const y = frameBox.top + frameBox.height / 2 - viewportBox.top;
+      const factor = nextScale / canvasState.scale;
+      canvasState.x = x - (x - canvasState.x) * factor;
+      canvasState.y = y - (y - canvasState.y) * factor;
+      canvasState.scale = nextScale;
+      applyCanvasTransformNow();
+      layoutCanvasInlineOutpaint(node);
+      frameBox = frame.getBoundingClientRect();
+      fitted = true;
+    }
+  }
   const axis = (start, size, min, max) => {
     if (size > max - min) return Math.round((min + max) / 2 - (start + size / 2));
     if (start < min) return Math.round(min - start);
@@ -12145,16 +12524,19 @@ function ensureCanvasInlineOutpaintVisible(node) {
   };
   const dx = axis(frameBox.left, frameBox.width, left, right);
   const dy = axis(frameBox.top, frameBox.height, top, bottom);
-  if (!dx && !dy) return false;
+  if (!dx && !dy) return fitted;
   canvasState.x += dx;
   canvasState.y += dy;
   applyCanvasTransformNow();
+  layoutCanvasInlineOutpaint(node);
   return true;
 }
 
 function closeCanvasInlineOutpaint() {
   const state = canvasInlineOutpaintState;
   const dialog = getCanvasInlineOutpaint();
+  state?.stopDrag?.();
+  state?.originalImage?.classList.remove("canvas-inline-outpaint-source");
   if (dialog) dialog.remove();
   state?.observer?.disconnect?.();
   if (state?.relayout) window.removeEventListener("resize", state.relayout);
@@ -12166,15 +12548,43 @@ function closeCanvasInlineOutpaint() {
 
 async function submitCanvasInlineOutpaint() {
   const state = canvasInlineOutpaintState;
-  if (!state) return false;
+  if (!state?.geometry || state.submitting) return false;
   const node = state.node;
-  const submit = getCanvasInlineOutpaint()?.querySelector("[data-inline-outpaint-submit]");
-  if (submit) submit.disabled = true;
-  closeCanvasInlineOutpaint();
+  const prompt = getCanvasInlineOutpaint()?.querySelector("[data-inline-outpaint-prompt]")?.value.trim() || "";
+  const geometry = Object.freeze({
+    ...window.CanvasOutpaintGeometry.snapshot(state.geometry),
+    sourceAssetId: state.source.assetId,
+    sourceNodeId: node.dataset.id || "",
+    mask: "rgba-alpha",
+    workflowVersion: "qwen2.1-turbo-outpaint-v1",
+  });
+  if (Math.max(geometry.outputWidth, geometry.outputHeight) > window.CanvasOutpaintGeometry.maxLongEdge
+    || !window.CanvasOutpaintGeometry.hasExtension(geometry)) {
+    updateCanvasInlineOutpaintSubmit(state);
+    return false;
+  }
+  state.submitting = true;
+  state.error = "";
+  updateCanvasInlineOutpaintSubmit(state);
   try {
-    return await runCanvasImageTool(node, "outpaint");
+    await requireCanvasQwenOutpaintBackend();
+    if (canvasInlineOutpaintState !== state) return false;
+    closeCanvasInlineOutpaint();
+    return await runCanvasImageTool(node, "outpaint", { geometry, prompt, expectedSource: state.source.url });
+  } catch (error) {
+    state.error = error.message;
+    return false;
   } finally {
-    if (submit?.isConnected) submit.disabled = false;
+    state.submitting = false;
+    if (canvasInlineOutpaintState === state) updateCanvasInlineOutpaintSubmit(state);
+  }
+}
+
+async function requireCanvasQwenOutpaintBackend() {
+  const response = await fetch(OUTPAINT_API_URL, { cache: "no-store" });
+  const details = await response.json().catch(() => ({}));
+  if (!response.ok || details.workflow_version !== "qwen2.1-turbo-outpaint-v1") {
+    throw new Error("当前开发宿主尚未加载 Qwen2.1 Turbo 扩图，请同步并正常重启宿主后重试。");
   }
 }
 
@@ -12378,7 +12788,7 @@ function updateCanvasComfyHint(node) {
     hint.textContent = `输入 ${count}/2 · 人物原图 + 鞋子参考图`;
   } else if (["outpaint", "outpaint2"].includes(mode)) {
     const padding = getCanvasComfyPadding(node);
-    const provider = mode === "outpaint2" ? "RunningHub" : "Z-Image / ComfyUI";
+    const provider = mode === "outpaint2" ? "RunningHub" : "Qwen2.1 Turbo / ComfyUI";
     hint.textContent = `输入 ${count}/1 · ${provider} · 上 ${padding.top} 右 ${padding.right} 下 ${padding.bottom} 左 ${padding.left}`;
   } else if (mode === "flux2-klein-edit") {
     const promptCount = getCanvasIncomingPromptTexts(node.dataset.id).length;
@@ -13188,6 +13598,11 @@ function createCanvasImageFromGalleryDrop(payload, point, event) {
     setCanvasStatus("图集图片没有可用地址。");
     return;
   }
+  if (/^(?:https?:|data:image\/)/i.test(src) && !image?.savedUrl) {
+    void CanvasFileImport.importFiles([src], point).catch(error => setCanvasStatus(error.message));
+    return;
+  }
+  window.imageResources?.rememberCanvasThumbnail(src, image.thumbnailUrl || (image.savedUrl && image.src), image.width, image.height);
   const node = addCanvasImage(src, image.name || "图集图片", point);
   node.dataset.imageSrc = src;
   node.dataset.x = String(point.x - node.offsetWidth / 2);
@@ -15219,8 +15634,15 @@ function connectCanvasNodes(fromId, toId, toPort = "input", fromPort = "output")
     return;
   }
   if (!canvasState.connections.some((item) => item.from === fromId && item.to === toId && (item.fromPort || "output") === fromPort && (item.toPort || "input") === resolvedPort)) {
+    const referenceOrder = targetNode && usesCanvasImageReferencePositions(targetNode)
+      ? getCanvasIncomingReferenceMaterials(toId).map(ref => ref.key) : null;
     const connection = normalizeVisibleCanvasConnection({ from: fromId, fromPort, to: toId, toPort: resolvedPort });
     canvasState.connections.push(connection);
+    if (referenceOrder) {
+      const known = new Set(referenceOrder);
+      const added = getCanvasIncomingReferenceMaterials(toId).filter(ref => !known.has(ref.key));
+      if (added.some(ref => ref.type === "image")) setCanvasNodeRefOrder(targetNode, [...referenceOrder, ...added.map(ref => ref.key)]);
+    }
     const forward = {
       type: "connection.upsert",
       entityId: connection.id,
@@ -15524,7 +15946,7 @@ function findCanvasReferenceConnection(targetId, sourceId, sourcePort) {
         && canvasVirtualStore.get(sourceId)?.kind === "asset-collection"));
 }
 
-const CANVAS_PROMPT_FIELD = ".canvas-node-prompt, .canvas-midjourney-prompt-input, .canvas-h3-prompt, .canvas-api-video-prompt-input, .canvas-audio-generator-prompt";
+const CANVAS_PROMPT_FIELD = ".canvas-node-prompt, .canvas-midjourney-prompt-input, .canvas-h3-prompt, .canvas-api-video-prompt-input, .canvas-audio-generator-prompt, .canvas-llm-prompt";
 const CANVAS_PROMPT_MEDIA_LABELS = { image: "图片", video: "视频", audio: "音频", text: "文本" };
 
 function canvasPromptMaterialCompatibility(target, type) {
@@ -15534,6 +15956,7 @@ function canvasPromptMaterialCompatibility(target, type) {
     const limits = getCanvasH3Mode(target).limits;
     accepted = ["image", "video", "audio"].filter(media => limits[`${media}s`] > 0);
     if (target.dataset.minimaxH3Model === "h3-commerce") accepted = ["image"];
+    else accepted.push("text");
   } else if (kind === "audio-generator") {
     accepted = window.CanvasAudioGenerator?.acceptsAudioReference?.(target) ? ["text", "audio"] : ["text"];
   } else if (["text", "llm"].includes(kind)) accepted = ["image", "text"];
@@ -15599,18 +16022,19 @@ window.CanvasReferenceBridge = Object.freeze({
     canvasReferenceCatalogCache = { key, items };
     return items;
   },
-  list({ targetNodeId, commerceImages = false, promptMentions = false, catalog = [] } = {}) {
+  list({ targetNodeId, commerceImages = false, promptMentions = false, catalog = [], agent = false, sourceNodeIds } = {}) {
     const targetId = String(targetNodeId || "");
     const target = getCanvasNode(targetId);
-    if (!target) return [];
+    if (!target && !agent) return [];
     if (commerceImages) return listCanvasH3CommerceReferences(targetId);
     const items = [];
     const seen = new Set();
-    [...canvasVirtualStore.values(), ...catalog].forEach((model) => {
+    const models = sourceNodeIds ? sourceNodeIds.map(id => canvasVirtualStore.get(id)) : [...canvasVirtualStore.values(), ...catalog];
+    models.forEach((model) => {
       const sourceId = String(model?.id || "");
       if (!sourceId || sourceId === targetId || seen.has(sourceId) || canvasPagedStore.deletedNodeIds.has(sourceId)) return;
       const source = getCanvasNode(sourceId);
-      if (source === target) return;
+      if (target && source === target) return;
       seen.add(sourceId);
       const output = getCanvasNodeOutput(source) || model.referenceOutput || getCanvasVirtualNodeOutput(model);
       if (!output) return;
@@ -15621,23 +16045,24 @@ window.CanvasReferenceBridge = Object.freeze({
           url: asset.savedUrl || asset.src || asset.url || "",
           sourcePort: `member-output:${asset.id}`,
         }))
-        : output.type === "images" && Array.isArray(output.images)
+        : (output.type === "images" || (agent && ["group", "loop"].includes(output.type))) && Array.isArray(output.images)
           ? output.images.map((image, index) => ({
             ...image,
             type: "image",
             url: image.savedUrl || image.src || image.url || "",
-            sourcePort: image.id ? `member-output:${image.id}` : `member-output:${index}`,
+            sourcePort: agent && output.type !== "images" ? "output" : `member-output:${image.id || index}`,
+            ...(agent && output.type !== "images" ? { memberIndex: index } : {}),
           }))
           : [["image", "video", "audio", "text", "llm"].includes(output.type) ? output : null].filter(Boolean);
       outputs.forEach((entry) => {
         if (!entry || !["image", "video", "audio", "text", "llm"].includes(entry.type)) return;
         const sourcePort = entry.sourcePort || "output";
         const type = entry.type === "llm" ? "text" : entry.type;
-        if (promptMentions && !(entry.url || (type === "text" && String(entry.text || "").trim()))) return;
-        const compatibility = promptMentions ? canvasPromptMaterialCompatibility(target, type)
+        if ((agent || promptMentions) && !(entry.url || (type === "text" && String(entry.text || "").trim()))) return;
+        const compatibility = agent ? { ok: true } : promptMentions ? canvasPromptMaterialCompatibility(target, type)
           : getCanvasConnectionCompatibility(source, target, entry, { sourcePort, sourceNodeId: sourceId });
-        const edge = findCanvasReferenceConnection(targetId, sourceId, sourcePort);
-        const key = `canvas:${sourceId}:${sourcePort}`;
+        const edge = !agent && findCanvasReferenceConnection(targetId, sourceId, sourcePort);
+        const key = `canvas:${sourceId}:${sourcePort}${entry.memberIndex !== undefined ? `:${entry.memberIndex}` : ""}`;
         const title = source?.dataset?.nodeTitle || model?.nodeTitle;
         items.push({
           id: key,
@@ -15647,12 +16072,13 @@ window.CanvasReferenceBridge = Object.freeze({
           name: String((sourcePort === "output" && title) || entry.name || title || source?.dataset?.textName
             || model?.textName || entry.text?.slice(0, 80) || CANVAS_PROMPT_MEDIA_LABELS[type] || "素材").trim() || "素材",
           url: (promptMentions && entry.type === "image" && sourcePort === "output"
-            ? getCanvasPromptHistoryOriginal(sourceId)?.url : "") || (promptMentions && entry.originalUrl) || entry.url || "",
+            ? getCanvasPromptHistoryOriginal(sourceId)?.url : "") || ((agent || promptMentions) && entry.originalUrl) || entry.url || "",
           text: entry.text || "",
           mimeType: entry.mimeType || "",
           previewUrl: entry.thumbnailUrl || entry.posterUrl || entry.poster
             || (type === "video" && (source?.dataset.videoPoster || model.videoPoster || model.posterSrc)) || "",
-          assetId: entry.assetId || "",
+          assetId: entry.assetId || (agent && (source?.dataset.assetId || model.assetId)) || "",
+          ...(agent ? { resultId: entry.resultId || model.currentGenerationId || "", kind: model.kind, memberIndex: entry.memberIndex } : {}),
           compatible: Boolean(compatibility.ok),
           reason: compatibility.ok ? "" : compatibility.message,
           added: Boolean(edge),
@@ -15676,7 +16102,7 @@ window.CanvasReferenceBridge = Object.freeze({
         });
       }
     });
-    return items.sort((left, right) => String(left.name).localeCompare(String(right.name), "zh-CN")
+    return sourceNodeIds ? items : items.sort((left, right) => String(left.name).localeCompare(String(right.name), "zh-CN")
       || left.sourceNodeId.localeCompare(right.sourceNodeId)
       || left.sourcePort.localeCompare(right.sourcePort));
   },
@@ -15799,7 +16225,8 @@ window.CanvasReferenceBridge = Object.freeze({
     if (!compatibility.ok) throw new Error(compatibility.message);
     const refs = new Set(readCanvasPromptMentions(target).filter(ref => ref.type === item.type).map(ref => ref.url));
     const limit = canvasPromptMaterialLimit(target, item.type);
-    if (!refs.has(item.url) && refs.size >= limit) {
+    if (!(item.type === "image" && usesCanvasImageReferencePositions(target) && !item.resultId)
+      && !refs.has(item.url) && refs.size >= limit) {
       throw new Error(`当前模式最多可引用 ${limit} 项${CANVAS_PROMPT_MEDIA_LABELS[item.type]}，请先移除已有引用。`);
     }
     const reference = item.type === "image" ? this.pinPromptImage({ targetNodeId, item })
@@ -15897,7 +16324,9 @@ function readCanvasPromptMentions(node, text, part = "") {
     return entries.filter(entry => {
       const { offset, label, sourceNodeId, url, type } = entry || {};
       const noun = type === "image" ? "图(?:片)?" : CANVAS_PROMPT_MEDIA_LABELS[type];
-      if (!noun || !sourceNodeId || (type !== "text" && !url && !(type === "image" && entry.pendingOutput === true && entry.requiresConnection === true))
+      const localCloneReference = type === "audio" && entry.referencePosition === 1
+        && getCanvasNodeKind(node) === "audio-generator";
+      if (!noun || (!sourceNodeId && !localCloneReference) || (type !== "text" && !url && !(type === "image" && entry.pendingOutput === true && entry.requiresConnection === true))
         || !Number.isSafeInteger(offset) || offset < end
         || !new RegExp(`^@${noun}[1-9]\\d*$`).test(label) || text.slice(offset, offset + label.length) !== label) return false;
       end = offset + label.length;
@@ -15969,6 +16398,7 @@ function planAgentCanvasPromptMentions(node, referenceIds, referenceImages, newP
     const type = types[match[1]];
     const slot = Number(match[2]);
     const prior = !referenceIds && retained.get(`@${CANVAS_PROMPT_MEDIA_LABELS[type]}${slot}`);
+    if (prior?.referencePosition) return [{ ...prior, label: match[0], offset: match.index }];
     const source = prior || byType.get(type)?.[slot - 1];
     if (!source || slot > canvasPromptMaterialLimit(node, type)
       || !findCanvasReferenceConnection(node.dataset.id, source.sourceNodeId, source.sourcePort)) return [];
@@ -16008,13 +16438,16 @@ function syncCanvasPromptMentionConnections(node, previous, next, part = "") {
   }
   const key = item => `${item.sourceNodeId}:${item.sourcePort || "output"}`;
   const nextKeys = new Set([...next, ...getCanvasOtherAudioMentions(node)].map(key));
+  const slot = item => getCanvasPromptReferenceSlots(node, item.type)[item.referencePosition - 1];
+  const pointedKeys = new Set(next.filter(item => item.referencePosition).map(item => slot(item)?.key));
   for (const image of previous) {
-    if (image.ownsConnection && !nextKeys.has(key(image))) {
+    if (image.ownsConnection && !nextKeys.has(key(image)) && (!image.referencePosition
+      || (slot(image)?.key === image.key && !pointedKeys.has(image.key)))) {
       CanvasReferenceBridge.remove({ targetNodeId, sourceNodeId: image.sourceNodeId, sourcePort: image.sourcePort });
     }
   }
   for (const image of next) {
-    if (image.ownsConnection && !findCanvasReferenceConnection(targetNodeId, image.sourceNodeId, image.sourcePort || "output")) {
+    if (image.ownsConnection && !image.referencePosition && !findCanvasReferenceConnection(targetNodeId, image.sourceNodeId, image.sourcePort || "output")) {
       CanvasReferenceBridge.add({ targetNodeId, sourceNodeId: image.sourceNodeId, sourcePort: image.sourcePort });
     }
   }
@@ -16050,6 +16483,10 @@ function resolveCanvasPromptImage(target, mention) {
 }
 
 function resolveCanvasPromptMaterial(target, item) {
+  if (item.referencePosition) {
+    const ref = getCanvasPromptReferenceSlots(target, item.type)[item.referencePosition - 1];
+    return ref && { ...ref, url: ref.originalUrl || ref.url, referencePosition: item.referencePosition };
+  }
   if (item.type === "image") {
     const resolved = resolveCanvasPromptImage(target, item);
     return resolved && { ...resolved, type: "image" };
@@ -16069,14 +16506,21 @@ function resolveCanvasPromptMaterial(target, item) {
 function resolveCanvasPromptMaterials(node) {
   const mentions = readCanvasPromptMentions(node);
   const materials = [];
+  const byLabel = new Map();
   for (const mention of mentions) {
     const compatibility = canvasPromptMaterialCompatibility(node, mention.type);
     if (!compatibility.ok) return { error: compatibility.message };
     const source = resolveCanvasPromptMaterial(node, mention);
-    if (!source || ((mention.ownsConnection || mention.requiresConnection || mention.type !== "image")
+    if (!source || (!mention.referencePosition && (mention.ownsConnection || mention.requiresConnection || mention.type !== "image")
       && !findCanvasReferenceConnection(node.dataset.id, source.sourceNodeId, source.sourcePort))) {
       return { error: `${mention.label} 的素材或连线已失效，请重新引用。` };
     }
+    const identity = source.key || `${source.sourceNodeId}:${source.sourcePort || "output"}`;
+    const previous = byLabel.get(mention.label);
+    if (previous && (previous.identity !== identity || previous.url !== source.url)) {
+      return { error: `${mention.label} 同时指向不同素材，请重新引用。` };
+    }
+    byLabel.set(mention.label, { identity, url: source.url });
     materials.push({ ...source, label: mention.label });
   }
   for (const type of ["image", "video", "audio"]) {
@@ -16088,7 +16532,7 @@ function resolveCanvasPromptMaterials(node) {
 }
 
 async function hydrateCanvasPromptSources(node, mentions = readCanvasPromptMentions(node)) {
-  const ids = [...new Set(mentions.map(item => item.sourceNodeId))]
+  const ids = [...new Set(mentions.filter(item => !item.referencePosition).map(item => item.sourceNodeId))]
     .filter(id => !getCanvasNodeModel(id) && !getCanvasNode(id));
   if (!ids.length) return "";
   try {
@@ -16105,6 +16549,13 @@ async function prepareCanvasPromptMaterials(node) {
 function mergeCanvasPromptMaterials(materials, incoming, type) {
   const explicit = materials.filter(item => item.type === type);
   if (!explicit.length) return incoming;
+  if (explicit.every(ref => ref.referencePosition)) {
+    const slots = new Map(explicit.map(ref => [ref.referencePosition, ref]));
+    return incoming.map((ref, index) => {
+      const slot = slots.get(index + 1);
+      return slot && slot.key === ref.key ? { ...ref, ...slot } : ref;
+    });
+  }
   const seen = new Set();
   const key = ref => ref.originalUrl || ref.url;
   const position = ref => Number(ref.label.match(/\d+$/)[0]);
@@ -16183,11 +16634,14 @@ function getCanvasPromptImageRequest(node, ownPrompt, refs) {
   }
   const images = mentions.filter(item => item.type === "image");
   for (const mention of mentions.filter(item => item.type === "text")) {
-    if (!resolveCanvasPromptMaterial(node, mention) || !findCanvasReferenceConnection(node.dataset.id, mention.sourceNodeId, mention.sourcePort)) {
+    if (!resolveCanvasPromptMaterial(node, mention) || (!mention.referencePosition
+      && !findCanvasReferenceConnection(node.dataset.id, mention.sourceNodeId, mention.sourcePort))) {
       return { error: `${mention.label} 的素材或连线已失效，请重新引用。` };
     }
   }
   if (!images.length) return { refs };
+  const positioned = getCanvasPositionedImageRequest(node, ownPrompt, refs, 4, images);
+  if (positioned) return positioned;
   const selected = new Map();
   const slots = new Map();
   const ordered = node.dataset.photoFidelity ? images
@@ -16229,6 +16683,107 @@ function getCanvasPromptImageRequest(node, ownPrompt, refs) {
     return { error: "@ 素材编号缺少对应原图，请检查引用和连线后重试。" };
   }
   return { refs: inputs };
+}
+
+function getCanvasPositionedImageRequest(node, prompt, refs, limit, mentions = readCanvasPromptMentions(node, prompt).filter(item => item.type === "image")) {
+  if (!usesCanvasImageReferencePositions(node) || !mentions.some(item => item.referencePosition)) return null;
+  const unbound = findUnboundCanvasPromptMentions(prompt, readCanvasPromptMentions(node, prompt))[0];
+  if (unbound) return { error: `${unbound[0]} 未绑定素材，请通过 @ 重新选择原图。` };
+  const slots = getCanvasImageReferenceSlots(node);
+  const selected = new Map();
+  for (const mention of mentions) {
+    const number = Number(mention.label.match(/\d+$/)[0]);
+    const position = mention.referencePosition;
+    const slot = position ? slots[position - 1] : null;
+    const image = position ? slot && { ...slot, url: slot.originalUrl || slot.url }
+      : resolveCanvasPromptImage(node, mention);
+    const bound = selected.get(number);
+    if (!image || (position && position !== number) || (!position && (mention.requiresConnection || mention.ownsConnection)
+      && !findCanvasReferenceConnection(node.dataset.id, mention.sourceNodeId, mention.sourcePort || "output"))) {
+      return { error: `${mention.label} 的素材位置或原图已失效，请删除标签或重新引用。` };
+    }
+    const identity = ref => `${ref.key || `${ref.sourceNodeId}:${ref.sourcePort || "output"}`}:${ref.url}`;
+    if (bound && identity(bound) !== identity(image)) return { error: `${mention.label} 同时指向不同素材，请重新引用。` };
+    selected.set(number, image);
+  }
+  if (selected.size > limit) return { error: `当前模型最多提交 ${limit} 张参考图，请减少提示词引用。` };
+  const explicit = [...selected.entries()].sort(([a], [b]) => a - b);
+  const implicit = refs.filter(ref => !explicit.some(([, image]) => image.key && ref.key ? image.key === ref.key
+    : image.sourceNodeId === ref.sourceNodeId && (image.sourcePort || "output") === (ref.sourcePort || "output")))
+    .map(ref => ({ ...ref, url: ref.originalUrl || ref.url }));
+  const count = explicit.length + implicit.length;
+  if (count <= limit && explicit.every(([number]) => number <= count)) {
+    return { refs: Array.from({ length: count }, (_, index) => selected.get(index + 1) || implicit.shift()), prompt };
+  }
+  // The model sees only the ordered explicit inputs when the full strip exceeds its capacity.
+  const submitted = new Map(explicit.map(([number], index) => [number, index + 1]));
+  for (const mention of mentions.slice().reverse()) {
+    const label = mention.label.replace(/\d+$/, submitted.get(Number(mention.label.match(/\d+$/)[0])));
+    prompt = prompt.slice(0, mention.offset) + label + prompt.slice(mention.offset + mention.label.length);
+  }
+  return { refs: explicit.map(([, image]) => image), prompt };
+}
+
+function usesCanvasImageReferencePositions(node) {
+  if (node.dataset.photoFidelity || node.dataset.productionWorkflow || node.dataset.productionOwner) return false;
+  const kind = getCanvasNodeKind(node);
+  return kind === "image" || (kind === "comfy"
+    && (node.querySelector(".canvas-comfy-mode")?.value || node.dataset.comfyMode || "qwen-image21") === "qwen-image21");
+}
+
+function getCanvasImageReferenceSlots(node) {
+  if (!usesCanvasImageReferencePositions(node)) return [];
+  return getCanvasIncomingReferenceMaterials(node.dataset.id).filter(item => item.type === "image").map(item => {
+    const assetId = item.assetId || getCanvasNode(item.sourceNodeId)?.dataset.assetId || getCanvasNodeModel(item.sourceNodeId)?.assetId;
+    const history = item.key === `image:${item.sourceNodeId}:output` && getCanvasPromptHistoryOriginal(item.sourceNodeId);
+    return { ...item, ...(assetId ? { assetId } : {}), ...(history ? { originalUrl: history.url, resultId: history.resultId } : {}) };
+  });
+}
+
+function getCanvasImageReferenceSlotIndex(slots, item) {
+  if (item.key) {
+    const index = slots.findIndex(slot => slot.key === item.key);
+    if (index >= 0) return index;
+  }
+  return slots.findIndex(slot => {
+    const sameSource = slot.sourceNodeId === item.sourceNodeId && (slot.sourcePort || "output") === (item.sourcePort || "output");
+    return (sameSource || item.assetId && slot.assetId === item.assetId)
+      && (!item.url || [slot.originalUrl, slot.url].includes(item.url)
+        || item.sourcePort === "output" && !item.resultId && getCanvasPromptHistoryOriginal(item.sourceNodeId)?.url === item.url);
+  });
+}
+
+function getCanvasPromptReferenceSlots(node, type, part = "") {
+  if (node.dataset.minimaxH3Model === "h3-commerce") {
+    return part && type === "image" ? getCanvasH3CommerceImages(node)
+      .map((item, commerceSlot) => item && { ...item, type, commerceSlot }) : [];
+  }
+  if (node.dataset.photoFidelity || node.dataset.productionWorkflow || node.dataset.productionOwner
+    || !canvasPromptMaterialCompatibility(node, type).ok) return [];
+  const kind = getCanvasNodeKind(node);
+  if (type === "image" && usesCanvasImageReferencePositions(node)) return getCanvasImageReferenceSlots(node);
+  if (kind === "audio-generator" && type === "audio") {
+    const ref = window.CanvasAudioGenerator?.serialize(node)?.qwenDrafts?.clone?.referenceAudio;
+    return ref?.url ? [{ ...ref, type, key: `audio:${ref.sourceNodeId || ref.url}:${ref.sourcePort || "output"}` }] : [];
+  }
+  const items = getCanvasIncomingReferenceMaterials(node.dataset.id).filter(item => (
+    (item.type === "llm" ? "text" : item.type) === type && !item.workflowOnly
+  ));
+  return items.slice(0, canvasPromptMaterialLimit(node, type)).map(item => {
+    const source = getCanvasNode(item.sourceNodeId);
+    const model = getCanvasNodeModel(item.sourceNodeId);
+    const assetId = item.assetId || source?.dataset.assetId || model?.assetId;
+    const previewUrl = item.previewUrl || item.thumbnailUrl || item.posterUrl
+      || (type === "video" ? source?.dataset.videoPoster || model?.videoPoster || model?.posterSrc : "");
+    return { ...item, type, ...(assetId ? { assetId } : {}), ...(previewUrl ? { previewUrl } : {}) };
+  });
+}
+
+function sameCanvasReferenceOutput(before, after) {
+  if (!before || !after) return false;
+  if (before.nodeTitle !== after.nodeTitle || before.assetId !== after.assetId || before.videoPoster !== after.videoPoster
+    || before.textName !== after.textName || before.currentGenerationId !== after.currentGenerationId) return false;
+  return JSON.stringify(getCanvasVirtualNodeOutput(before)) === JSON.stringify(getCanvasVirtualNodeOutput(after));
 }
 
 function updateCanvasNodeRefs(node) {
@@ -16388,7 +16943,7 @@ function getCanvasIncomingItems(nodeId, exclude = null) {
       if (!output) return [];
       if (output.type === "assets") {
         return (output.assets || []).map((asset) => ({
-          type: asset.kind, url: asset.src, originalUrl: asset.src, name: asset.name,
+          type: asset.kind, url: asset.src, originalUrl: asset.savedUrl || asset.src, name: asset.name, assetId: asset.assetId,
           mimeType: asset.mimeType, duration: asset.duration,
           sourceNodeId: item.from, sourcePort: item.fromPort || "output",
           key: `asset:${item.from}:${asset.id}`,
@@ -16597,8 +17152,18 @@ function getCanvasGenerationPrompt(node, ownPrompt = '') {
     : getCanvasIncomingTexts(node.dataset.id);
   const own = String(ownPrompt || '').trim();
   const named = getCanvasNodeKind(node) === "audio-generator" ? [] : readCanvasPromptMentions(node)
-    .filter(item => item.type === "text").map(item => ({ label: item.label, text: resolveCanvasPromptMaterial(node, item)?.text }));
+    .filter(item => item.type === "text").map(item => ({
+      label: item.label, text: resolveCanvasPromptMaterial(node, item)?.text, referencePosition: item.referencePosition,
+    }));
   if (h3) {
+    if (named.some(item => item.referencePosition)) {
+      const names = new Map(named.filter(item => item.text).map(item => [item.label, item.text]));
+      const namedTexts = new Set(names.values());
+      const sections = [...names].map(([label, text]) => `${label}：\n${text}`);
+      sections.push(...texts.filter(text => !namedTexts.has(text)));
+      if (own && !texts.includes(own) && own !== sections.join("\n\n")) sections.push(own);
+      return sections.join("\n\n");
+    }
     const namesByText = new Map();
     for (const item of named) {
       const text = item.text?.trim();
@@ -17364,7 +17929,7 @@ async function runCanvasImageEditRequest(node, options) {
   const sourceError = await hydrateCanvasPromptSources(node);
   if (sourceError) { setCanvasNodeStatus(node, sourceError); return { ok: false, error: sourceError }; }
   const visualPresets = window.FloraVisualPresets?.serialize?.(node) || {};
-  const prompt = getCanvasGenerationPrompt(node, ownPrompt);
+  let prompt = getCanvasGenerationPrompt(node, ownPrompt);
   const presetNegative = window.FloraVisualPresets?.buildNegativePrompt?.(node) || "";
   let activeModel = node.querySelector(".canvas-node-model")?.value;
   const automaticSelection = node.querySelector(".canvas-node-model")?.dataset.modelSelection === "auto"
@@ -17376,6 +17941,9 @@ async function runCanvasImageEditRequest(node, options) {
     return { ok: false, code: "invalid_prompt_reference", error: mentionRequest.error };
   }
   refs = mentionRequest.refs;
+  if (mentionRequest.prompt !== undefined && mentionRequest.prompt !== ownPrompt) {
+    prompt = getCanvasGenerationPrompt(node, mentionRequest.prompt);
+  }
   let photoLock, localPhotoLock;
   if (photoFidelity) {
     try {
@@ -17690,12 +18258,16 @@ async function runCanvasComfyQwen21Node(node, { guard = null } = {}) {
   const referenceLimit = 8;
   const references = await prepareCanvasPromptMaterials(node);
   if (references.error) { setCanvasNodeStatus(node, references.error); return { ok: false, error: references.error }; }
-  const refs = mergeCanvasPromptMaterials(references.materials, applyCanvasRefOrder(node, getCanvasIncomingRefs(node.dataset.id)), "image")
+  const ownPrompt = node.querySelector(".canvas-node-prompt")?.value ?? node.dataset.comfyPrompt ?? "";
+  const incoming = getCanvasIncomingRefs(node.dataset.id);
+  const positioned = getCanvasPositionedImageRequest(node, ownPrompt, incoming, referenceLimit);
+  if (positioned?.error) { setCanvasNodeStatus(node, positioned.error); return { ok: false, error: positioned.error }; }
+  const refs = (positioned?.refs || mergeCanvasPromptMaterials(references.materials, incoming, "image"))
     .filter((ref) => ref?.url)
     .slice(0, referenceLimit);
   const referenceError = getCanvasVisualPresetReferenceError(node, refs);
   if (referenceError) return referenceError;
-  const prompt = getCanvasGenerationPrompt(node, node.dataset.comfyPrompt) || "";
+  const prompt = getCanvasGenerationPrompt(node, positioned?.prompt ?? node.dataset.comfyPrompt) || "";
   const aspectRatio = node.querySelector(".canvas-comfy-aspect")?.value || node.dataset.comfyAspectRatio || "";
   const megapixels = node.querySelector(".canvas-comfy-megapixels")?.value || node.dataset.comfyMegapixels || "1";
   const runButton = node.querySelector(".canvas-comfy-run");
@@ -17822,6 +18394,7 @@ async function runCanvasComfyNode(node, options) {
           ...(["upscale", "upscale2"].includes(mode) ? { resolution: ttpResolution } : {}),
         };
       if (mode === "outpaint") {
+        if (index === 0) await requireCanvasQwenOutpaintBackend();
         const expandedInput = await createOutpaintAlphaInput(ref.url, getCanvasComfyPadding(node));
         body = {
           image: expandedInput.dataUrl,
@@ -17829,6 +18402,9 @@ async function runCanvasComfyNode(node, options) {
           alphaMaskInput: true,
           direction: "custom",
           ...expandedInput.padding,
+          outputWidth: expandedInput.width,
+          outputHeight: expandedInput.height,
+          geometry: expandedInput.geometry,
         };
       } else if (mode === "outpaint2") {
         body = {
@@ -18432,6 +19008,7 @@ function resolveCanvasImageToolSource(node, { preferOriginal = false } = {}) {
   if (!url) return null;
   return {
     url,
+    assetId: output?.assetId || node.dataset.assetId || node.dataset.libraryAssetId || "",
     name: output?.name || node.dataset.imageName || node.dataset.mediaName || "canvas_image_input.png",
   };
 }
@@ -18590,12 +19167,16 @@ async function runCanvasImageTool(node, tool, options = {}) {
   const fail = (error, code = "tool_failed", state = "failed", extra = {}) => structured
     ? { ok: false, state, code, error, ...extra } : false;
   guard?.assertActive();
-  const source = resolveCanvasImageToolSource(node, { preferOriginal: tool === "upscale" });
+  const source = resolveCanvasImageToolSource(node, { preferOriginal: tool === "upscale" || tool === "outpaint" });
   if (!source) {
     setCanvasNodeStatus(node, "请先让节点上有一张图片再使用这个工具。");
     return fail("目标节点没有可用图片。", "image_required", "waiting-input");
   }
-  if (expectedSource && source.url !== expectedSource) return fail("确认后原图已变化，未提交超清。", "source_changed");
+  if (expectedSource && source.url !== expectedSource) {
+    const message = "原图已变化，请重新打开图片工具后提交。";
+    setCanvasNodeStatus(node, message);
+    return fail(message, "source_changed");
+  }
   const resolution = options.resolution ?? Number(node.dataset.comfyResolution || 2048);
   if (tool === "upscale" && ![2048, 4096].includes(resolution)) return fail("超清长边仅支持 2K 或 4K。", "invalid_arguments");
   if (signal?.aborted) return fail("已取消，未提交任务。", "cancelled", "cancelled");
@@ -18624,6 +19205,7 @@ async function runCanvasImageTool(node, tool, options = {}) {
   signal?.addEventListener("abort", abortJob, { once: true });
   let taskId = "";
   let submitted = false;
+  let outpaintGeometry = null;
   canvasImageToolJobs.set(pendingId, { controller, node: pending, sourceNode: node, tool });
   mountCanvasImageGeneratingOverlay(pending, toolLabel);
   pending.querySelector("[data-image-generating-cancel]")?.addEventListener("click", (event) => {
@@ -18642,14 +19224,19 @@ async function runCanvasImageTool(node, tool, options = {}) {
         resolution,
       };
     } else if (tool === "outpaint") {
-      const expanded = await createOutpaintAlphaInput(source.url, getCanvasComfyPadding(node));
+      outpaintGeometry = options.geometry || getCanvasComfyPadding(node);
+      const expanded = await createOutpaintAlphaInput(source.url, outpaintGeometry);
       body = {
         image: expanded.dataUrl,
         name: "canvas_outpaint_alpha_input.png",
         alphaMaskInput: true,
         direction: "custom",
-        ...expanded.padding,
+        outputWidth: expanded.width,
+        outputHeight: expanded.height,
+        geometry: expanded.geometry,
+        prompt: options.prompt || "",
       };
+      outpaintGeometry = Object.freeze({ ...expanded.geometry });
     } else {
       const angle = getCanvasComfyQwenAngle(node);
       body = {
@@ -18680,18 +19267,31 @@ async function runCanvasImageTool(node, tool, options = {}) {
     const images = (task.images || []).filter(Boolean);
     if (!images.length) throw new Error("ComfyUI 没有返回图片。");
     let dimensions;
+    let outpaintDimensionMatches = false;
     if (tool === "upscale" && structured) {
       const image = await loadImageElement(images[0]).catch(() => null);
       dimensions = { width: image?.naturalWidth || 0, height: image?.naturalHeight || 0 };
       if (Math.max(dimensions.width, dimensions.height) !== resolution) {
         throw new Error(`超清产物像素未达到所选长边（实际 ${dimensions.width} × ${dimensions.height}）。`);
       }
+    } else if (tool === "outpaint") {
+      const image = await loadImageElement(images[0]).catch(() => null);
+      dimensions = { width: image?.naturalWidth || 0, height: image?.naturalHeight || 0 };
+      outpaintDimensionMatches = dimensions.width === outpaintGeometry.outputWidth
+        && dimensions.height === outpaintGeometry.outputHeight;
     }
     guard?.assertActive();
     if (controller.signal.aborted) throw new DOMException("已停止等待。", "AbortError");
     if (!pending.isConnected || !node.isConnected) throw new Error("源图或结果节点已经移除，未写入超清结果。");
     // 第一张填进占位节点，其余按顺序落在它下面。
     closeCanvasImageGeneratingOverlay(pending);
+    if (outpaintGeometry) {
+      pending.dataset.outpaintGeometry = JSON.stringify({
+        ...outpaintGeometry,
+        actualWidth: dimensions?.width || 0,
+        actualHeight: dimensions?.height || 0,
+      });
+    }
     writeCanvasImageToolResult(pending, {
       src: images[0],
       name: `${toolLabel}结果.png`,
@@ -18702,8 +19302,13 @@ async function runCanvasImageTool(node, tool, options = {}) {
       src: url, name: `${toolLabel}结果 ${index + 2}.png`,
     }, { point: findCanvasImageToolResultPoint(node, index + 1), tool }))];
     await saveImageHistory(`${toolLabel}：${source.name || "图片"}`, images, `ComfyUI ${toolLabel}`, "canvas");
-    setCanvasNodeStatus(node, `已完成${toolLabel}，结果在新节点。`);
-    setCanvasNodeStatus(pending, `已完成${toolLabel}。`);
+    const outpaintStatus = tool === "outpaint"
+      ? outpaintDimensionMatches
+        ? `输出 ${dimensions.width} × ${dimensions.height}px，与构图预览一致。`
+        : `构图预览 ${outpaintGeometry.outputWidth} × ${outpaintGeometry.outputHeight}px，实际输出 ${dimensions.width} × ${dimensions.height}px。`
+      : "";
+    setCanvasNodeStatus(node, outpaintStatus || `已完成${toolLabel}，结果在新节点。`);
+    setCanvasNodeStatus(pending, outpaintStatus || `已完成${toolLabel}。`);
     if (created.length && canvasState.selectedIds.size === 1 && canvasState.selectedIds.has(pendingId)) {
       focusAgentCanvasNodesInViewport([node, ...created]);
       selectCanvasNode(pending);
@@ -18801,7 +19406,7 @@ function extractChatText(data) {
 }
 
 function updateCanvasGenerationResult(node, image) {
-  const src = typeof image === "string" ? image : image?.src;
+  const src = typeof image === "string" ? image : image?.savedUrl || image?.src;
   const savedUrl = typeof image === "string" ? image : image?.savedUrl || image?.src;
   if (!src) return;
   node.dataset.resultSrc = src;
@@ -18828,13 +19433,12 @@ function updateCanvasGenerationResult(node, image) {
   if (!result) return;
   const refs = node.querySelector(".canvas-node-refs");
   if (refs && node.dataset.floraKind !== "generator" && result.nextElementSibling !== refs) refs.before(result);
-  result.innerHTML = "";
   result.hidden = false;
-  const img = document.createElement("img");
+  const img = result.querySelector("img") || document.createElement("img");
   img.alt = "生成结果";
-  img.addEventListener("load", scheduleCanvasConnectionRender);
-  registerCanvasDetailImage(img, src);
-  result.append(img);
+  window.imageResources?.rememberCanvasThumbnail(src, image?.thumbnailUrl || (savedUrl && image?.src), image?.width, image?.height);
+  if (img.getAttribute("data-original-src") !== src) registerCanvasDetailImage(img, src);
+  if (!img.parentElement) result.append(img);
   // A freshly generated result is a multi-megabyte local file, and the server
   // builds its 640px webp on first request (0.1-0.9s for the big ones). Ask for
   // it now, in the background, so the canvas never has to wait for that decode
@@ -19653,6 +20257,7 @@ function unpinCanvasNode(id) {
 
 function removeCanvasNodeModels(ids) {
   Array.from(ids || []).map(String).forEach((id) => {
+    disposeCanvasImageImport(canvasImageImportJobs.get(id));
     unpinCanvasNode(id);
     canvasVirtualizer.unmountId(id);
     canvasVirtualStore.remove(id);
@@ -19661,6 +20266,8 @@ function removeCanvasNodeModels(ids) {
 }
 
 function clearCanvasPlane() {
+  for (const job of canvasImageImportJobs.values()) disposeCanvasImageImport(job);
+  canvasImportedImageLinks.clear();
   window.FloraNodeTags?.close();
   canvasViewportDataSource.cancel();
   closeCanvasCropWorkbench();
@@ -19775,6 +20382,9 @@ function serializeCanvasNode(node) {
   window.CanvasScriptProduction?.serialize(node, base);
   Object.assign(base, window.FloraGenerationHistory?.serialize(node) || {});
   if (node.dataset.imageJobSnapshot) base.imageJobSnapshot = node.dataset.imageJobSnapshot;
+  if (node.dataset.outpaintGeometry) {
+    try { base.outpaintGeometry = JSON.parse(node.dataset.outpaintGeometry); } catch {}
+  }
   if (node.dataset.floraKind === "generator") {
     const visualPresets = window.FloraVisualPresets?.serialize?.(node);
     if (visualPresets && (Object.keys(visualPresets).length || node.dataset.floraVisualPresets !== undefined)) {
@@ -20093,6 +20703,11 @@ function stageCanvasOperation(operation, options = {}) {
   if (operation.type.endsWith('.upsert')) options.pendingByEntity?.delete(`${scope}.delete\u0000${entityId}`);
   if (operation.type.endsWith('.delete')) options.pendingByEntity?.delete(`${scope}.upsert\u0000${entityId}`);
   if (options.applyLocal) applyCanvasOperationLocally(next);
+  if (operation.type === "node.delete" || (operation.type === "node.upsert"
+    && !sameCanvasReferenceOutput(operation.before, operation.after))) {
+    // Views that show referenced materials read their current output through the index.
+    window.dispatchEvent(new CustomEvent("canvas:material-candidate-changed", { detail: { nodeId: entityId } }));
+  }
   canvasState.hasUnsavedChanges = true;
   clearTimeout(canvasState.saveTimer);
   canvasState.saveTimer = setTimeout(saveCanvasBoardNow, 500);
@@ -21151,6 +21766,9 @@ function restoreCanvasBoardNode(item, board, context) {
     if (item.openaiMaskName) node.dataset.openaiMaskName = item.openaiMaskName;
     if (item.maskBaseSrc) node.dataset.maskBaseSrc = item.maskBaseSrc;
     if (item.maskBaseName) node.dataset.maskBaseName = item.maskBaseName;
+    if (item.outpaintGeometry && typeof item.outpaintGeometry === "object") {
+      node.dataset.outpaintGeometry = JSON.stringify(item.outpaintGeometry);
+    }
     updateCanvasImageMaskPreview(node);
     if (Array.isArray(item.refOrder)) setCanvasNodeRefOrder(node, item.refOrder);
     if (item.resultSrc) {
@@ -21240,7 +21858,12 @@ function restoreCanvasGenerationHistory(node, item) {
     const current = restored.generationHistory.find(value => value.id === restored.currentGenerationId);
     applyCanvasGenerationHistoryItem(node, item.kind === "text" && current?.kind === "text"
       ? { ...current, text: item.text ?? current.text, richHtml: item.textRichHtml ?? current.richHtml } : current);
-  } else if (hasHistory && item.kind !== "text") applyCanvasGenerationHistoryItem(node, null);
+  } else if (hasHistory && item.kind !== "text") {
+    applyCanvasGenerationHistoryItem(node, null);
+    if (item.kind === "image" && item.imageSrc && !item.resultSrc && item.assetId) {
+      node.dataset.assetId = String(item.assetId);
+    }
+  }
   // Restoring a history preview must not replace persisted result metadata
   // with the renderer's defaults during a representation-only round trip.
   if (item.kind === 'image' && Object.hasOwn(item,'imageName')) node.dataset.imageName=String(item.imageName??'');
@@ -22164,24 +22787,44 @@ function getCanvasCopySourceNode() {
   return document.querySelector("#canvasPlane .canvas-node-image:hover");
 }
 
-function markCanvasClipboardNodes() {
+function markCanvasClipboardNodes(event) {
   canvasState.clipboardNativeToken = `ai-os-canvas:${createId()}`;
-  navigator.clipboard?.writeText(canvasState.clipboardNativeToken).catch(() => {
+  const token = canvasState.clipboardNativeToken;
+  if (event?.clipboardData) {
+    event.clipboardData.setData("text/plain", token);
+    event.preventDefault();
+    return;
+  }
+  // The canvas menu runs inside a user click, including on LAN HTTP.
+  function writeMenuMarker(copyEvent) {
+    if (!copyEvent.clipboardData) return;
+    copyEvent.clipboardData.setData("text/plain", token);
+    copyEvent.preventDefault();
+  }
+  document.addEventListener("copy", writeMenuMarker, true);
+  try {
+    if (document.execCommand("copy")) return;
+  } catch {
+    // The internal canvas menu clipboard is still available.
+  } finally {
+    document.removeEventListener("copy", writeMenuMarker, true);
+  }
+  navigator.clipboard?.writeText(token).catch(() => {
     setCanvasStatus("系统剪贴板不可用，可使用画布菜单中的粘贴。");
   });
 }
 
 function copySelectedCanvasNodes(event) {
-  if (isCanvasTypingTarget(document.activeElement)) return;
-  if (hasCanvasSceneSelection()) {
-    event.preventDefault();
+  if (!event.clipboardData || isCanvasTypingTarget(event.target)
+    || isCanvasTypingTarget(document.activeElement) || document.getSelection()?.toString()) return;
+  if (hasCanvasSceneSelection() || getSelectedCanvasNodes().some(node => node.classList.contains("canvas-node-group"))) {
     canvasState.clipboard = null;
+    markCanvasClipboardNodes(event);
     canvasState.selectionActionPromise = copyCanvasSceneSelection().catch(error => setCanvasStatus(error.message));
     return;
   }
   const sourceNode = getCanvasCopySourceNode();
   if (!sourceNode) return;
-  event.preventDefault();
   if (!sourceNode.classList.contains("is-selected")) selectCanvasNode(sourceNode);
   const selected = getSelectedCanvasNodes();
   const ids = selected.length
@@ -22197,8 +22840,9 @@ function copySelectedCanvasNodes(event) {
   const externalConnections = canvasState.connections
     .filter((item) => ids.has(String(item.from)) !== ids.has(String(item.to)))
     .map((item) => ({ ...item, selectedSide: ids.has(String(item.from)) ? "from" : "to" }));
-  canvasState.clipboard = { selectedId, nodes, connections: internalConnections, externalConnections, pasteCount: 0 };
-  markCanvasClipboardNodes();
+  canvasState.clipboard = { sourceBoardId: canvasState.activeBoardId, selectedId, nodes,
+    connections: internalConnections, externalConnections, pasteCount: 0 };
+  markCanvasClipboardNodes(event);
   setCanvasStatus(`已复制 ${nodes.length} 个节点。`);
 }
 
@@ -22438,7 +23082,7 @@ function pasteCanvasNodes(event) {
   }
   if (!canvasState.clipboard || isCanvasTypingTarget(document.activeElement)) return;
   event.preventDefault();
-  if (canvasState.clipboard.nodes.length > 120) {
+  if (canvasState.clipboard.nodes.length > 120 || canvasState.clipboard.nodes.some(node => node.kind === "group")) {
     pasteCanvasModelClipboard();
     return;
   }
@@ -22590,6 +23234,9 @@ function pasteCanvasNodes(event) {
       if (item.openaiMaskName) node.dataset.openaiMaskName = item.openaiMaskName;
       if (item.maskBaseSrc) node.dataset.maskBaseSrc = item.maskBaseSrc;
       if (item.maskBaseName) node.dataset.maskBaseName = item.maskBaseName;
+      if (item.outpaintGeometry && typeof item.outpaintGeometry === "object") {
+        node.dataset.outpaintGeometry = JSON.stringify(item.outpaintGeometry);
+      }
       updateCanvasImageMaskPreview(node);
       if (Array.isArray(item.refOrder)) setCanvasNodeRefOrder(node, item.refOrder);
       if (!item.uploadOnly) {
@@ -22633,7 +23280,8 @@ function pasteCanvasNodes(event) {
     .map((item) => cloneCanvasConnectionWithMappedNodes(item, idMap))
     .filter(Boolean)
     .forEach((item) => canvasState.connections.push(item));
-  canvasState.clipboard.externalConnections?.forEach((item) => {
+  const sameBoard = canvasState.clipboard.sourceBoardId === canvasState.activeBoardId;
+  if (sameBoard) canvasState.clipboard.externalConnections?.forEach((item) => {
     if (item.selectedSide === "from" && getCanvasNode(item.to)) {
       const from = idMap.get(String(item.from));
       if (from) canvasState.connections.push({ from, fromPort: item.fromPort || "output", to: item.to, toPort: item.toPort || "input" });
@@ -22666,7 +23314,8 @@ function pasteCanvasNodes(event) {
 }
 
 async function handleCanvasClipboardPaste(event) {
-  if (!document.querySelector("#canvasView.active") || isCanvasTypingTarget(document.activeElement)) return;
+  if (event.defaultPrevented || !document.querySelector("#canvasView.active")
+    || isCanvasTypingTarget(event.target) || isCanvasTypingTarget(document.activeElement)) return;
   const clipboard = event.clipboardData;
   if (!clipboard) return;
   const externalFiles = window.CanvasFileImport?.files(clipboard) || [];
@@ -22681,6 +23330,16 @@ async function handleCanvasClipboardPaste(event) {
   }
   if (clipboard.getData('text/plain') === canvasState.clipboardNativeToken && canvasState.clipboardNativeToken) {
     pasteCanvasNodes(event);
+    return;
+  }
+  const imageLink = window.CanvasFileImport?.imageSource(clipboard);
+  if (imageLink) {
+    event.preventDefault();
+    const center = getCanvasViewportCenterPoint();
+    const offset = (canvasState.externalFilePasteCount || 0) * 28;
+    canvasState.externalFilePasteCount = (canvasState.externalFilePasteCount || 0) + 1;
+    try { await window.CanvasFileImport.importFiles([imageLink], { x: center.x + offset, y: center.y + offset }); }
+    catch (error) { setCanvasStatus(`图片导入失败：${error.message}`); }
     return;
   }
   const itemFiles = Array.from(clipboard.items || [])
@@ -24723,6 +25382,7 @@ function deleteSelectedCanvasNodes(event) {
 }
 
 function deleteCanvasNodes(nodes) {
+  for (const node of nodes || []) disposeCanvasImageImport(canvasImageImportJobs.get(node.dataset?.id));
   const targets = Array.from(new Set((nodes || []).filter(Boolean)));
   if (!targets.length) return;
   if (canvasCropWorkbenchState?.sourceNode && targets.includes(canvasCropWorkbenchState.sourceNode)) {
@@ -28382,7 +29042,7 @@ function getCanvasNodeCenter(node) {
 function isCanvasAdaptiveMaterialNode(node) {
   if (!node?.classList || node.classList.contains("canvas-node-generator")) return false;
   if (node.classList.contains("canvas-node-asset-single-audio") || node.classList.contains("canvas-node-media-audio")) return false;
-  if (node.classList.contains("canvas-node-asset-single-image") || node.classList.contains("canvas-node-asset-single-video")) return true;
+  if (node.dataset.canvasImageImporting === "true" || node.classList.contains("canvas-node-asset-single-image") || node.classList.contains("canvas-node-asset-single-video")) return true;
   if (node.classList.contains("canvas-node-video") || node.classList.contains("canvas-node-media-video")) return true;
   return node.classList.contains("canvas-node-image") && Boolean(node.dataset.uploadOnly === "true" || node.dataset.imageSrc);
 }
@@ -29056,35 +29716,14 @@ window.CanvasFileImport?.setHost({
     window.CanvasFloraNodeShell?.syncLabel(node);
     return node;
   },
+  stageImage: beginCanvasImageImport,
   async fillMedia(node, file) {
     const boardId = canvasState.activeBoardId;
     await fillCanvasAssetCollectionFromFile(node, file);
     const importedMember = getCanvasAssetCollection(node).members[0];
     if (!importedMember) throw new Error('素材上传失败，请检查文件或重试。');
     if (boardId !== canvasState.activeBoardId) return;
-    if (importedMember.kind === "image") {
-      const original = importedMember.savedUrl || importedMember.src;
-      if (!original) throw new Error("素材已上传，但没有可读取的原始图片地址。");
-      // Import validity must not depend on the viewport swapping this node's preview.
-      const probe = new Image();
-      probe.src = original;
-      let timeout;
-      try {
-        await Promise.race([
-          probe.decode().catch(() => { throw new Error("原图读取或解码失败，已保留上传记录。请检查素材的访问权限和文件内容。"); }),
-          new Promise((_, reject) => {
-            timeout = setTimeout(() => reject(new Error("原图读取超时，已保留上传记录。")), 15000);
-          }),
-        ]);
-      } finally {
-        clearTimeout(timeout);
-      }
-      if (node.isConnected && boardId === canvasState.activeBoardId) {
-        applyCanvasAdaptiveMediaSize(node, probe.naturalWidth, probe.naturalHeight);
-      }
-      return;
-    }
-    if (!node.isConnected || importedMember.kind === "audio") return;
+    if (!node.isConnected || importedMember.kind !== "video") return;
     const media = node.querySelector('.flora-node-result-area video');
     if (!media) throw new Error("视频已上传，但预览组件未能创建。");
     const ready = () => media.videoWidth > 0 && media.videoHeight > 0;
@@ -29384,10 +30023,11 @@ function rememberCanvasLoadedOperationModels(nodes) {
 }
 
 async function copyCanvasSceneSelection() {
-  const selected = await loadCanvasSelectedModels();
+  const selected = await loadCanvasSelectedModels(undefined, { includeGroupMembers: true });
   selected.assertCurrent();
   const ids = new Set(selected.nodes.map(node => String(node.id)));
   canvasState.clipboard = {
+    sourceBoardId: canvasState.activeBoardId,
     selectedId: canvasState.activeNode?.dataset.id || selected.nodes.at(-1)?.id,
     nodes: selected.nodes,
     pasteCount: 0,
@@ -29397,7 +30037,6 @@ async function copyCanvasSceneSelection() {
       .map(item => ({ ...item, selectedSide: ids.has(String(item.from)) ? "from" : "to" })),
   };
   setCanvasStatus(`已复制 ${selected.nodes.length} 个节点。`);
-  markCanvasClipboardNodes();
 }
 
 async function deleteCanvasSceneSelection() {
@@ -29416,7 +30055,7 @@ function pasteCanvasModelClipboard() {
     model.id = idMap.get(String(source.id));
     model.x = Number(source.x || 0) + offset;
     model.y = Number(source.y || 0) + offset;
-    if (model.groupMembers) model.groupMembers = model.groupMembers.map(id => idMap.get(String(id)) || String(id));
+    if (model.groupMembers) model.groupMembers = model.groupMembers.map(id => idMap.get(String(id))).filter(Boolean);
     if (model.gridEditorState) model.gridEditorState = {
       ...model.gridEditorState, editing: false,
       sourceNodeId: idMap.get(String(model.gridEditorState.sourceNodeId)) || model.gridEditorState.sourceNodeId,
@@ -29427,7 +30066,7 @@ function pasteCanvasModelClipboard() {
     return model;
   });
   const edges = clipboard.connections.map(item => cloneCanvasConnectionWithMappedNodes(item, idMap)).filter(Boolean);
-  (clipboard.externalConnections || []).forEach(item => {
+  if (clipboard.sourceBoardId === canvasState.activeBoardId) (clipboard.externalConnections || []).forEach(item => {
     edges.push({ ...item, id: undefined, from: idMap.get(String(item.from)) || item.from,
       to: idMap.get(String(item.to)) || item.to });
   });
@@ -29845,6 +30484,7 @@ function blurActiveCanvasText() {
 function registerCanvasDetailImage(img, source) {
   if (!img || !source) return img;
   canvasDetailImageDisposers.get(img)?.();
+  cancelCanvasMediaImage(img, { unload: false });
   // A failing thumbnail lookup does not always surface as an error event:
   // image-resource-manager's showThumbnail() chains requestThumbnail().then(...)
   // with no .catch(), and requestThumbnail() rejects when the HTTP call fails
@@ -29873,8 +30513,24 @@ function registerCanvasDetailImage(img, source) {
   // normal demand loading, but a visible material must never remain as alt
   // text when its thumbnail lookup fails. Retry the original once after the
   // manager reports an exhausted thumbnail request.
+  let retry;
   const resourceState = (event) => {
-    if (event.detail?.state !== "error" || img.dataset.canvasDirectFallback === "true") return;
+    if (event.detail?.state !== "error") return;
+    if (img.dataset.canvasDirectFallback === "true") {
+      if (!img.parentNode || retry?.isConnected) return;
+      retry = document.createElement("button");
+      retry.type = "button";
+      retry.className = "canvas-image-load-retry";
+      retry.textContent = "图片读取失败，重试";
+      retry.addEventListener("pointerdown", event => event.stopPropagation());
+      retry.addEventListener("click", event => {
+        event.stopPropagation();
+        retry.remove();
+        window.imageResources?.retryCanvasImage(img);
+      });
+      img.after(retry);
+      return;
+    }
     img.dataset.canvasDirectFallback = "true";
     const original = img.getAttribute("data-original-src") || source;
     if (original && window.imageResources?.showOriginal) {
@@ -29885,10 +30541,14 @@ function registerCanvasDetailImage(img, source) {
   };
   img.addEventListener("image-resource-state", resourceState);
   const loaded = () => {
+    retry?.remove();
+    const owner = img.closest(".canvas-node");
+    const pending = owner && canvasImageImportJobs.get(owner.dataset.id);
+    if (pending?.committed && pending.uploaded?.url === source) disposeCanvasImageImport(pending);
     const node = img.closest(".canvas-node-frameless");
     if (node) {
       if (isCanvasAdaptiveMaterialNode(node)) {
-        applyCanvasAdaptiveMediaSize(node, img.naturalWidth || img.dataset.originalWidth, img.naturalHeight || img.dataset.originalHeight);
+        applyCanvasAdaptiveMediaSize(node, img.dataset.originalWidth || img.naturalWidth, img.dataset.originalHeight || img.naturalHeight);
       } else applyCanvasNodeSize(node);
       scheduleCanvasConnectionRender();
       scheduleCanvasSceneRender();
@@ -29896,10 +30556,12 @@ function registerCanvasDetailImage(img, source) {
     }
     requestAnimationFrame(() => requestAnimationFrame(scheduleCanvasImageQualityUpdate));
   };
-  img.addEventListener("load", loaded);
+  const loadedEvent = window.imageResources ? "canvas-image-decoded" : "load";
+  img.addEventListener(loadedEvent, loaded);
   canvasDetailImageDisposers.set(img,()=>{
     stopWatchdog();img.removeEventListener('load',stopWatchdog);
-    img.removeEventListener('load',loaded);img.removeEventListener('image-resource-state',resourceState);
+    img.removeEventListener(loadedEvent,loaded);img.removeEventListener('image-resource-state',resourceState);
+    retry?.remove(); delete img.dataset.canvasDirectFallback;
     canvasDetailImageDisposers.delete(img);
   });
   img.draggable = false;
@@ -30760,8 +31422,9 @@ function renderCanvasContextMenuState() {
   if (!menu) return;
   const canUndo = Boolean(canvasState.undoStack?.length);
   const canRedo = Boolean(canvasState.redoStack?.length);
-  const canPaste = Boolean(canvasState.clipboard?.nodes?.length);
-  const canCopy = Boolean(document.querySelector("#canvasPlane .canvas-node"));
+  const canPaste = Boolean(canvasState.clipboard?.nodes?.length || canvasState.selectionActionPromise);
+  const canCopy = Boolean(canvasState.activeBoardPersisted || canvasVirtualStore.values().length
+    || document.querySelector("#canvasPlane .canvas-node"));
   [
     ["undo", canUndo],
     ["redo", canRedo],
@@ -30812,25 +31475,58 @@ function redoCanvasChange() {
 }
 
 function copyAllCanvasNodes() {
-  const nodes = Array.from(document.querySelectorAll("#canvasPlane .canvas-node"));
-  if (!nodes.length) {
-    setCanvasStatus("画布上还没有可以复制的节点。");
-    return false;
+  canvasState.clipboard = null;
+  markCanvasClipboardNodes();
+  canvasState.selectionActionPromise = loadCanvasClipboardBoard().catch(error => setCanvasStatus(error.message));
+  return canvasState.selectionActionPromise;
+}
+
+async function loadCanvasClipboardBoard() {
+  const boardId = canvasState.activeBoardId;
+  const models = new Map();
+  const edges = new Map();
+  if (canvasState.activeBoardPersisted) {
+    let revision;
+    const checkPage = page => {
+      if (boardId !== canvasState.activeBoardId || !Array.isArray(page.items) ||
+          !Number.isInteger(page.boardRevision) || (revision !== undefined && revision !== page.boardRevision)) {
+        throw new Error("复制期间画布已改变，请重试。");
+      }
+      revision = page.boardRevision;
+    };
+    const [nodes, connections] = await Promise.all([
+      fetchCanvasBoardExportPages("nodes", { checkPage }),
+      fetchCanvasBoardExportPages("connections", { checkPage }),
+    ]);
+    nodes.forEach(node => models.set(String(node.id), node));
+    connections.forEach(edge => edges.set(getCanvasConnectionId(edge), edge));
+  } else {
+    canvasVirtualStore.values().forEach(node => models.set(String(node.id), node));
+    canvasState.connections.forEach(edge => edges.set(getCanvasConnectionId(edge), edge));
   }
-  const ids = new Set(nodes.map((node) => node.dataset.id));
-  const models = nodes.map(serializeCanvasNode);
-  const activeSource = canvasState.activeNode?.isConnected ? canvasState.activeNode : nodes.at(-1);
+  if (boardId !== canvasState.activeBoardId) throw new Error("画布已切换，本次复制已取消。");
+  for (const op of canvasPagedStore.getPendingOperations()) {
+    const collection = op.type.startsWith("node.") ? models : op.type.startsWith("connection.") ? edges : null;
+    if (op.type.endsWith(".delete")) collection?.delete(String(op.entityId));
+    if (op.type.endsWith(".upsert") && op.after) collection?.set(String(op.entityId), op.after);
+  }
+  document.querySelectorAll("#canvasPlane .canvas-node").forEach(node => {
+    if (node.dataset.id) models.set(node.dataset.id, serializeCanvasNode(node));
+  });
+  if (!models.size) {
+    setCanvasStatus("画布上还没有可以复制的节点。");
+    return;
+  }
+  const nodes = Array.from(models.values(), toCanvasOperationNode);
   canvasState.clipboard = {
-    selectedId: activeSource.dataset.id,
-    nodes: models,
-    connections: canvasState.connections
-      .filter((item) => ids.has(String(item.from)) && ids.has(String(item.to))),
+    sourceBoardId: boardId,
+    selectedId: canvasState.activeNode?.dataset.id || nodes.at(-1).id,
+    nodes,
+    connections: [...edges.values()].filter(edge => models.has(String(edge.from)) && models.has(String(edge.to))),
     externalConnections: [],
     pasteCount: 0,
   };
-  setCanvasStatus(`已复制 ${models.length} 个节点。`);
-  markCanvasClipboardNodes();
-  return true;
+  setCanvasStatus(`已复制 ${nodes.length} 个节点。`);
 }
 
 function showCanvasImageMenu(event, node, memberId = "") {
@@ -32309,21 +33005,57 @@ async function createOutpaintAlphaInput(src, padding) {
   const img = await loadImageElement(src);
   const sourceWidth = img.naturalWidth || img.width || 1;
   const sourceHeight = img.naturalHeight || img.height || 1;
-  const targetWidth = Math.ceil((sourceWidth + padding.left + padding.right) / 16) * 16;
-  const targetHeight = Math.ceil((sourceHeight + padding.top + padding.bottom) / 16) * 16;
-  const effectivePadding = {
-    left: padding.left,
-    top: padding.top,
-    right: padding.right + Math.max(0, targetWidth - sourceWidth - padding.left - padding.right),
-    bottom: padding.bottom + Math.max(0, targetHeight - sourceHeight - padding.top - padding.bottom),
-  };
+  const geometry = padding?.outputWidth
+    ? padding
+    : {
+      sourceWidth,
+      sourceHeight,
+      outputWidth: sourceWidth + Number(padding?.left || 0) + Number(padding?.right || 0),
+      outputHeight: sourceHeight + Number(padding?.top || 0) + Number(padding?.bottom || 0),
+      imageX: Number(padding?.left || 0),
+      imageY: Number(padding?.top || 0),
+      rotation: 0,
+      ratio: null,
+      padding: {
+        left: Number(padding?.left || 0),
+        top: Number(padding?.top || 0),
+        right: Number(padding?.right || 0),
+        bottom: Number(padding?.bottom || 0),
+      },
+    };
+  if (geometry.sourceWidth !== sourceWidth || geometry.sourceHeight !== sourceHeight) {
+    throw new Error("原图尺寸已变化，请重新打开扩图工具后重试。");
+  }
+  if (Math.max(geometry.outputWidth, geometry.outputHeight) > 5120) {
+    throw new Error(`当前画幅 ${geometry.outputWidth} × ${geometry.outputHeight}px 超过工作流 5120px 长边上限。`);
+  }
   const canvas = document.createElement("canvas");
-  canvas.width = targetWidth;
-  canvas.height = targetHeight;
-  const ctx = canvas.getContext("2d");
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
-  ctx.drawImage(img, effectivePadding.left, effectivePadding.top, sourceWidth, sourceHeight);
-  return { dataUrl: canvas.toDataURL("image/png"), padding: effectivePadding };
+  canvas.width = Math.round(geometry.outputWidth);
+  canvas.height = Math.round(geometry.outputHeight);
+  const context = canvas.getContext("2d", { alpha: true });
+  if (!context) throw new Error("无法创建扩图遮罩画布。");
+  context.clearRect(0, 0, canvas.width, canvas.height);
+  context.imageSmoothingEnabled = true;
+  context.imageSmoothingQuality = "high";
+  context.translate(geometry.imageX + sourceWidth / 2, geometry.imageY + sourceHeight / 2);
+  context.rotate(geometry.rotation * Math.PI / 180);
+  context.drawImage(img, -sourceWidth / 2, -sourceHeight / 2, sourceWidth, sourceHeight);
+  const png = await new Promise((resolve, reject) => canvas.toBlob(
+    blob => blob ? resolve(blob) : reject(new Error("无法编码本次扩图遮罩。")), "image/png",
+  ));
+  const snapshot = {
+    ...geometry,
+    outputWidth: canvas.width,
+    outputHeight: canvas.height,
+    padding: { ...geometry.padding },
+  };
+  return {
+    dataUrl: await fileToDataUrl(png),
+    width: canvas.width,
+    height: canvas.height,
+    padding: snapshot.padding,
+    geometry: snapshot,
+  };
 }
 
 async function createOutpaintWhiteInput(src, padding) {
@@ -32454,6 +33186,7 @@ async function uploadCanvasImageFile(file, options = {}) {
   try {
     response = await fetch(IMAGE_UPLOAD_API_URL, {
       method: "POST",
+      signal: options.signal,
       headers: {
         "Content-Type": file.type || "application/octet-stream",
         "X-File-Name": encodeURIComponent(file.name || "image.png"),
@@ -32484,6 +33217,7 @@ async function uploadImageFileInChunks(file, options = {}) {
     try {
       response = await fetch(IMAGE_CHUNK_UPLOAD_API_URL, {
         method: "POST",
+        signal: options.signal,
         headers: {
           "Content-Type": "application/octet-stream",
           "X-Upload-Id": uploadId,

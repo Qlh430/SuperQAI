@@ -25,6 +25,68 @@ Module._resolveFilename = resolveFilename;
 
 const photoId = "natural-aesthetic-product-photography";
 
+test("具名节点短指令使用现有画布工具", () => {
+  const skills = CanvasAgentRuntime.loadCanvasSkills(path.join(__dirname, "../host-sources/app/skills"));
+  for (const [prompt, tool] of [
+    ["只修改已有『主视觉 QA』，画幅改为 4:5", "update_node"],
+    ["将「主视觉 QA」分辨率改为 2K。", "update_node"],
+    ["把现有图片节点的提示词改为「窗边自然光」。", "update_node"],
+    ["将刚才创建的图片节点移动到右侧。", "move_nodes"],
+    ["把「封面」移到右侧。", "move_nodes"],
+    ["连接「创意简报」和「主视觉」。", "connect_nodes"],
+    ["整理「封面」和「主视觉」，放在同一行。", "organize_canvas_nodes"],
+    ["删除「备用封面」。", "delete_nodes"],
+    ["不要重新生成图片，只修改已有节点参数。", "update_node"],
+  ]) {
+    const route = CanvasAgentCore.classifyAgentRequest(prompt);
+    assert.equal(route.intent, "canvas-workflow", prompt);
+    assert.equal(route.execution, true, prompt);
+    const tools = CanvasAgentRuntime.buildProviderTurnRequest({ prompt }, { skills }).tools.map(tool => tool.function.name);
+    assert.ok(tools.includes(tool), prompt);
+    assert.ok(!tools.includes("run_canvas_node") && !tools.includes("generate_image_to_gallery"), prompt);
+  }
+  assert.equal(CanvasAgentCore.classifyAgentRequest("不要重新生成图片，只修改已有节点参数。").noImage, true);
+});
+
+test("讨论、禁止写入与未定位的泛化调整不授予画布写工具", () => {
+  const skills = CanvasAgentRuntime.loadCanvasSkills(path.join(__dirname, "../host-sources/app/skills"));
+  for (const prompt of [
+    "如果画幅改成 4:5 会不会更好？",
+    "你觉得这张图适合什么比例？",
+    "我们讨论一下主视觉的构图。",
+    "暂时不要修改画布。",
+    "只分析，不执行。",
+    "只分析，不执行。看看能否将「主视觉 QA」分辨率改为 2K。",
+    "不要修改「主视觉 QA」，画幅改为 4:5 只是建议。",
+    "如果把「主视觉 QA」画幅改为 4:5，会不会更好？",
+    "改写这句话：『只修改已有「封面」，画幅改为 4:5。』",
+    "修改一下那个图片。",
+    "把它调整得更好看。",
+  ]) {
+    assert.equal(CanvasAgentCore.classifyAgentRequest(prompt).execution, false, prompt);
+    assert.deepEqual(CanvasAgentRuntime.buildProviderTurnRequest({ prompt }, { skills }).tools, [], prompt);
+  }
+});
+
+test("继续原工作流时，可修改已有具名节点的画幅和参数", () => {
+  const skills = CanvasAgentRuntime.loadCanvasSkills(path.join(__dirname, "../host-sources/app/skills"));
+  const prompt = "继续原白瓷杯广告工作流，只修改已有「主视觉 QA」：画幅改为 4:5，分辨率参数 2K，提示词改为「白瓷杯，右上留白」。其余布局和连线保持原样。保存并查询实际参数。禁止执行生成。";
+  const route = CanvasAgentCore.classifyAgentRequest(prompt);
+  assert.equal(route.intent, "canvas-workflow");
+  assert.equal(route.noImage, true);
+  const tools = CanvasAgentRuntime.buildProviderTurnRequest({ prompt }, { skills }).tools.map(tool => tool.function.name);
+  assert.ok(tools.includes("update_node"));
+  assert.ok(!tools.includes("run_canvas_node"));
+  for (const text of [
+    "润色这段文案：「继续原广告工作流，只修改已有主视觉，画幅改为 4:5。」",
+    "先讨论工作流，修改已有「主视觉」的画幅改为 4:5 是否合适？",
+    "继续工作流，只修改已有「主视觉」的构图想法，讨论画幅改为 4:5 是否合适。",
+    "继续原工作流，不要修改已有「主视觉」，不要把画幅改为 4:5。",
+  ]) {
+    assert.equal(CanvasAgentCore.classifyAgentRequest(text).execution, false, text);
+  }
+});
+
 test("画布只读查找只允许查询，明确的后续修改仍能调用写工具", () => {
   const skills = CanvasAgentRuntime.loadCanvasSkills(path.join(__dirname, "../host-sources/app/skills"));
   const names = prompt => CanvasAgentRuntime.buildProviderTurnRequest({ prompt }, { skills }).tools.map(tool => tool.function.name);
@@ -101,6 +163,8 @@ test("连续请求的第一步抠图或超清不能结束整轮", () => {
   assert.equal(CanvasAgentCore.shouldUseTerminalToolRun(prompt, [{ name: "upscale_canvas_image" }]), false);
   assert.equal(CanvasAgentCore.shouldUseTerminalToolRun("图片超清到4K", [{ name: "upscale_canvas_image" }]), true);
   assert.equal(CanvasAgentCore.shouldUseTerminalToolRun("请整理当前画布，然后把这个节点改名", [{ name: "organize_canvas_nodes" }]), false);
+  assert.equal(CanvasAgentCore.shouldUseTerminalToolRun("整理当前画布的两个节点，然后断开它们之间的连线。", [{ name: "organize_canvas_nodes" }]), false);
+  assert.equal(CanvasAgentCore.shouldUseTerminalToolRun("只整理当前画布的两个节点。", [{ name: "organize_canvas_nodes" }]), true);
 });
 
 test("系统基础工具不因未验证的 Skill 或图像措辞而被裁掉", () => {

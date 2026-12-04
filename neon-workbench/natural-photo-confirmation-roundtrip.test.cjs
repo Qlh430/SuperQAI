@@ -33,6 +33,24 @@ const wizardDraft = {
   skillId, boardId, taskId: pending.workflowId, status: "analyzing", sourceNodeIds, parameters,
 };
 
+test("恢复无生成历史的上传图时保留原图资产标识", () => {
+  const script = fs.readFileSync(path.join(__dirname, "design-sources/script-before-save-bridge.js"), "utf8");
+  const section = script.match(/^function restoreCanvasGenerationHistory\([^]*?^}\s*$/m);
+  assert.ok(section);
+  const context = vm.createContext({
+    window: { FloraGenerationHistory: { hydrate() {}, serialize: () => ({ generationHistory: [] }) } },
+    applyCanvasGenerationHistoryItem(node) { delete node.dataset.assetId; },
+  });
+  vm.runInContext(section[0], context);
+  const original = { kind: "image", imageSrc: "/output/product.png", assetId: "product-asset", generationHistory: [] };
+  const uploaded = { dataset: { assetId: original.assetId }, classList: { contains: () => false } };
+  context.restoreCanvasGenerationHistory(uploaded, original);
+  assert.equal(uploaded.dataset.assetId, original.assetId);
+  const generated = { dataset: { assetId: "old-result" }, classList: { contains: () => false } };
+  context.restoreCanvasGenerationHistory(generated, { ...original, resultSrc: "/output/result.png" });
+  assert.equal(generated.dataset.assetId, undefined);
+});
+
 test("摄影确认快照按同一会话保存并从磁盘回读", (t) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "photo-confirmation-"));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));

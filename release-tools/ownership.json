@@ -26390,18 +26390,18 @@
       "origin": "current-runtime-source-promoted"
     },
     {
-      "path": "workflows/z-image-outpaint.json",
+      "path": "workflows/qwen2.1-turbo-outpaint.json",
       "owner": "content-assets",
       "recipe": "copy",
       "inputs": [
         {
-          "path": "host-sources/app/workflows/z-image-outpaint.json",
-          "size": 8837,
-          "sha256": "f98bfaae86d7f8bd1d5621e235087fb71183e5826de14814171333cb464e205e"
+          "path": "host-sources/app/workflows/qwen2.1-turbo-outpaint.json",
+          "size": 10268,
+          "sha256": "f11236803939fa560e623bf13be84da2e9a30573137cbe633aa968bb462fa801"
         }
       ],
-      "size": 8837,
-      "sha256": "f98bfaae86d7f8bd1d5621e235087fb71183e5826de14814171333cb464e205e",
+      "size": 10268,
+      "sha256": "f11236803939fa560e623bf13be84da2e9a30573137cbe633aa968bb462fa801",
       "origin": "current-runtime-source-promoted"
     }
   ]

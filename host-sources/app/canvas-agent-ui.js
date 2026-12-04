@@ -84,6 +84,14 @@
     mentionedNodeIds: new Set(),
     attachmentOrigins: new Map(),
     materialMentions: new Map(),
+    positionalMaterialAliases: new Set(),
+    materialOrder: [],
+    directMaterials: new Map(),
+    excludedMaterialKeys: new Set(),
+    indexedMaterials: new Map(),
+    indexedBoardId: "",
+    materialPicker: null,
+    materialCatalog: null,
     materialRoles: new Map(),
     uploadedMaterialIds: new Map(),
     documentNodeIds: new Set(),
@@ -304,14 +312,14 @@
           <div class="canvas-agent-attachment-actions">
             <button type="button" data-agent-attachment="canvas"><i data-lucide="images"></i><span><strong>从画布选择</strong><small>引用当前画布中的素材节点</small></span></button>
             <button type="button" data-agent-attachment="library"><i data-lucide="library"></i><span><strong>从资产库选择</strong><small>引用已入库的图片、视频或音频</small></span></button>
-            <button type="button" data-agent-attachment="upload"><i data-lucide="upload"></i><span><strong>本地上传</strong><small>添加图片、视频或音频到当前画布</small></span></button>
+            <button type="button" data-agent-attachment="upload"><i data-lucide="upload"></i><span><strong>本地上传</strong><small>添加本地文件到当前对话</small></span></button>
           </div>
         </section>
         <section class="canvas-agent-popover is-mention" id="canvasAgentMentionPopover" hidden>
           <header><span>引用画布节点</span><small>输入名称筛选</small></header>
           <select id="canvasAgentMentionType" class="canvas-agent-mention-type" aria-label="筛选素材类型">
             <option value="">全部素材</option><option value="image">图片</option><option value="video">视频</option>
-            <option value="audio">音频</option><option value="document">文档</option>
+            <option value="audio">音频</option><option value="text">文本</option><option value="document">文档</option>
           </select>
           <div class="canvas-agent-mentions" id="canvasAgentMentions" role="listbox" aria-label="引用素材"></div>
         </section>
@@ -319,7 +327,7 @@
           <button id="canvasAgentContextAdd" class="canvas-agent-context-add" type="button" aria-label="添加引用素材" title="添加引用素材" aria-controls="canvasAgentAttachmentPopover" aria-expanded="false"><i data-lucide="plus"></i></button>
         </div>
         <div class="canvas-agent-prompt-area">
-          <textarea id="canvasAgentPrompt" rows="3" aria-label="创作提示词" placeholder="描述你想创作的内容"></textarea>
+          <div id="canvasAgentPrompt" class="is-empty" contenteditable="true" role="textbox" aria-multiline="true" aria-label="创作提示词" aria-placeholder="描述你想创作的内容"></div>
         </div>
         <div class="canvas-agent-form-footer">
           <div class="canvas-agent-composer-tools">
@@ -599,7 +607,10 @@
       closeCanvasAgentPopovers();
       if (action === "canvas") beginCanvasAgentCanvasPicker({ target: "composer" });
       else if (action === "library") void openCanvasAgentAssetLibrary().catch(error => setCanvasAgentStatus(error.message, "warn"));
-      else if (action === "upload") document.querySelector("#canvasAgentFileInput")?.click();
+      else if (action === "upload") {
+        state.materialUploadRange = null;
+        document.querySelector("#canvasAgentFileInput")?.click();
+      }
     });
     document.querySelector("#canvasAgentFileInput")?.addEventListener("change", async (event) => {
       const input = event.currentTarget;
@@ -615,28 +626,37 @@
       input.value = "";
     });
     document.querySelector("#canvasAgentContext")?.addEventListener("click", handleCanvasAgentContextClick);
+    bindCanvasAgentMaterialSorting();
     document.querySelector("#canvasAgentMentions")?.addEventListener("click", handleCanvasAgentMentionClick);
     document.querySelector("#canvasAgentMentionType")?.addEventListener("change", () => renderCanvasAgentMentions(state.mentionRange?.query));
     document.querySelector("#canvasAgentForm")?.addEventListener("submit", startCanvasAgentRun);
     const prompt = document.querySelector("#canvasAgentPrompt");
+    initializeCanvasAgentPromptEditor(prompt);
     prompt?.addEventListener("input", () => {
+      if (prompt.dataset.composing === "true") return;
       resizeCanvasAgentPrompt();
-      updateCanvasAgentMentionPopover();
+      if (!prompt.dataset.pastingReference) updateCanvasAgentMentionPopover();
       saveCanvasAgentComposerDraft();
     });
+    prompt?.addEventListener("copy", handleCanvasAgentReferenceCopy);
+    prompt?.addEventListener("cut", handleCanvasAgentReferenceCopy);
+    prompt?.addEventListener("scroll", () => state.materialPicker?.reposition());
     let promptWidth = 0;
     new ResizeObserver(([entry]) => {
       if (entry.contentRect.width === promptWidth) return;
       promptWidth = entry.contentRect.width;
       if (promptWidth) resizeCanvasAgentPrompt();
     }).observe(prompt.parentElement);
-    prompt?.addEventListener("click", updateCanvasAgentMentionPopover);
+    prompt?.addEventListener("click", () => {
+      if (state.mentionRange && prompt.selectionStart !== state.mentionRange.end) closeCanvasAgentPopovers();
+    });
     prompt?.addEventListener("compositionstart", () => {
       prompt.dataset.composing = "true";
     });
     prompt?.addEventListener("compositionend", () => {
       prompt.dataset.composing = "false";
       resizeCanvasAgentPrompt();
+      updateCanvasAgentMentionPopover();
       saveCanvasAgentComposerDraft();
     });
     prompt?.addEventListener("keydown", (event) => {
@@ -657,7 +677,7 @@
       if (event.key === "Enter" && !event.shiftKey
         && !event.isComposing && event.keyCode !== 229 && prompt.dataset.composing !== "true") {
         event.preventDefault();
-        event.currentTarget.form?.requestSubmit();
+        event.currentTarget.closest("form")?.requestSubmit();
       }
     });
     document.querySelector("#canvasAgentSend")?.addEventListener("click", event => {
@@ -673,20 +693,19 @@
     window.addEventListener("canvas:selectionchange", (event) => {
       syncCanvasAgentSelection(event.detail?.selectedIds);
     });
-    const plane = document.querySelector("#canvasPlane");
-    if (plane) new MutationObserver(records => {
-      if (!document.querySelector("#canvasAgentPanel")?.matches('[aria-hidden="false"]')) return;
-      const ids = new Set([...state.mentionedNodeIds, ...getPhotoMentions().map(ref => ref.nodeId)]);
-      if (!ids.size) return;
-      const isReferenced = node => ids.has(node?.dataset?.id || node?.closest?.(".canvas-node")?.dataset.id);
-      if (records.some(record => isReferenced(record.target) || [...record.removedNodes].some(isReferenced))) renderCanvasAgentContext();
-    }).observe(plane, { subtree: true, childList: true, attributes: true,
-      attributeFilter: ["data-node-title", "data-image-src", "data-original-src", "data-video-src", "data-audio-src", "data-current-generation-id"] });
+    window.addEventListener("canvas:material-candidate-changed", event => {
+      const id = event.detail?.nodeId;
+      state.materialCatalog = null;
+      state.indexedMaterials.delete(id);
+      if (state.mentionedNodeIds.has(id) && !document.querySelector("#canvasAgentPanel").inert) renderCanvasAgentContext();
+      state.materialPicker?.reload();
+    });
     window.addEventListener("canvas:board-changed", (event) => {
       void handleCanvasAgentBoardChanged(event.detail?.boardId);
     });
     document.addEventListener("click", (event) => {
-      if (!event.target.closest("#canvasAgentHistoryPopover, #canvasAgentConversationButton, #canvasAgentResizeHandle, #canvasAgentModePopover, #canvasAgentGenerationPopover, #canvasAgentSkillPopover, #canvasAgentSkillDetail, #canvasAgentMentionPopover, #canvasAgentAttachmentPopover, #canvasAgentModeButton, #canvasAgentGenerationButton, #canvasAgentSkillBook, #canvasAgentContextAdd")) {
+      if (!state.materialPicker?.contains(event.target)
+        && !event.target.closest("#canvasAgentPrompt, #canvasAgentHistoryPopover, #canvasAgentConversationButton, #canvasAgentResizeHandle, #canvasAgentModePopover, #canvasAgentGenerationPopover, #canvasAgentSkillPopover, #canvasAgentSkillDetail, #canvasAgentMentionPopover, #canvasAgentAttachmentPopover, #canvasAgentModeButton, #canvasAgentGenerationButton, #canvasAgentSkillBook, #canvasAgentContextAdd")) {
         closeCanvasAgentPopovers();
       }
     });
@@ -777,7 +796,7 @@
           setCanvasAgentStatus(error.message, "warn");
           return;
         }
-        void navigator.clipboard.writeText(prompt)
+        void navigator.clipboard.writeText(window.FloraGeneratorComposer?.exportPromptClipboardText?.(prompt) ?? prompt)
           .then(() => { promptCopy.textContent = "已复制"; })
           .catch(() => setCanvasAgentStatus("复制失败，请检查剪贴板权限。", "warn"));
         return;
@@ -869,6 +888,7 @@
     }
     if (open && wasClosed) {
       applyCanvasAgentPanelWidth(state.preferredPanelWidth);
+      renderCanvasAgentContext();
       requestAnimationFrame(() => window.renderCanvasConnections?.());
     }
   }
@@ -984,6 +1004,13 @@
     resetCanvasAgentRun({ keepMessages: true, clearContext: true });
     state.activeBoardId = nextBoardId;
     state.conversation = null;
+    state.materialOrder = [];
+    state.directMaterials.clear();
+    state.excludedMaterialKeys.clear();
+    state.indexedMaterials.clear();
+    state.materialCatalog = null;
+    state.materialMentions.clear();
+    state.positionalMaterialAliases.clear();
     document.querySelector("#canvasAgentPrompt").value = "";
     resizeCanvasAgentPrompt();
     state.workflowSkillId = "";
@@ -1020,6 +1047,10 @@
       mentionedNodeIds: [...state.mentionedNodeIds],
       attachmentOrigins: [...state.attachmentOrigins],
       materialMentions: [...state.materialMentions],
+      positionalMaterialAliases: [...state.positionalMaterialAliases],
+      materialOrder: [...state.materialOrder],
+      directMaterials: [...state.directMaterials.values()],
+      excludedMaterialKeys: [...state.excludedMaterialKeys],
       materialRoles: [...state.materialRoles],
       uploadedMaterialIds: [...state.uploadedMaterialIds],
       documentNodeIds: [...state.documentNodeIds],
@@ -1032,7 +1063,7 @@
     if (!key) return;
     try {
       if (prompt || draft.selectedNodeIds.length || draft.mentionedNodeIds.length || draft.excludedNodeIds.length
-        || draft.photoSelection || draft.materialMentions.length) {
+        || draft.photoSelection || draft.materialMentions.length || draft.directMaterials.length) {
         sessionStorage.setItem(key, JSON.stringify(draft));
       } else sessionStorage.removeItem(key);
     } catch {
@@ -1052,7 +1083,14 @@
     state.attachmentOrigins = new Map((Array.isArray(draft?.attachmentOrigins) ? draft.attachmentOrigins : [])
       .filter(pair => Array.isArray(pair) && typeof pair[0] === "string" && ["canvas", "library", "upload"].includes(pair[1])));
     state.materialMentions = new Map((Array.isArray(draft?.materialMentions) ? draft.materialMentions : [])
-      .filter(pair => Array.isArray(pair) && /^(图|视频|音频|文档|素材)\d+$/.test(pair[0]) && typeof pair[1] === "string"));
+      .filter(pair => Array.isArray(pair) && /^(图|图片|视频|音频|文本|文档|素材)\d+$/.test(pair[0]) && typeof pair[1] === "string"));
+    state.positionalMaterialAliases = new Set((Array.isArray(draft?.positionalMaterialAliases) ? draft.positionalMaterialAliases : [])
+      .filter(alias => state.materialMentions.has(alias)));
+    state.materialOrder = Array.isArray(draft?.materialOrder) ? draft.materialOrder.filter(key => typeof key === "string") : [];
+    state.excludedMaterialKeys = new Set(Array.isArray(draft?.excludedMaterialKeys) ? draft.excludedMaterialKeys : []);
+    state.directMaterials = new Map((Array.isArray(draft?.directMaterials) ? draft.directMaterials : [])
+      .filter(ref => typeof ref?.key === "string" && ["image", "video", "audio", "text"].includes(ref.type))
+      .map(ref => [ref.key, ref]));
     state.materialRoles = new Map((Array.isArray(draft?.materialRoles) ? draft.materialRoles : [])
       .filter(pair => Array.isArray(pair) && typeof pair[0] === "string" && Object.hasOwn(AGENT_MATERIAL_ROLES, pair[1])));
     state.uploadedMaterialIds = new Map((Array.isArray(draft?.uploadedMaterialIds) ? draft.uploadedMaterialIds : [])
@@ -1575,7 +1613,16 @@
     if (!proposedSteps || proposedSteps.length > 16) {
       throw new Error("当前 Skill 未返回有效的信息收集要求，请重试。");
     }
-    const collectionSteps = proposedSteps.map(step => step?.description ? { ...step, show_description: true } : step);
+    const collectionSteps = proposedSteps.map(step => {
+      const normalized = step?.description ? { ...step, show_description: true } : step;
+      if (!Array.isArray(normalized?.fields)) return normalized;
+      return {
+        ...normalized,
+        fields: normalized.fields.map(field => field?.label === undefined && typeof field?.title === "string"
+          ? { ...field, label: field.title }
+          : field),
+      };
+    });
     const imageRequired = [skill.required_selection, skill.required_context].some(value => value === "image");
     const oneProduct = skill.id === CREATIVE_PRODUCT_BATCH_SKILL_ID;
     if ((oneProduct ? materials.length !== 1 : imageRequired && !materials.length)
@@ -1597,8 +1644,13 @@
       || step.fields?.some(field => /^(?:adaptive_|intake_|request$)/.test(field.id)))) {
       throw new Error("任务信息分析结果未能生成可用的收集表单，请重试。");
     }
+    const fieldIds = new Set(interaction.steps.flatMap(step => (step.fields || []).map(field => field.id)));
+    const knownValues = response.knownValues;
+    const formValues = knownValues && typeof knownValues === "object" && !Array.isArray(knownValues)
+      ? Object.fromEntries(Object.entries(knownValues).filter(([id]) => fieldIds.has(id)))
+      : knownValues;
     return { interaction, result: JSON.stringify({
-      knownValues: response.knownValues || {},
+      knownValues: formValues,
       collectFields: response.collectFields || [],
       missingImageSteps: response.missingImageSteps || [],
       imageMatches: response.imageMatches || [],
@@ -2409,8 +2461,8 @@
       ...documents.refs.map(doc => doc.path + "\n" + doc.content.slice(0, 22000)),
       draft.values.adaptive_config && [
         "当前 Skill 没有现成交互表单。阅读专业说明与参考资料，识别它声明的完整输入要求并沿用原有步骤顺序；不要增删或重排工作流程。动态构造 collection.steps，包含任务实际要求的输入项。只定义缺项或待用户决定项；已由原话、素材、画布上下文和用户已提供字段满足的内容不得重复收集。无法判断必要信息时，将它设为必填问题。",
-        'collection 格式为 {"title":"简短卡片标题","steps":[...] }。步骤 id 为唯一英文标识，title 简体中文。文字、数字和选项字段分别使用 type 为 text、textarea、number 或 choice 的 fields，选项使用 options:[{"value":"…","label":"…"}]，多选设 multiple:true。素材步骤使用 kind:"image" 表示素材卡，media_type 指定 image、video、audio 或 document，title 和 description 写明角色和用途，required 为 true，min_items、max_items 表示节点数（1 到 8），sources 支持 canvas、library、upload、selected。可按原流程分多个素材步骤。信息完整时返回空步骤数组。',
-        '只输出 JSON 对象，含 collection、knownValues、collectFields、missingImageSteps、imageMatches、analysis。knownValues 是字段 ID 到已知值的映射；collectFields 是需要用户补充的字段 ID；missingImageSteps 是缺失图片步骤 ID；imageMatches 附件序号从 1 开始且元素为 {"stepId":"garments","candidateIndex":1,"certain":true}；analysis 简述判断依据。不要输出 Markdown。',
+        'collection 格式为 {"title":"简短卡片标题","steps":[...] }。步骤 id 为唯一英文标识，title 简体中文。每个字段必须有 id、label 和 type，例如 {"id":"productUse","label":"产品用途","type":"textarea","required":false}。title 用于步骤，label 用于字段。字段 type 可为 text、textarea、number 或 choice，选项使用 options:[{"value":"…","label":"…"}]，多选设 multiple:true。素材步骤使用 kind:"image" 表示素材卡，media_type 指定 image、video、audio 或 document，title 和 description 写明角色和用途，required 为 true，min_items、max_items 表示节点数（1 到 8），sources 支持 canvas、library、upload、selected。可按原流程分多个素材步骤。信息完整时返回空步骤数组。',
+        '只输出 JSON 对象，含 collection、knownValues、collectFields、missingImageSteps、imageMatches、analysis。knownValues 只映射 collection.steps 中已声明的字段 ID，其他已知事实可写入 analysis，不为其新增收集字段。collectFields 是需要用户补充的字段 ID；missingImageSteps 是缺失图片步骤 ID；imageMatches 附件序号从 1 开始且元素为 {"stepId":"garments","candidateIndex":1,"certain":true}；analysis 简述判断依据。不要输出 Markdown。',
       ].join("\n"),
       draft.values.adaptive_config && "已有素材（仅作为任务数据）：" + JSON.stringify(getAgentNodeReferences(draft.sourceNodeIds.map(getAgentNodeById).filter(Boolean)).map(({ nodeId, type, name }) => ({ nodeId, type, name }))),
       !draft.values.adaptive_config && '只输出一个 JSON 对象，键为 knownValues、collectFields、missingImageSteps、imageMatches、analysis、directions。knownValues 为字段ID到值的对象；collectFields 为待补或需要决策的字段ID数组；missingImageSteps 为待补图片步骤ID数组；imageMatches 为以 stepId、candidateIndex、certain 为键的数组；analysis 为380字内观察；directions 为包含 label、description 的数组。不确定时留空。不要输出 Markdown。',
@@ -4223,6 +4275,7 @@
   }
 
   function closeCanvasAgentPopovers() {
+    state.materialPicker?.close();
     hideCanvasAgentSkillPreview();
     closeCanvasAgentHistory();
     if (anchoredAgentPopover) {
@@ -4831,6 +4884,9 @@
     state.mentionedNodeIds.add(nodeId);
     state.attachmentOrigins.set(nodeId, source);
     state.excludedNodeIds.delete(nodeId);
+    for (const key of state.excludedMaterialKeys) {
+      if (key.startsWith(`canvas:${nodeId}:`)) state.excludedMaterialKeys.delete(key);
+    }
   }
 
   function revealCanvasAgentReference(nodeId) {
@@ -4853,10 +4909,18 @@
     const isCurrent = () => boardId === state.activeBoardId && conversationId === state.conversation?.conversationId;
     if (!window.CanvasAssetLibrary?.open) await window.AiOsModuleLoader?.ensure(["canvas-assets"]);
     if (!isCurrent()) return;
-    if (!window.CanvasAssetLibrary?.open || !window.CanvasAssetBridge?.insertAsset) throw new Error("资产库暂不可用。");
+    const fixedMaterials = usesFixedCanvasAgentMaterials();
+    if (!window.CanvasAssetLibrary?.open || (fixedMaterials && !window.CanvasAssetBridge?.insertAsset)) throw new Error("资产库暂不可用。");
     const opened = window.CanvasAssetLibrary.open({
       chooseAsset: asset => {
         if (!isCurrent()) throw new Error("画布或会话已切换，请重新选择素材。");
+        if (!fixedMaterials) {
+          attachCanvasAgentMaterial({ id: `asset:${asset.id}`, assetId: String(asset.id), source: "asset", type: asset.kind,
+            name: asset.name, url: asset.url, previewUrl: asset.thumbnailUrl });
+          renderCanvasAgentContext();
+          saveCanvasAgentComposerDraft();
+          return true;
+        }
         const existing = getAgentContextNodes().find(node => node.dataset.assetId === asset.id);
         const node = existing || window.CanvasAssetBridge.insertAsset(asset);
         if (!node?.dataset?.id) throw new Error("该素材未能加入当前画布。");
@@ -4940,11 +5004,13 @@
     } else if (!isCanvasAgentPickerNode(node)) return;
     if (picker.target === "composer") {
       if (picker.pickedNodes.has(nodeId)) return;
-      const references = getAgentNodeReferences([...state.mentionedNodeIds].map(getAgentNodeById).filter(Boolean));
-      const newReferences = getAgentNodeReferences([node]).filter(ref => !references.some(current => current.key === ref.key));
-      if (references.length + newReferences.length > 15) {
-        setCanvasAgentStatus("素材数量已达上限，请先移除不需要的引用。", "warn");
-        return;
+      if (usesFixedCanvasAgentMaterials()) {
+        const references = getAgentNodeReferences([...state.mentionedNodeIds].map(getAgentNodeById).filter(Boolean));
+        const newReferences = getAgentNodeReferences([node]).filter(ref => !references.some(current => current.key === ref.key));
+        if (references.length + newReferences.length > 15) {
+          setCanvasAgentStatus("素材数量已达上限，请先移除不需要的引用。", "warn");
+          return;
+        }
       }
       if (getActiveSkill()?.id === NATURAL_PHOTO_SKILL_ID) {
         if (!addPhotoMention(node)) return;
@@ -5288,11 +5354,9 @@
     const materialIds = draft?.values.adaptive_config && ["collecting", "editing", "analyzing", "failed"].includes(draft.status)
       ? new Set(readCanvasAgentAdaptiveConfig(draft)?.steps.flatMap(step =>
         step.kind === "image" ? getCanvasAgentWizardMaterialIds(step, draft) : []) || []) : null;
-    const explicitNodes = [...state.mentionedNodeIds]
-      .filter(id => !state.excludedNodeIds.has(id))
-      .map(getAgentNodeById)
-      .filter(Boolean);
-    const nodes = getAgentNodeReferences(explicitNodes).filter(ref => !materialIds?.has(ref.nodeId));
+    const explicitNodes = photo ? [...state.mentionedNodeIds]
+      .filter(id => !state.excludedNodeIds.has(id)).map(getAgentNodeById).filter(Boolean) : [];
+    const nodes = getCanvasAgentOrderedMaterials().filter(ref => !materialIds?.has(ref.nodeId));
     const photos = photo ? getCanvasAgentPhotoReferences(explicitNodes) : [];
     const pendingPhotos = state.sentPhotoSelections.get(state.conversation?.conversationId) !== JSON.stringify(photos);
     const references = photo
@@ -5319,13 +5383,13 @@
     }
     for (const [index, reference] of references.entries()) {
       const key = String(reference.key);
-      const signature = JSON.stringify([reference, state.materialRoles.get(reference.nodeId)]);
+      const signature = JSON.stringify([reference.key, reference.type, reference.name, reference.previewUrl, reference.url,
+        reference.position, reference.origin, reference.icon]);
       let chip = existing.get(key);
       if (chip?.dataset.referenceSignature !== signature) {
         const replacement = createCanvasAgentContextChip(reference);
         replacement.dataset.referenceSignature = signature;
-        const node = reference.nodeId && getAgentNodeById(reference.nodeId);
-        if (node) replacement.dataset.agentReferenceName = getAgentNodeDisplayName(node);
+        if (reference.nodeId) replacement.dataset.agentReferenceName = reference.name;
         if (chip) chip.replaceWith(replacement);
         chip = replacement;
       }
@@ -5340,8 +5404,46 @@
       (replacement?.querySelector(`.${focused.classList[0]}`) || add).focus({ preventScroll: true });
     }
     const mode = document.querySelector("#canvasAgentMode");
-    if (mode) mode.textContent = skill ? skill.label || skill.name : "自动";
+    const modeLabel = skill ? skill.label || skill.name : "自动";
+    if (mode && mode.textContent !== modeLabel) mode.textContent = modeLabel;
+    const input = document.querySelector("#canvasAgentPrompt");
+    if (input?.value.includes("@")) syncCanvasAgentReferenceHighlight(input);
+    state.materialPicker?.refresh();
     renderCanvasAgentIcons(container);
+  }
+
+  function getCanvasAgentOrderedMaterials() {
+    const boardId = CanvasAgentCanvasApi.getBoardId();
+    if (state.indexedBoardId !== boardId) {
+      state.indexedBoardId = boardId;
+      state.indexedMaterials.clear();
+      state.materialCatalog = null;
+    }
+    const ids = [...state.mentionedNodeIds].filter(id => !state.excludedNodeIds.has(id));
+    const missing = ids.filter(id => !state.indexedMaterials.has(id));
+    if (missing.length) {
+      for (const id of missing) state.indexedMaterials.set(id, []);
+      for (const source of window.CanvasReferenceBridge.list({ agent: true, sourceNodeIds: missing })) {
+        state.indexedMaterials.get(source.sourceNodeId)?.push(source);
+      }
+    }
+    const references = [...ids.flatMap(id => state.indexedMaterials.get(id) || []).map(ref => ({
+      ...ref, key: ref.id, nodeId: ref.sourceNodeId, source: state.attachmentOrigins.get(ref.sourceNodeId) || "canvas",
+      role: state.materialRoles.get(ref.sourceNodeId) || "",
+      origin: state.attachmentOrigins.get(ref.sourceNodeId) === "upload" ? "conversation_upload"
+        : ref.resultId ? "skill_output" : "canvas_node",
+      ...(state.documentNodeIds.has(ref.sourceNodeId) ? { type: "document" } : {}),
+    })), ...state.directMaterials.values()].filter(ref => !state.excludedMaterialKeys.has(ref.key));
+    const positions = new Map(state.materialOrder.map((key, index) => [key, index]));
+    if (positions.size) references.sort((left, right) => (positions.get(left.key) ?? Infinity) - (positions.get(right.key) ?? Infinity));
+    const counts = new Map();
+    return references.map(ref => {
+      const type = ref.type === "document" ? "text" : ref.type;
+      const position = (counts.get(type) || 0) + 1;
+      counts.set(type, position);
+      return { ...ref, position, referenceType: type,
+        label: window.FloraGeneratorComposer?.formatPromptReferenceLabel(type, position) || "" };
+    });
   }
 
   function createCanvasAgentContextChip(reference) {
@@ -5398,7 +5500,8 @@
         preview.classList.remove("is-preview-loaded");
         preview.classList.add("is-preview-error");
       });
-      window.imageResources?.observe(image, reference.url, { allowOriginalFallback: false });
+      if (reference.previewUrl) image.src = reference.previewUrl;
+      else window.imageResources?.observe(image, reference.url, { allowOriginalFallback: false });
       preview.append(image);
       chip.append(preview);
     } else if (reference.type === "video") {
@@ -5407,10 +5510,7 @@
       preview.dataset.agentContextPreview = reference.nodeId;
       preview.setAttribute("aria-label", `查看视频 ${name}`);
       preview.className = "canvas-agent-context-video";
-      const sourceNode = getAgentNodeById(reference.nodeId);
-      const output = sourceNode && window.getCanvasNodeOutput?.(sourceNode);
-      const poster = reference.posterUrl || output?.posterUrl || output?.poster || output?.thumbnailUrl
-        || sourceNode?.querySelector("video")?.poster || "";
+      const poster = reference.previewUrl || reference.posterUrl;
       preview.append(createCanvasAgentContextPlaceholder("video"));
       if (poster) {
         const image = document.createElement("img");
@@ -5418,19 +5518,6 @@
         image.src = poster;
         image.addEventListener("error", () => preview.classList.add("is-preview-error"), { once: true });
         preview.append(image);
-      } else if (reference.url) {
-        const video = document.createElement("video");
-        video.muted = true;
-        video.playsInline = true;
-        video.preload = "metadata";
-        video.src = reference.url;
-        video.addEventListener("loadeddata", () => {
-          if (video.duration > 0.3) {
-            try { video.currentTime = 0.1; } catch {}
-          }
-        }, { once: true });
-        video.addEventListener("error", () => preview.classList.add("is-preview-error"), { once: true });
-        preview.append(video);
       }
       const play = document.createElement("span");
       play.className = "canvas-agent-context-play";
@@ -5459,6 +5546,17 @@
     remove.setAttribute("aria-label", `移除 ${name}`);
     remove.innerHTML = '<i data-lucide="x"></i>';
     chip.append(remove);
+    if (reference.label && !usesFixedCanvasAgentMaterials()) {
+      chip.draggable = true;
+      const number = document.createElement("span");
+      number.className = "canvas-agent-material-index";
+      number.textContent = reference.label.slice(1);
+      chip.dataset.agentMaterialType = reference.referenceType;
+      chip.title = `${number.textContent} · ${name}`;
+      const button = chip.querySelector("button");
+      button?.setAttribute("aria-keyshortcuts", "Alt+ArrowLeft Alt+ArrowRight");
+      chip.append(number);
+    }
     return chip;
   }
 
@@ -5493,8 +5591,9 @@
     }
     const preview = event.target.closest("[data-agent-context-preview]");
     if (preview) {
-      const node = getAgentNodeById(preview.dataset.agentContextPreview);
-      const reference = node && getAgentNodeReferences([node]).find(item => ["image", "audio", "video", "document"].includes(item.type));
+      const key = preview.closest("[data-agent-context-key]")?.dataset.agentContextKey;
+      const reference = getCanvasAgentOrderedMaterials().find(item => item.key === key)
+        || getPhotoMentions().find(item => item.nodeId === preview.dataset.agentContextPreview);
       if (reference?.type === "image") {
         window.AiOsMediaPreview?.openImage?.({
           url: reference.url || reference.src || reference.savedUrl,
@@ -5512,7 +5611,20 @@
       return;
     }
     const nodeId = String(chip?.dataset.agentNodeId || "");
+    const key = chip?.dataset.agentContextKey;
+    if (state.directMaterials.delete(key)) {
+      state.materialOrder = state.materialOrder.filter(item => item !== key);
+      renderCanvasAgentContext();
+      saveCanvasAgentComposerDraft();
+      return;
+    }
     if (nodeId) {
+      if (!usesFixedCanvasAgentMaterials() && getCanvasAgentOrderedMaterials().filter(item => item.nodeId === nodeId).length > 1) {
+        state.excludedMaterialKeys.add(key);
+        renderCanvasAgentContext();
+        saveCanvasAgentComposerDraft();
+        return;
+      }
       state.canvasPicker?.pickedNodes.get(nodeId)?.classList.remove("is-agent-picker-added");
       state.canvasPicker?.pickedNodes.delete(nodeId);
       const referenceName = chip.dataset.agentReferenceName;
@@ -5527,6 +5639,7 @@
       if (aliases.length) {
         const prompt = document.querySelector("#canvasAgentPrompt");
         for (const alias of aliases) {
+          if (state.positionalMaterialAliases.has(alias)) continue;
           prompt.value = prompt.value.replaceAll(new RegExp(`@${alias}(?!\\d) ?`, "gu"), "");
           state.materialMentions.delete(alias);
         }
@@ -5555,7 +5668,7 @@
     close.textContent = "关闭";
     close.addEventListener("click", () => dialog.close());
     let content;
-    if (reference.type === "document") {
+    if (["document", "text"].includes(reference.type)) {
       content = document.createElement("pre");
       content.textContent = reference.text;
     } else {
@@ -5617,6 +5730,109 @@
     );
   }
 
+  // The editor keeps the serialized prompt contract used by drafts and requests.
+  // Visible text and atomic reference chips share the browser's native selection.
+  function canvasAgentPromptSegments(container) {
+    const segments = [];
+    const walk = (node, before, after) => {
+      if (node.nodeType === Node.TEXT_NODE) {
+        segments.push({ text: node.data, node, before, after });
+        return;
+      }
+      if (node.dataset?.agentReferenceLabel) {
+        segments.push({ text: node.dataset.agentReferenceLabel, chip: node, before, after });
+        return;
+      }
+      if (node.nodeName === "BR") {
+        if (node.nextSibling) segments.push({ text: "\n", before, after });
+        return;
+      }
+      if ((node.nodeName === "DIV" || node.nodeName === "P") && node.previousSibling) {
+        segments.push({ text: "\n", before, after: [node, 0] });
+      }
+      visit(node);
+    };
+    const visit = parent => parent.childNodes.forEach((child, index) => walk(child, [parent, index], [parent, index + 1]));
+    visit(container);
+    return segments;
+  }
+
+  function readCanvasAgentPromptText(container) {
+    return canvasAgentPromptSegments(container).map(segment => segment.text).join("");
+  }
+
+  function canvasAgentPromptPoint(input, offset) {
+    const segments = canvasAgentPromptSegments(input);
+    for (const segment of segments) {
+      if (offset < segment.text.length) return segment.node ? [segment.node, offset] : segment.before;
+      offset -= segment.text.length;
+      if (offset === 0) return segment.node ? [segment.node, segment.text.length] : segment.after;
+    }
+    return [input, input.childNodes.length];
+  }
+
+  function canvasAgentPromptRange(input, start, end = start) {
+    const range = document.createRange();
+    range.setStart(...canvasAgentPromptPoint(input, start));
+    range.setEnd(...canvasAgentPromptPoint(input, end));
+    return range;
+  }
+
+  function canvasAgentPromptSelection(input) {
+    const selection = window.getSelection();
+    const active = selection?.rangeCount ? selection.getRangeAt(0) : null;
+    if (!active || !input.contains(active.commonAncestorContainer)) return null;
+    const prefix = document.createRange();
+    prefix.selectNodeContents(input);
+    const segments = canvasAgentPromptSegments(input);
+    const offsetAt = (node, offset) => {
+      prefix.setEnd(node, offset);
+      let length = 0;
+      for (const segment of segments) {
+        if (prefix.comparePoint(...segment.after) === 0) length += segment.text.length;
+        else if (segment.node === node) return length + offset;
+        else break;
+      }
+      return length;
+    };
+    const start = offsetAt(active.startContainer, active.startOffset);
+    return [start, active.collapsed ? start : offsetAt(active.endContainer, active.endOffset)];
+  }
+
+  function initializeCanvasAgentPromptEditor(input) {
+    let lastSelection = [0, 0];
+    const selection = () => canvasAgentPromptSelection(input) || lastSelection;
+    input.addEventListener("focusout", () => { lastSelection = selection(); });
+    input.setRangeText = (value, start, end) => {
+      const range = canvasAgentPromptRange(input, start, end);
+      range.deleteContents();
+      const text = document.createTextNode(value);
+      range.insertNode(text);
+      range.setStartAfter(text);
+      range.collapse(true);
+      window.getSelection().removeAllRanges();
+      window.getSelection().addRange(range);
+      lastSelection = [start + value.length, start + value.length];
+    };
+    Object.defineProperties(input, {
+      value: {
+        get: () => readCanvasAgentPromptText(input),
+        set(value) {
+          const text = String(value ?? "");
+          if (text === input.value) return;
+          input.textContent = text;
+          lastSelection = [text.length, text.length];
+          if (document.activeElement === input) {
+            const [node, offset] = canvasAgentPromptPoint(input, text.length);
+            window.getSelection().collapse(node, offset);
+          }
+        },
+      },
+      selectionStart: { get: () => selection()[0] },
+      selectionEnd: { get: () => selection()[1] },
+    });
+  }
+
   function resizeCanvasAgentPrompt() {
     const input = document.querySelector("#canvasAgentPrompt");
     if (!input) return;
@@ -5626,6 +5842,288 @@
     input.style.height = `${input.scrollHeight}px`;
     input.style.overflowY = input.scrollHeight > input.clientHeight ? "auto" : "hidden";
     input.scrollTop = scrollTop;
+    input.classList.toggle("is-empty", !input.value);
+    syncCanvasAgentReferenceHighlight(input);
+  }
+
+  function usesFixedCanvasAgentMaterials() {
+    const id = getActiveSkill()?.id;
+    return Boolean(state.conversation?.wizardDraft && state.conversation.wizardDraft.skillId === id
+      || [NATURAL_PHOTO_SKILL_ID, CREATIVE_PRODUCT_BATCH_SKILL_ID, "poster-design", "h3-commerce-video"].includes(id));
+  }
+
+  function bindCanvasAgentMaterialSorting() {
+    const container = document.querySelector("#canvasAgentContext");
+    let dragging;
+    const tile = target => target.closest("[data-agent-material-type][data-agent-context-key]");
+    const move = (from, to, after) => {
+      if (!from || !to || from === to || from.dataset.agentMaterialType !== to.dataset.agentMaterialType) return;
+      const keys = getCanvasAgentOrderedMaterials().map(ref => ref.key);
+      const key = from.dataset.agentContextKey;
+      keys.splice(keys.indexOf(key), 1);
+      keys.splice(keys.indexOf(to.dataset.agentContextKey) + Number(after), 0, key);
+      state.materialOrder = keys;
+      renderCanvasAgentContext();
+      saveCanvasAgentComposerDraft();
+    };
+    container.addEventListener("dragstart", event => {
+      dragging = tile(event.target);
+      if (dragging) {
+        event.dataTransfer.setData("application/x-bendo-agent-material", dragging.dataset.agentContextKey);
+        event.dataTransfer.effectAllowed = "move";
+      }
+    });
+    container.addEventListener("dragend", () => { dragging = null; });
+    container.addEventListener("dragover", event => {
+      const target = tile(event.target);
+      if (dragging && target?.dataset.agentMaterialType === dragging.dataset.agentMaterialType) event.preventDefault();
+    });
+    container.addEventListener("drop", event => {
+      const target = tile(event.target);
+      if (!dragging || target?.dataset.agentMaterialType !== dragging.dataset.agentMaterialType) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const rect = target.getBoundingClientRect();
+      move(dragging, target, event.clientX > rect.left + rect.width / 2);
+      dragging = null;
+    });
+    container.addEventListener("keydown", event => {
+      if (!event.altKey || !["ArrowLeft", "ArrowRight"].includes(event.key)) return;
+      const current = tile(event.target);
+      if (!current) return;
+      const siblings = [...container.children].filter(item => item.dataset.agentMaterialType === current.dataset.agentMaterialType);
+      const after = event.key === "ArrowRight";
+      const target = siblings[siblings.indexOf(current) + (after ? 1 : -1)];
+      if (target) {
+        event.preventDefault();
+        move(current, target, after);
+        container.querySelector(`[data-agent-context-key="${CSS.escape(current.dataset.agentContextKey)}"] button`)?.focus({ preventScroll: true });
+      }
+    });
+  }
+
+  function getCanvasAgentClipboardReferenceGroups() {
+    const groups = { image: [], video: [], audio: [], text: [] };
+    for (const ref of getCanvasAgentOrderedMaterials()) groups[ref.referenceType]?.push(ref);
+    return groups;
+  }
+
+  function getCanvasAgentPositionalAliases() {
+    const composer = window.FloraGeneratorComposer;
+    const slots = new Map();
+    if (!composer || !state.positionalMaterialAliases.size) return slots;
+    for (const ref of getCanvasAgentOrderedMaterials()) {
+      const alias = ref.label.slice(1);
+      if (state.positionalMaterialAliases.has(alias)) slots.set(alias, ref);
+    }
+    return slots;
+  }
+
+  function applyCanvasAgentReferencePreview(container, type, ref) {
+    const composer = window.FloraGeneratorComposer;
+    if (type === "image" && ref?.url && !ref.previewUrl && window.imageResources) {
+      composer.setPromptReferencePreview(container, type, null);
+      window.imageResources.observe(container.querySelector("img"), ref.url, { allowOriginalFallback: false });
+    } else composer.setPromptReferencePreview(container, type, ref);
+  }
+
+  function measureCanvasAgentCaret(input, offset) {
+    const caret = canvasAgentPromptRange(input, offset);
+    const rect = caret.getBoundingClientRect();
+    const viewport = input.getBoundingClientRect();
+    if (!rect.height) return null;
+    return { x: rect.left, top: Math.max(rect.top, viewport.top), bottom: Math.min(rect.bottom, viewport.bottom) };
+  }
+
+  function getCanvasAgentMaterialPicker() {
+    if (state.materialPicker) return state.materialPicker;
+    const input = document.querySelector("#canvasAgentPrompt");
+    state.materialPicker = window.FloraGeneratorComposer.createAgentReferencePicker({
+      id: "canvasAgentMaterialPicker",
+      anchor: input,
+      caret() {
+        return state.mentionRange ? measureCanvasAgentCaret(input, state.mentionRange.end) : null;
+      },
+      list(catalog) {
+        if (!state.materialCatalog || catalog.length && state.materialCatalogPages !== catalog) {
+          state.materialCatalog = window.CanvasReferenceBridge.list({ agent: true, catalog });
+          state.materialCatalogPages = catalog;
+        }
+        return state.materialCatalog;
+      },
+      connected: () => getCanvasAgentOrderedMaterials().map(ref => ({
+        ...ref, id: ref.key, type: ref.referenceType, referencePosition: ref.position, added: true, compatible: true,
+      })),
+      has: item => Boolean(item.added && item.label && new RegExp(`${item.label}(?!\\d)`, "u").test(input.value)),
+      accept: item => ["image", "video", "audio", "text"].includes(item.type),
+      restoreSelection: () => input.focus({ preventScroll: true }),
+      onClose: () => { state.mentionRange = null; },
+      upload() {
+        state.materialUploadRange = state.mentionRange ? { ...state.mentionRange } : null;
+        state.materialPicker.close();
+        document.querySelector("#canvasAgentFileInput").click();
+      },
+      choose(item) {
+        const range = state.mentionRange;
+        if (!range) return;
+        const ref = attachCanvasAgentMaterial(item);
+        insertCanvasAgentMaterialLabel(input, ref, range);
+        saveCanvasAgentComposerDraft();
+      },
+    });
+    return state.materialPicker;
+  }
+
+  function attachCanvasAgentMaterial(item) {
+    const identity = item.key || item.id;
+    const old = getCanvasAgentOrderedMaterials().find(ref => ref.key === identity
+      || item.assetId && ref.assetId === item.assetId && ref.referenceType === item.type);
+    if (old) return old;
+    if (item.sourceNodeId) {
+      const id = item.sourceNodeId;
+      const alreadyIncluded = state.mentionedNodeIds.has(id) && !state.excludedNodeIds.has(id);
+      if (alreadyIncluded) state.excludedMaterialKeys.delete(identity);
+      else rememberCanvasAgentReference(id);
+      state.indexedMaterials.delete(item.sourceNodeId);
+      if (!alreadyIncluded) {
+        for (const ref of getCanvasAgentOrderedMaterials()) {
+          if (ref.nodeId === id && ref.key !== identity) state.excludedMaterialKeys.add(ref.key);
+        }
+      }
+    } else {
+      state.directMaterials.set(identity, { ...item, key: identity, nodeId: "", source: item.source === "upload" ? "upload" : "library",
+        origin: item.source === "upload" ? "conversation_upload" : "asset_library" });
+    }
+    const next = getCanvasAgentOrderedMaterials().find(ref => ref.key === identity);
+    if (!next) throw new Error("素材已不存在或不可访问，请重新选择。");
+    return next;
+  }
+
+  function insertCanvasAgentMaterialLabel(input, ref, range) {
+    const alias = ref.label.slice(1);
+    const old = state.materialMentions.get(alias);
+    if (old && !state.positionalMaterialAliases.has(alias) && old !== ref.nodeId
+      && new RegExp(`${ref.label}(?!\\d)`, "u").test(input.value.slice(0, range.start) + " " + input.value.slice(range.end))) {
+      throw new Error(`${ref.label} 已用于旧引用，请先移除旧标签。`);
+    }
+    state.materialMentions.set(alias, ref.nodeId || ref.key);
+    state.positionalMaterialAliases.add(alias);
+    input.focus({ preventScroll: true });
+    input.setRangeText(`${ref.label} `, range.start, range.end, "end");
+    resizeCanvasAgentPrompt();
+    renderCanvasAgentContext();
+  }
+
+  function syncCanvasAgentReferenceHighlight(input) {
+    const composer = window.FloraGeneratorComposer;
+    if (!composer || input.dataset.composing === "true" || !input.value.includes("@") || !state.materialMentions.size) return;
+    const numbered = composer.findPromptClipboardReferences(input.value)
+      .filter(match => match.text.startsWith("@") && state.materialMentions.has(match.text.slice(1)));
+    if (!numbered.length) return;
+    const existing = new Map();
+    let offset = 0;
+    for (const segment of canvasAgentPromptSegments(input)) {
+      if (segment.chip) existing.set(offset, segment.chip);
+      offset += segment.text.length;
+    }
+    const slots = getCanvasAgentPositionalAliases();
+    let selection;
+    let replaced = false;
+    let materials;
+    for (const match of numbered.reverse()) {
+      const alias = match.text.slice(1);
+      const positioned = state.positionalMaterialAliases.has(alias);
+      const ref = slots.get(alias);
+      const legacy = positioned ? null : (materials ||= getCanvasAgentOrderedMaterials())
+        .find(item => item.nodeId === state.materialMentions.get(alias));
+      const preview = ref || legacy;
+      const signature = JSON.stringify([preview?.key, preview?.previewUrl, preview?.url]);
+      let chip = existing.get(match.offset);
+      if (!chip || chip.dataset.agentReferenceLabel !== match.text) {
+        if (!replaced) selection = canvasAgentPromptSelection(input);
+        replaced = true;
+        const range = canvasAgentPromptRange(input, match.offset, match.offset + match.text.length);
+        chip = composer.createPromptReferenceChip(match.type, match.text, preview, applyCanvasAgentReferencePreview);
+        chip.classList.add("canvas-agent-numbered-reference");
+        chip.dataset.agentReferenceLabel = match.text;
+        chip.contentEditable = "false";
+        range.deleteContents();
+        range.insertNode(chip);
+      } else if (chip.dataset.previewSignature !== signature) {
+        applyCanvasAgentReferencePreview(chip.querySelector(".flora-prompt-mention-icon"), match.type, preview);
+      }
+      chip.dataset.previewSignature = signature;
+      chip.title = preview?.name || (positioned ? `${match.text} 的素材位置已失效` : match.text);
+      chip.classList.toggle("is-invalid-reference", positioned && !ref);
+    }
+    if (replaced && selection) {
+      const nativeSelection = window.getSelection();
+      nativeSelection.removeAllRanges();
+      nativeSelection.addRange(canvasAgentPromptRange(input, ...selection));
+    }
+  }
+
+  function handleCanvasAgentReferenceCopy(event) {
+    const input = event.currentTarget;
+    const composer = window.FloraGeneratorComposer;
+    if (!composer || !event.clipboardData || input.selectionStart === input.selectionEnd) return;
+    const { value, selectionStart, selectionEnd } = input;
+    const matches = composer.findPromptClipboardReferences(value).filter(match => match.text.startsWith("@")
+      && state.materialMentions.has(match.text.slice(1))
+      && match.offset >= selectionStart && match.offset + match.text.length <= selectionEnd);
+    if (!matches.length) return;
+    let offset = selectionStart;
+    let text = "";
+    for (const match of matches) {
+      text += value.slice(offset, match.offset) + composer.exportPromptClipboardText(match.text);
+      offset = match.offset + match.text.length;
+    }
+    event.preventDefault();
+    event.clipboardData.setData("text/plain", text + value.slice(offset, selectionEnd));
+    if (event.type === "cut") document.execCommand("delete");
+  }
+
+  function pasteCanvasAgentClipboardReferences(event, input) {
+    const composer = window.FloraGeneratorComposer;
+    if (!composer || getActiveSkill()?.id === NATURAL_PHOTO_SKILL_ID) return;
+    const raw = event.clipboardData.getData("text/plain").replace(/\r\n?/g, "\n");
+    const matches = composer.findPromptClipboardReferences(raw);
+    if (!matches.length) return;
+    const groups = getCanvasAgentClipboardReferenceGroups();
+    const missing = new Set();
+    const aliases = new Map();
+    const remaining = input.value.slice(0, input.selectionStart) + " " + input.value.slice(input.selectionEnd);
+    let offset = 0;
+    let text = "";
+    for (const match of matches) {
+      const ref = groups[match.type][match.position - 1];
+      const alias = composer.formatPromptReferenceLabel(match.type, match.position).slice(1);
+      const current = state.materialMentions.get(alias);
+      const conflict = current && !state.positionalMaterialAliases.has(alias) && current !== ref?.nodeId
+        && new RegExp(`@${alias}(?!\\d)`, "u").test(remaining);
+      text += raw.slice(offset, match.offset) + (ref && !conflict ? `@${alias}` : match.text);
+      if (ref && !conflict) aliases.set(alias, ref.nodeId || ref.key);
+      else missing.add(match.text);
+      offset = match.offset + match.text.length;
+    }
+    event.preventDefault();
+    text += raw.slice(offset);
+    input.dataset.pastingReference = "true";
+    try {
+      closeCanvasAgentPopovers();
+      if (!document.execCommand("insertText", false, text)) {
+        input.setRangeText(text, input.selectionStart, input.selectionEnd, "end");
+      }
+      for (const [alias, id] of aliases) {
+        state.materialMentions.set(alias, id);
+        state.positionalMaterialAliases.add(alias);
+      }
+      resizeCanvasAgentPrompt();
+      saveCanvasAgentComposerDraft();
+      if (missing.size) setCanvasAgentStatus(`${[...missing].join("、")} 缺少可绑定的对应素材。`, "warn");
+    } finally {
+      delete input.dataset.pastingReference;
+    }
   }
 
   function canvasAgentMentionPattern(names, remove = false) {
@@ -5640,6 +6138,16 @@
     const cursor = Number.isInteger(input.selectionStart) ? input.selectionStart : input.value.length;
     const prefix = input.value.slice(0, cursor);
     const match = prefix.match(/@([^\s@]{0,30})$/);
+    if (!usesFixedCanvasAgentMaterials() && window.FloraGeneratorComposer?.createAgentReferencePicker) {
+      if (!match || state.materialMentions.has(match[1])) {
+        if (state.mentionRange) state.materialPicker?.close();
+        state.mentionRange = null;
+      } else {
+        state.mentionRange = { start: cursor - match[0].length, end: cursor, query: match[1] };
+        getCanvasAgentMaterialPicker().open({ query: match[1] });
+      }
+      return;
+    }
     if (!match) {
       const popover = document.querySelector("#canvasAgentMentionPopover");
       if (popover) popover.hidden = true;
@@ -5659,17 +6167,28 @@
     const filter = document.querySelector("#canvasAgentMentionType")?.value || "";
     const boardNodes = window.serializeCanvasBoard?.()?.nodes;
     const isPhoto = getActiveSkill()?.id === NATURAL_PHOTO_SKILL_ID;
+    const composer = window.FloraGeneratorComposer;
+    const labels = new Map();
+    if (composer && !isPhoto) {
+      for (const [type, group] of Object.entries(getCanvasAgentClipboardReferenceGroups())) {
+        group.forEach((ref, index) => {
+          if (!labels.has(ref.nodeId)) labels.set(ref.nodeId, composer.formatPromptReferenceLabel(type, index + 1).slice(1));
+        });
+      }
+    }
     const nodes = (Array.isArray(boardNodes) ? boardNodes : [])
       .map((node, index) => {
         const id = String(node.id || "");
         const image = CanvasAgentCanvasApi.getH3CommerceImage?.(id);
         const output = image ? { type: "image", url: image.url } : getCanvasAgentNodeOutputFromRecord(node);
         if (state.documentNodeIds.has(id)) output.type = "document";
-        const aliases = [...state.materialMentions].filter(([, value]) => value === id).map(([alias]) => alias);
+        const aliases = [...state.materialMentions].filter(([alias, value]) => value === id && !state.positionalMaterialAliases.has(alias))
+          .map(([alias]) => alias);
+        if (labels.has(id)) aliases.unshift(labels.get(id));
         return {
           index, id, output, aliases,
           name: image?.name || getAgentNodeDisplayNameFromRecord(node),
-          kind: output.type,
+          kind: output.type === "llm" ? "text" : output.type,
         };
       })
       .filter(item => item.id && (!filter || item.kind === filter)
@@ -5735,12 +6254,14 @@
     const node = getAgentNodeById(nodeId);
     const input = document.querySelector("#canvasAgentPrompt");
     if (!node || !input) return;
-    if (getActiveSkill()?.id === NATURAL_PHOTO_SKILL_ID) {
+    const isPhoto = getActiveSkill()?.id === NATURAL_PHOTO_SKILL_ID;
+    if (isPhoto) {
       if (!addPhotoMention(node)) return;
     }
     rememberCanvasAgentReference(nodeId, state.attachmentOrigins.get(nodeId) || "canvas");
-    const prefix = { image: "图", video: "视频", audio: "音频", document: "文档" }[button.dataset.agentMentionType] || "素材";
-    let alias = [...state.materialMentions].find(([, id]) => id === nodeId)?.[0];
+    const prefix = { image: "图", video: "视频", audio: "音频", text: "文本", document: "文档" }[button.dataset.agentMentionType] || "素材";
+    let alias = [...state.materialMentions].find(([key, id]) => id === nodeId && !state.positionalMaterialAliases.has(key))?.[0];
+    if (!alias && !isPhoto) alias = [...getCanvasAgentPositionalAliases()].find(([, ref]) => ref.nodeId === nodeId)?.[0];
     if (!alias) {
       let number = 1;
       while (state.materialMentions.has(`${prefix}${number}`)) number += 1;
@@ -5757,9 +6278,7 @@
 
   function getAgentNodeById(id) {
     const nodeId = String(id || "");
-    const mounted = Array.from(document.querySelectorAll("#canvasPlane .canvas-node"))
-      .find((node) => String(node.dataset.id || "") === nodeId);
-    return mounted || window.ensureCanvasNodeMounted?.(nodeId) || null;
+    return nodeId ? window.getCanvasNode?.(nodeId) || window.ensureCanvasNodeMounted?.(nodeId) || null : null;
   }
 
   function getCanvasAgentNodeOutputFromRecord(node = {}) {
@@ -5794,11 +6313,22 @@
   }
 
   async function handleCanvasAgentPaste(event) {
+    if (!event.clipboardData) return;
     const files = Array.from(event.clipboardData?.items || [])
       .filter(item => item.kind === "file" && isCanvasAgentAttachmentType(item.type))
       .map((item) => item.getAsFile())
       .filter(Boolean);
-    if (!files.length) return;
+    if (!files.length) {
+      const input = event.target.closest("#canvasAgentPrompt");
+      if (input) {
+        pasteCanvasAgentClipboardReferences(event, input);
+        if (!event.defaultPrevented) {
+          event.preventDefault();
+          document.execCommand("insertText", false, event.clipboardData.getData("text/plain"));
+        }
+      }
+      return;
+    }
     event.preventDefault();
     await attachCanvasAgentFiles(files);
   }
@@ -5808,7 +6338,53 @@
       || ["text/plain", "text/markdown", "application/pdf", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"].includes(type);
   }
 
+  async function attachDirectCanvasAgentFiles(files) {
+    const board = state.activeBoardId, conversation = state.conversation?.conversationId;
+    const input = document.querySelector("#canvasAgentPrompt");
+    const range = state.materialUploadRange;
+    const prompt = input.value;
+    state.materialUploadRange = null;
+    const stillCurrent = () => board === state.activeBoardId && conversation === state.conversation?.conversationId;
+    const errors = [];
+    let count = 0;
+    for (const file of files) {
+      try {
+        const kind = window.CanvasFileImport?.kind(file) || file.type.split("/")[0];
+        const type = ["txt", "md", "docx", "pdf"].includes(kind) ? "text" : kind;
+        if (!["image", "video", "audio", "text"].includes(type)) throw new Error("文件格式不受支持");
+        const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", await file.arrayBuffer()));
+        const key = "upload:" + Array.from(digest, byte => byte.toString(16).padStart(2, "0")).join("");
+        let reference = state.directMaterials.get(key);
+        if (!reference) {
+          const data = type === "text" ? await window.CanvasFileImport.readDocument(file, kind)
+            : type === "image" ? await window.uploadCanvasImageFile(file, { returnAsset: true })
+              : await window.uploadCanvasMediaFile(file);
+          if (!stillCurrent()) return;
+          if (!(data?.text?.trim() || data?.url)) throw new Error("没有可读取的文件内容");
+          reference = { id: key, type, source: "upload", name: file.name, url: data.url || "",
+            text: data.text || "", assetId: data.assetId || "", mimeType: data.mimeType || file.type };
+        }
+        if (!stillCurrent()) return;
+        const attached = attachCanvasAgentMaterial(reference);
+        if (range && files.length === 1 && input.value === prompt) insertCanvasAgentMaterialLabel(input, attached, range);
+        count += 1;
+      } catch (error) {
+        errors.push(`${file.name}（${error.message}）`);
+      }
+    }
+    if (stillCurrent()) {
+      renderCanvasAgentContext();
+      saveCanvasAgentComposerDraft();
+      setCanvasAgentStatus(errors.length ? `已添加 ${count} 个素材。以下文件未能添加：${errors.join("、")}`
+        : `已添加 ${count} 个素材`, errors.length ? "warn" : undefined);
+    }
+  }
+
   async function attachCanvasAgentFiles(fileList, { h3Slot = false, wizardTaskId = "" } = {}) {
+    if (!h3Slot && !wizardTaskId && !usesFixedCanvasAgentMaterials()) {
+      await attachDirectCanvasAgentFiles(Array.from(fileList || []));
+      return;
+    }
     const draftAtUpload = state.conversation?.wizardDraft;
     const config = getCanvasAgentWizard();
     const step = config?.steps[draftAtUpload?.step];
@@ -6469,15 +7045,30 @@
       await state.conversationSaveChain.catch(() => {});
       const selection = readCanvasAgentLiveSelection();
       const input = document.querySelector("#canvasAgentPrompt");
+      const positionalAliases = getCanvasAgentPositionalAliases();
+      const usedAliases = new Set((window.FloraGeneratorComposer?.findPromptClipboardReferences(input.value) || [])
+        .filter(match => match.text.startsWith("@")).map(match => match.text.slice(1)));
+      const invalid = [...state.positionalMaterialAliases].filter(alias => usedAliases.has(alias) && !positionalAliases.has(alias));
+      if (invalid.length) {
+        setCanvasAgentStatus(`${invalid.map(alias => "@" + alias).join("、")} 的素材位置已失效，请重新引用。`, "warn");
+        return;
+      }
+      const fixedMaterials = usesFixedCanvasAgentMaterials();
+      const attached = fixedMaterials ? [] : getCanvasAgentOrderedMaterials();
+      const selectedIds = new Set(fixedMaterials ? [...state.mentionedNodeIds, ...selection.ids] : selection.ids);
+      const attachedNodeIds = new Set(attached.map(ref => ref.nodeId));
+      const selected = [...selectedIds].filter(id => !attachedNodeIds.has(id) && !state.excludedNodeIds.has(id));
       const submission = {
         userInitiated: Boolean(event),
         prompt: input.value,
         skillId: state.conversation?.activeSkillId,
         conversationId: state.conversation?.conversationId,
         boardId: String(CanvasAgentCanvasApi.getBoardId() || ""),
-        references: getAgentNodeReferences([...new Set([...state.mentionedNodeIds, ...selection.ids])]
-          .filter(id => !state.excludedNodeIds.has(id)).map(getAgentNodeById).filter(Boolean)),
-        aliases: [...state.materialMentions],
+        fixedMaterials,
+        references: [...attached, ...getAgentNodeReferences(selected.map(getAgentNodeById).filter(Boolean))],
+        aliases: [...state.materialMentions].flatMap(([alias, id]) => !state.positionalMaterialAliases.has(alias) ? [[alias, id]]
+          : positionalAliases.has(alias) ? [[alias, positionalAliases.get(alias).nodeId || positionalAliases.get(alias).key]] : []),
+        positionalAliasKeys: new Map([...positionalAliases].map(([alias, ref]) => [alias, ref.key])),
       };
       if (pending) await new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0)));
       if (pending && pending.boardId !== String(CanvasAgentCanvasApi.getBoardId() || "")) {
@@ -6509,7 +7100,8 @@
     if (!prompt && !skill) return null;
     const explicitIds = [...state.mentionedNodeIds].filter(id => !state.excludedNodeIds.has(id));
     const nodes = explicitIds.map(getAgentNodeById).filter(Boolean);
-    const materials = skill?.id === NATURAL_PHOTO_SKILL_ID ? getCanvasAgentPhotoReferences(nodes) : getAgentNodeReferences(nodes);
+    const materials = skill?.id === NATURAL_PHOTO_SKILL_ID ? getCanvasAgentPhotoReferences(nodes)
+      : usesFixedCanvasAgentMaterials() ? getAgentNodeReferences(nodes) : getCanvasAgentOrderedMaterials();
     const attachments = getCanvasAgentSubmissionAttachments(materials);
     const skillLabel = skill?.label || skill?.name || "";
     const id = window.createId();
@@ -6538,9 +7130,11 @@
   }
 
   function getCanvasAgentSubmissionAttachments(references) {
+    const slots = getCanvasAgentPositionalAliases();
     return references.flatMap(ref => {
       const aliases = ref.aliases || [...state.materialMentions]
-        .filter(([, id]) => id === ref.nodeId).map(([alias]) => `@${alias}`);
+        .filter(([alias, id]) => state.positionalMaterialAliases.has(alias) ? slots.get(alias)?.key === ref.key : id === ref.nodeId)
+        .map(([alias]) => `@${alias}`);
       const source = state.attachmentOrigins.get(ref.nodeId) || "canvas";
       if (ref.type === "image") {
         const attachment = createCanvasAgentImageAttachment(ref);
@@ -7232,7 +7826,11 @@
     const enteredPrompt = String(confirmedPrompt || recovery?.prompt || inputPrompt).trim();
     const explicitMentions = (entry?.aliases || [...state.materialMentions])
       .filter(([alias]) => new RegExp(`@${alias}(?!\\d)`, "u").test(enteredPrompt));
-    if (!recovery && !confirmedWorkflow && explicitMentions.some(([, id]) => !getAgentNodeById(id))) {
+    if (!recovery && !confirmedWorkflow && explicitMentions.some(([alias, id]) => (
+      entry?.positionalAliasKeys?.has(alias)
+        ? !entry.references.some(ref => ref.key === entry.positionalAliasKeys.get(alias))
+        : !getAgentNodeById(id)
+    ))) {
       setCanvasAgentStatus("有 @ 素材已删除或不可访问，请移除该引用后重新选择。", "warn");
       return;
     }
@@ -7377,9 +7975,22 @@
         const photoValue = node.photoFidelity || "";
         const lock = photoValue ? photoFidelity.readNodeLock(photoValue) : null;
         const isProductPhotography = lock || state.conversation.activeSkillId === NATURAL_PHOTO_SKILL_ID;
+        const mentions = node.promptMentions || [];
+        let visionNode = node;
+        if (mentions.some(ref => ref.referencePosition)) {
+          const target = window.getCanvasNode(node.id);
+          const slots = target ? window.getCanvasImageReferenceSlots(target) : [];
+          const promptMentions = mentions.map(ref => {
+            if (!ref.referencePosition) return ref;
+            const current = slots[ref.referencePosition - 1];
+            if (!current) throw new Error(`${ref.label} 的素材位置已失效，请重新引用后再发送。`);
+            return { ...ref, sourceNodeId: current.sourceNodeId, url: current.originalUrl || current.url };
+          });
+          visionNode = { ...node, promptMentions };
+        }
         editSnapshot = {
-          node, key, original: String(node[key] || ""), photoValue,
-          mentions: node.promptMentions || [], lock,
+          node: visionNode, key, original: String(node[key] || ""), photoValue,
+          mentions, lock,
           photoRules: isProductPhotography ? {
             要求: "遵循自然美学产品摄影的产品保真要求。保留真实结构、位置、颜色、材质、数量及配件组合。当前 @ 商品原图优先于历史产品清单和推测。用户明确修订的属性优先于旧文字和旧清单；其余属性只依据可见证据，不能擅自增删。",
             已记录的商品事实: lock?.images || [],
@@ -7731,11 +8342,15 @@
     state.creationIndex = 0;
     state.paidAttempts.clear();
     const runId = state.currentRun.id;
-    const materialReferences = imageReferenceScope
+    const useAttachedSnapshot = entry && !entry.fixedMaterials && !skill && !sourceWorkflow && !isWizardRun && !recovery;
+    const materialReferences = useAttachedSnapshot ? entry.references : imageReferenceScope
       ? getAgentNodeReferences(imageContextNodes)
       : resumedReferenceIds ? getAgentNodeReferences(contextNodes) : entry?.references || getAgentNodeReferences(contextNodes);
     state.currentRun.materialContext = Object.freeze(materialReferences
-      .map(ref => Object.freeze({ ...ref, aliases: Object.freeze(explicitMentions.filter(([, id]) => id === ref.nodeId).map(([alias]) => `@${alias}`)) })));
+      .map(ref => Object.freeze({ ...ref, aliases: Object.freeze(explicitMentions.filter(([alias, id]) => (
+        entry?.positionalAliasKeys?.has(alias) ? entry.positionalAliasKeys.get(alias) === ref.key : id === ref.nodeId))
+        .map(([alias]) => `@${alias}`)) })));
+    state.currentRun.keepPositionedMaterials = Boolean(useAttachedSnapshot);
     const skillLabel = skill?.label || skill?.name || skill?.id || "";
     const message = recovery?.submission || (!recovery && userEntry && (userEntry.prompt.trim() || skillLabel) ? {
       id: messageId,
@@ -7755,9 +8370,11 @@
     state.currentRun.messageId = message?.id || messageId;
     state.currentRun.readOnlyImageQuestion = !state.currentRun.skillWorkflow
       && CanvasAgentCore.isReadOnlyImageQuestion(prompt, selectedImageNodeIds.length);
-    state.currentRun.submissionSources = entry && !sourceWorkflow && !isWizardRun && !isNaturalPhotoSkill
+    const positionedImages = useAttachedSnapshot ? state.currentRun.materialContext.filter(ref => ref.type === "image" && ref.position && ref.aliases.length) : [];
+    state.currentRun.submissionSources = positionedImages.length ? positionedImages
+      : entry && !sourceWorkflow && !isWizardRun && !isNaturalPhotoSkill
       ? state.currentRun.materialContext.filter(ref => ref.type === "image"
-        && imageContextNodes.some(node => node.dataset.id === ref.nodeId))
+        && (useAttachedSnapshot && !ref.nodeId || imageContextNodes.some(node => node.dataset.id === ref.nodeId)))
       : getCanvasAgentVisionSources(imageContextNodes, state.currentRun, photoMaterials);
     if (editSnapshot) {
       state.currentRun.submissionSources = getCanvasAgentEditReferences(editSnapshot.node, editSnapshot.lock, state.currentRun.submissionSources);
@@ -7765,9 +8382,10 @@
     state.currentRun.submissionAttachments = state.currentRun.submissionSources
       .map(createCanvasAgentImageAttachment).filter(Boolean);
     if (message && !recovery) {
-      const referenced = state.currentRun.materialContext.filter(ref => ["video", "audio", "document"].includes(ref.type));
+      const referenced = state.currentRun.materialContext.filter(ref => ["video", "audio", "document", "text"].includes(ref.type));
       const images = state.currentRun.submissionAttachments.map(attachment => ({
-        ...attachment, aliases: state.currentRun.materialContext.find(ref => ref.nodeId === attachment.nodeId)?.aliases || [],
+        ...attachment, aliases: state.currentRun.materialContext.find(ref => attachment.referenceKey
+          ? ref.key === attachment.referenceKey : ref.nodeId === attachment.nodeId)?.aliases || [],
       }));
       addCanvasAgentMessage("user", message.text, {
         ...message.skill,
@@ -7849,10 +8467,18 @@
       if (imageReferenceScope) canvas.agent_image_reference_scope = imageReferenceScope.nodeIds;
       canvas.agent_selection_node_ids = [...clickedIds];
       const materials = isNaturalPhotoSkill ? run.materialContext.filter(ref => selectedIds.includes(ref.nodeId)) : run.materialContext;
-      canvas.agent_materials = materials.map(({ nodeId, name, origin, type, aliases, role, text }) => ({
-        node_id: nodeId, name, origin, type, aliases, role,
-        ...(type === "document" ? { text: text.slice(0, 2500) } : {}),
-      }));
+      canvas.agent_materials = materials.map(ref => {
+        const { nodeId, name, origin, type, aliases, role, text } = ref;
+        return { node_id: nodeId, name, origin, type, aliases, role,
+          ...((type === "document" || useAttachedSnapshot && type === "text") ? { text: String(text || "").slice(0, 2500) } : {}),
+          ...(useAttachedSnapshot && ref.position ? {
+            position: ref.position, reference_label: ref.label, source_port: ref.sourcePort || "",
+            asset_id: ref.assetId || "", attachment_id: nodeId ? "" : ref.key,
+            ...(ref.url && !ref.url.startsWith("data:") ? { media_url: ref.url } : {}),
+            ...(type === "video" || type === "audio" ? { input_kind: "reference", media_in_model_input: false } : {}),
+          } : {}),
+        };
+      });
       let sources = run.submissionSources;
       if (run.posterPlanning) {
         run.workflowSourceNodeIds = [...new Set(sources.map(ref => ref.nodeId))];
@@ -7911,10 +8537,15 @@
         advice && "已核验的同一原图此前观察：" + advice.analysis,
         ...Array.from(run.photoReferenceDocs, ([path, doc]) => path + "\n" + doc.content),
       ].filter(Boolean).join("\n\n");
+      const referenceOnly = useAttachedSnapshot && materials.filter(ref => ref.aliases.length && ["video", "audio"].includes(ref.type));
+      const mediaCapability = referenceOnly?.length
+        ? "\n\n本轮视频与音频以素材引用提供，当前对话模型未收到可直接播放的媒体输入。需要读取时使用现有受授权的素材工具，无法读取时请明确说明。"
+        : "";
+      if (mediaCapability) addCanvasAgentMessage("notice", "本轮视频、音频已作为素材引用传递，当前对话模型不能直接播放。", { transient: true });
       turn = await requestCanvasAgentTurn({
         skill_mode: skill && !automaticallyMatched ? "manual" : "auto",
         skill_id: skill?.id || "",
-        prompt: [(recovery ? buildCanvasAgentRecoveryInstruction(prompt) : prompt) + photoContext, retainedPhotoContext].filter(Boolean).join("\n\n"),
+        prompt: [(recovery ? buildCanvasAgentRecoveryInstruction(prompt) : prompt) + photoContext + mediaCapability, retainedPhotoContext].filter(Boolean).join("\n\n"),
         generation_settings: contentEdit || contentRoutePrompt ? undefined : state.currentRun.generationSettings,
         ...(recovery ? {
           recovery_original_prompt: prompt,
@@ -7970,7 +8601,7 @@
     if (input.value.trim() === message.enteredPrompt) input.value = "";
     if (message.attach && (run.photoSources || run.photoMentionContext)) {
       state.sentPhotoSelections.set(run.conversationId, JSON.stringify(getCanvasAgentPhotoReferences()));
-    } else if (message.attach && !run.isH3Commerce) {
+    } else if (message.attach && !run.isH3Commerce && !run.keepPositionedMaterials) {
       for (const { nodeId } of run.submissionAttachments || []) {
         state.mentionedNodeIds.delete(nodeId);
         if (!run.creativeBatchPlanning) state.excludedNodeIds.add(nodeId);
@@ -8003,7 +8634,7 @@
     if (!run || !message) return;
     if (status === "failed") {
       if (message.attach && (run.photoSources || run.photoMentionContext)) state.sentPhotoSelections.delete(run.conversationId);
-      if (message.attach && !run.isH3Commerce && !run.photoSources && !run.photoMentionContext) {
+      if (message.attach && !run.isH3Commerce && !run.photoSources && !run.photoMentionContext && !run.keepPositionedMaterials) {
         for (const attachment of run.submissionAttachments || []) {
           state.mentionedNodeIds.add(attachment.nodeId);
           state.excludedNodeIds.delete(attachment.nodeId);
@@ -12958,8 +13589,9 @@
 
   function attachCanvasAgentVisualContext(canvas, attachments = []) {
     if (attachments.length) canvas.agent_image_attachments = attachments.map(
-      ({ nodeId, name, source, mimeType, originalMime, fingerprint }, index) => ({
+      ({ nodeId, name, source, mimeType, originalMime, fingerprint, referenceLabel, assetId }, index) => ({
         attachment_number: index + 1, node_id: nodeId, name, source, mime_type: mimeType,
+        ...(referenceLabel ? { reference_label: referenceLabel, asset_id: assetId || "" } : {}),
         ...(originalMime ? { original_mime_type: originalMime, fingerprint, readable: true } : {}),
       }));
   }
@@ -13029,7 +13661,7 @@
   }
 
   function createCanvasAgentImageAttachment(source) {
-    const nodeId = String(source?.nodeId || "").trim();
+    const nodeId = String(source?.nodeId || (source?.origin === "asset_library" || source?.origin === "conversation_upload" ? source.key : "") || "").trim();
     const rawUrl = String(source?.url || "").trim();
     if (!nodeId || !rawUrl) return null;
     try {
@@ -13038,6 +13670,8 @@
       const local = url.origin === window.location.origin;
       return {
         nodeId,
+        ...(source.key ? { referenceKey: source.key } : {}),
+        ...(source.label ? { referenceLabel: source.label, assetId: source.assetId || "" } : {}),
         name: String(source.name || "图片").slice(0, 240),
         mimeType: "image/jpeg",
         ...(source.originalMime ? { originalMime: source.originalMime, fingerprint: source.fingerprint } : {}),

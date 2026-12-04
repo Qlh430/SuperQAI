@@ -41,6 +41,8 @@ async function main() {
   });
   try {
     const ids = await page.evaluate(() => {
+      // This fixture exercises the identity-bound format from older boards.
+      window.usesCanvasImageReferencePositions = () => false;
       canvasState.isRestoring = true;
       const target = addCanvasImageGeneratorNode({ x: 0, y: 0 }, { focus: false });
       const product = addCanvasImage("/output/preview.png", "商品主图", { x: -900, y: 0 });
@@ -116,6 +118,7 @@ async function main() {
     await target.locator(".flora-generator-composer").screenshot({ path: path.join(output, before ? "toolbar-before.png" : "toolbar-after.png") });
     assert.equal(await toolbarOrder(), true);
     if (before) return;
+    await page.evaluate(() => Object.defineProperty(crypto, "randomUUID", { configurable: true, value: undefined }));
     const automatic = await page.evaluate(async ({ product, scene }) => {
       const boardId = canvasState.activeBoardId;
       const context = { scope: { boardId, runId: "qa-mentions" }, confirmedPhotoWorkflow: { runId: "qa-mentions" },
@@ -267,6 +270,7 @@ async function main() {
       await page.reload({ waitUntil: "domcontentloaded" });
       await page.evaluate(async ({ target, board }) => {
       await AiOsModuleLoader.ensure(["canvas-runtime", "canvas-node-generator", "canvas-node-text"]);
+      window.usesCanvasImageReferencePositions = () => false;
       const surface = document.createElement("div");
       surface.id = "neonEngineSurface";
       surface.style.cssText = "position:fixed;inset:0;z-index:2147483000;display:flex;flex-direction:column";

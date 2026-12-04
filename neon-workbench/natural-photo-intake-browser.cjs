@@ -182,7 +182,7 @@ async function check() {
     await page.locator("#canvasAgentSkillBook").click();
     await page.locator(`[data-agent-skill="${skillId}"]`).click();
     const prompt = page.locator("#canvasAgentPrompt");
-    assert.equal(await prompt.inputValue(), "");
+    assert.equal(await prompt.evaluate(input => input.value), "");
     await page.locator("#canvasAgentSend").click();
     const bubble = messages.locator(".canvas-agent-message.is-user");
     await bubble.getByText(skill.label, { exact: true }).waitFor();

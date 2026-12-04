@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { runInNewContext } = require("node:vm");
 const Conversation = require("../host-sources/app/canvas-agent-conversation");
 const moduleDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "aios-wizard-modules-"));
 for (const name of ["canvas-agent-runtime.js", "canvas-agent-core.js", "canvas-agent-capabilities.js", "canvas-agent-skill-contract.js", "canvas-agent-conversation.js"]) {
@@ -11,6 +12,48 @@ for (const name of ["canvas-agent-runtime.js", "canvas-agent-core.js", "canvas-a
 fs.copyFileSync(path.join(__dirname, "design-sources/canvas-feature-registry.js"), path.join(moduleDirectory, "canvas-feature-registry.js"));
 const Runtime = require(path.join(moduleDirectory, "canvas-agent-runtime.js"));
 const { createCanvasAgentConversationStore } = require("../host-sources/app/canvas-agent-conversation-store");
+
+test("动态收集表单接受模型用 title 返回的字段标题，保留其余校验", () => {
+  const ui = fs.readFileSync(path.join(__dirname, "../host-sources/app/canvas-agent-ui.js"), "utf8");
+  const parser = runInNewContext(ui.slice(ui.indexOf("  function parseCanvasAgentAdaptiveWizardResponse("),
+    ui.indexOf("  function updateCanvasAgentWizard(")) + "\nparseCanvasAgentAdaptiveWizardResponse", {
+    CanvasAgentConversation: Conversation,
+    CREATIVE_PRODUCT_BATCH_SKILL_ID: "commercial-product-photography-10",
+  });
+  const skill = { id: "commercial-product-photography-10", required_context: "image" };
+  const response = {
+    collection: {
+      title: "商业产品摄影输入",
+      steps: [
+        { id: "productReference", kind: "image", title: "产品主参考图", required: true, max_items: 1 },
+        { id: "productDetails", title: "产品使用说明", fields: [
+          { id: "productUse", type: "textarea", title: "已确认的使用方式", required: false },
+        ] },
+      ],
+    },
+    collectFields: ["productUse"],
+    missingImageSteps: ["productReference"],
+    knownValues: { productDescription: "小型陶瓷香薰摆件" },
+    analysis: "用户明确提供了产品类别，尚未提供原图。",
+  };
+  const parsed = parser(JSON.stringify(response), skill, []);
+  assert.equal(parsed.interaction.steps[1].fields[0].label, "已确认的使用方式");
+  assert.equal(parsed.interaction.steps[0].max_items, 1);
+  const intake = Conversation.parseInteractionIntakeResponse(parsed.interaction, parsed.result);
+  assert.deepEqual(intake.knownValues, {});
+  assert.deepEqual(intake.fieldsToCollect, ["productUse"]);
+  assert.deepEqual(intake.imageStepsToCollect, ["productReference"]);
+  assert.equal(intake.analysis, response.analysis);
+  response.knownValues.productUse = "室内静态摆件";
+  const withDeclaredValue = parser(JSON.stringify(response), skill, []);
+  assert.equal(Conversation.parseInteractionIntakeResponse(withDeclaredValue.interaction,
+    withDeclaredValue.result).knownValues.productUse, "室内静态摆件");
+  const fields = response.collection.steps[1].fields;
+  fields[0].label = "使用方式";
+  assert.equal(parser(JSON.stringify(response), skill, []).interaction.steps[1].fields[0].label, "使用方式");
+  fields[0].label = "";
+  assert.throws(() => parser(JSON.stringify(response), skill, []), /未能生成可用的收集表单/);
+});
 
 test("向导字段与确认参数经实际会话存储恢复，旧客户端写入受修订号保护", () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "aios-wizard-store-"));

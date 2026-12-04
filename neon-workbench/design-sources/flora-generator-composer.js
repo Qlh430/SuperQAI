@@ -143,21 +143,24 @@
     return ({ image: "图片", video: "视频", text: "文本", audio: "音频" })[kind] || "素材";
   }
 
-  function referencePickerAssetEntry(entry) {
+  function referencePickerAssetEntry(entry, allowText = false) {
     const asset = entry?.asset;
     const resource = entry?.resource;
     const preview = entry?.preview;
-    const kind = String(preview?.kind || resource?.type || "");
+    const rawKind = String(preview?.kind || resource?.type || "");
+    const kind = allowText && ["document", "llm"].includes(rawKind) ? "text" : rawKind;
     const metadata = resource?.metadata;
     const original = metadata?.url || metadata?.localUrl;
     const url = String(original || preview?.url || "").trim();
-    if (!asset?.id || !url || !["image", "video", "audio"].includes(kind)) return null;
+    const text = allowText && kind === "text" ? String(metadata?.text || preview?.text || "") : "";
+    if (!asset?.id || !(["image", "video", "audio"].includes(kind) && url || text.trim())) return null;
     return {
       id: `asset:${asset.id}`,
       source: "asset",
       assetId: String(asset.id),
       type: kind,
       url,
+      ...(text ? { text } : {}),
       previewUrl: metadata?.thumbnailUrl || metadata?.posterUrl || metadata?.poster
         || preview?.thumbnailUrl || preview?.posterUrl || (kind === "image" && preview?.url !== url ? preview?.url : "") || "",
       name: String(asset.name || resource?.title || "资产").trim() || "资产",
@@ -166,33 +169,88 @@
   }
 
   const REFERENCE_PICKER_GAP = 8;
+  const PROMPT_MENTION_PICKER_HEIGHT = 520;
 
   function referencePickerBounds(viewport) {
-    const canvas = viewport.getBoundingClientRect();
+    const canvas = viewport?.getBoundingClientRect();
     const visual = root.visualViewport;
     const left = visual?.offsetLeft ?? 0;
     const top = visual?.offsetTop ?? 0;
     return {
-      left: Math.max(canvas.left, left) + REFERENCE_PICKER_GAP,
-      top: Math.max(canvas.top, top) + REFERENCE_PICKER_GAP,
-      right: Math.min(canvas.right, left + (visual?.width ?? document.documentElement.clientWidth)) - REFERENCE_PICKER_GAP,
-      bottom: Math.min(canvas.bottom, top + (visual?.height ?? document.documentElement.clientHeight)) - REFERENCE_PICKER_GAP,
+      left: Math.max(canvas?.left ?? left, left) + REFERENCE_PICKER_GAP,
+      top: Math.max(canvas?.top ?? top, top) + REFERENCE_PICKER_GAP,
+      right: Math.min(canvas?.right ?? Infinity, left + (visual?.width ?? document.documentElement.clientWidth)) - REFERENCE_PICKER_GAP,
+      bottom: Math.min(canvas?.bottom ?? Infinity, top + (visual?.height ?? document.documentElement.clientHeight)) - REFERENCE_PICKER_GAP,
     };
   }
 
-  function placeReferencePicker(picker, anchor, bounds, avoid = []) {
+  function setReferencePickerLimit(picker, dimension, limit) {
+    const name = `--flora-reference-max-${dimension}`;
+    const value = `${limit}px`;
+    if (picker.style.getPropertyValue(name) !== value) picker.style.setProperty(name, value);
+  }
+
+  function getPromptMentionCaret(mention) {
+    const editor = mention.editor.element;
+    const caret = mention.caret;
+    if (!editor.contains(caret.startContainer)) return null;
+    const viewport = editor.getBoundingClientRect();
+    let box = caret.getBoundingClientRect();
+    if (!box.height && !mention.range.collapsed) box = [...mention.range.getClientRects()].at(-1) || box;
+    if (!box.height && caret.startContainer.nodeType === Node.ELEMENT_NODE) {
+      const children = caret.startContainer.childNodes;
+      const previous = children[caret.startOffset - 1];
+      const adjacent = previous || children[caret.startOffset];
+      if (adjacent) {
+        const probe = caret.cloneRange();
+        probe.selectNode(adjacent);
+        const rects = [...probe.getClientRects()].filter(rect => rect.height);
+        const edge = previous ? rects.at(-1) : rects[0];
+        if (edge) box = { right: previous ? edge.right : edge.left, top: edge.top, bottom: edge.bottom, height: edge.height };
+      }
+    }
+    if (!box.height) {
+      // Empty contenteditables have no Range box until their first character.
+      const style = root.getComputedStyle(editor);
+      const scale = viewport.width / (editor.offsetWidth || viewport.width || 1);
+      const x = viewport.left + (editor.clientLeft + parseFloat(style.paddingLeft) - editor.scrollLeft) * scale;
+      const height = (parseFloat(style.lineHeight) || parseFloat(style.fontSize)) * scale;
+      const top = viewport.top + (editor.clientTop + parseFloat(style.paddingTop) - editor.scrollTop) * scale;
+      box = { right: x, top, bottom: top + height };
+    }
+    if (box.right < viewport.left - 1 || box.right > viewport.right + 1 || box.bottom <= viewport.top || box.top >= viewport.bottom) return null;
+    return { x: box.right, top: Math.max(box.top, viewport.top), bottom: Math.min(box.bottom, viewport.bottom) };
+  }
+
+  function placePromptMentionPicker(picker, caret, bounds) {
+    const width = bounds.right - bounds.left;
+    const gap = REFERENCE_PICKER_GAP;
+    if (!caret || width <= 0 || caret.x < bounds.left - gap || caret.x > bounds.right + gap
+      || caret.top >= bounds.bottom + gap || caret.bottom <= bounds.top - gap) return false;
+    const below = bounds.bottom - caret.bottom - gap;
+    const above = caret.top - bounds.top - gap;
+    const opensDown = below >= PROMPT_MENTION_PICKER_HEIGHT || (above < PROMPT_MENTION_PICKER_HEIGHT && below >= above);
+    const available = opensDown ? below : above;
+    if (available <= 0) return false;
+    setReferencePickerLimit(picker, "width", width);
+    setReferencePickerLimit(picker, "height", available);
+    picker.classList.toggle("is-height-constrained", available < 500);
+    const box = picker.getBoundingClientRect();
+    const left = Math.max(bounds.left, Math.min(caret.x, bounds.right - box.width));
+    picker.style.left = `${left}px`;
+    picker.style.top = `${opensDown ? caret.bottom + gap : caret.top - gap - box.height}px`;
+    return true;
+  }
+
+  function placeReferencePicker(picker, anchor, bounds) {
     const width = bounds.right - bounds.left;
     const height = bounds.bottom - bounds.top;
     const gap = REFERENCE_PICKER_GAP;
     if (width <= 0 || height <= 0 || !anchor.width || !anchor.height ||
       anchor.right <= bounds.left - gap || anchor.left >= bounds.right + gap ||
       anchor.bottom <= bounds.top - gap || anchor.top >= bounds.bottom + gap) return false;
-    const size = (name, limit) => {
-      const value = `${limit}px`;
-      if (picker.style.getPropertyValue(name) !== value) picker.style.setProperty(name, value);
-    };
-    size("--flora-reference-max-width", width);
-    size("--flora-reference-max-height", height);
+    setReferencePickerLimit(picker, "width", width);
+    setReferencePickerLimit(picker, "height", height);
     let box = picker.getBoundingClientRect();
     const horizontal = [
       { side: "right", available: bounds.right - anchor.right - gap },
@@ -203,35 +261,16 @@
       { side: "up", available: anchor.top - bounds.top - gap },
     ].sort((a, b) => b.available - a.available);
     const clamp = (value, min, max) => Math.max(min, Math.min(value, max));
-    const coordinates = ({ side, edge } = {}) => {
+    const coordinates = ({ side } = {}) => {
       let left = anchor.left, top = anchor.top;
       if (side === "right") left = anchor.right + gap;
       if (side === "left") left = anchor.left - gap - box.width;
-      if (side === "down") top = (edge ?? anchor.bottom) + gap;
-      if (side === "up") top = (edge ?? anchor.top) - gap - box.height;
+      if (side === "down") top = anchor.bottom + gap;
+      if (side === "up") top = anchor.top - gap - box.height;
       return { left: clamp(left, bounds.left, bounds.right - box.width), top: clamp(top, bounds.top, bounds.bottom - box.height) };
     };
-    const fits = [...horizontal.filter(option => option.available >= box.width),
-      ...vertical.filter(option => option.available >= box.height)];
-    let direction = fits.find(option => {
-      const { left, top } = coordinates(option);
-      return avoid.every(rect => left + box.width <= rect.left || left >= rect.right
-        || top + box.height <= rect.top || top >= rect.bottom);
-    });
-    if (!direction && avoid.length) {
-      const top = Math.min(anchor.top, ...avoid.map(rect => rect.top));
-      const bottom = Math.max(anchor.bottom, ...avoid.map(rect => rect.bottom));
-      const outside = [
-        { side: "up", edge: top, available: top - bounds.top - gap },
-        { side: "down", edge: bottom, available: bounds.bottom - bottom - gap },
-      ].sort((a, b) => b.available - a.available);
-      direction = outside.find(option => option.available >= Math.min(box.height, 240));
-      if (direction && direction.available < box.height) {
-        size("--flora-reference-max-height", direction.available);
-        box = picker.getBoundingClientRect();
-      }
-    }
-    direction ||= fits[0];
+    let direction = horizontal.find(option => option.available >= box.width)
+      || vertical.find(option => option.available >= box.height);
     if (!direction) {
       // Keep the greatest fraction of the measured panel when every side
       // needs to shrink. The list scrolls before the outer panel does.
@@ -245,7 +284,7 @@
       const minimum = { width: chrome(["Left", "Right"]), height: chrome(["Top", "Bottom"]) };
       direction = options.find(option => option.available > minimum[option.dimension]);
       if (direction) {
-        size(`--flora-reference-max-${direction.dimension}`, direction.available);
+        setReferencePickerLimit(picker, direction.dimension, direction.available);
         box = picker.getBoundingClientRect();
       }
     }
@@ -257,8 +296,9 @@
 
   function ensureReferencePicker(state) {
     if (state.referencePicker) return state.referencePicker;
+    const external = state.externalPicker;
     const picker = document.createElement("aside");
-    picker.id = `floraReferencePicker_${state.node.dataset.id}`;
+    picker.id = external?.id || `floraReferencePicker_${state.node.dataset.id}`;
     picker.className = "flora-reference-picker";
     picker.hidden = true;
     picker.setAttribute("aria-label", "选择参考素材");
@@ -309,7 +349,7 @@
       query: "",
       items: [],
       loading: false,
-      isPaged() { return !this.mention && !Number.isInteger(this.commerceSlot); },
+      isPaged() { return Boolean(external) || !this.mention && !Number.isInteger(this.commerceSlot); },
       scheduleLoad() {
         if (!this.isPaged()) { void this.load(); return; }
         if (this.loadFrame != null) root.cancelAnimationFrame(this.loadFrame);
@@ -322,6 +362,7 @@
       },
       anchor() { return this.mention?.anchor || this.commerceAnchor || state.addReference; },
       isAdded(item) {
+        if (external) return external.has(item);
         if (this.mention) return this.mention.editor.has(item);
         if (Number.isInteger(this.commerceSlot)) return false;
         return root.CanvasReferenceBridge.isAdded({
@@ -338,8 +379,8 @@
           if (!anchor?.isConnected || !viewport) return;
           this.picker.style.visibility = "hidden";
           this.picker.hidden = false;
-          if (this.mention && state.dialog?.open) {
-            state.dialog.append(this.picker);
+          if (external || state.dialog?.open) {
+            if (state.dialog?.open) state.dialog.append(this.picker);
             this.picker.setAttribute("popover", "manual");
             this.picker.showPopover();
           }
@@ -353,10 +394,13 @@
           root.addEventListener("resize", reposition, options);
           root.visualViewport?.addEventListener("resize", reposition, options);
           root.visualViewport?.addEventListener("scroll", reposition, options);
+          if (this.mention) document.addEventListener("scroll", event => {
+            if (!this.picker.contains(event.target)) reposition();
+          }, { ...options, capture: true, passive: true });
           document.addEventListener("keydown", navigate, { ...options, capture: true });
           if (root.ResizeObserver) {
             this.placementObserver = new root.ResizeObserver(reposition);
-            for (const target of [anchor, viewport, state.panel, this.picker]) this.placementObserver.observe(target);
+            for (const target of [anchor, viewport, state.panel, this.picker].filter(Boolean)) this.placementObserver.observe(target);
           }
         }
         if (this.isPaged()) {
@@ -369,6 +413,7 @@
         }
       },
       close() {
+        const wasOpen = !this.picker.hidden;
         const previous = this.mention?.previous;
         if (this.picker.hasAttribute("popover")) {
           this.picker.hidePopover();
@@ -411,9 +456,10 @@
           this.renderedTab = "";
           elements.grid.replaceChildren();
         }
-        elements.picker.classList.remove("is-prompt-mention");
+        elements.picker.classList.remove("is-prompt-mention", "is-height-constrained");
         elements.picker.removeAttribute("role");
         elements.commerceActions.hidden = true;
+        if (external && wasOpen) external.onClose?.();
       },
       schedulePosition() {
         if (this.picker.hidden || this.placementFrame != null) return;
@@ -429,13 +475,9 @@
         const anchor = this.anchor();
         const viewport = document.getElementById("infiniteCanvas");
         if (!anchor?.isConnected || !viewport) { this.close(); return; }
-        const box = this.mention?.caret?.getBoundingClientRect();
-        const rect = box?.height
-          ? { left: box.right, right: box.right + 1, top: box.top, bottom: box.bottom, width: 1, height: box.height }
-          : anchor.getBoundingClientRect();
-        const avoid = this.mention
-          ? [state.promptArea, state.sources.run].filter(Boolean).map(element => element.getBoundingClientRect()) : [];
-        const visible = placeReferencePicker(this.picker, rect, referencePickerBounds(viewport), avoid);
+        const visible = this.mention
+          ? placePromptMentionPicker(this.picker, external ? external.caret() : getPromptMentionCaret(this.mention), referencePickerBounds())
+          : placeReferencePicker(this.picker, anchor.getBoundingClientRect(), referencePickerBounds(viewport));
         this.picker.style.visibility = visible ? "" : "hidden";
         if (visible && this.isPaged() && this.visibleItems?.length) this.renderWindow();
       },
@@ -459,14 +501,14 @@
           elements.empty.textContent = "正在读取素材…";
         }
         try {
-          const canvasItems = (catalog = []) => bridge.list({ targetNodeId: state.node.dataset.id,
-            commerceImages: Number.isInteger(this.commerceSlot), promptMentions: Boolean(mention), catalog }).map(item => ({
+          const canvasItems = (catalog = []) => (external ? external.list(catalog) : bridge.list({ targetNodeId: state.node.dataset.id,
+            commerceImages: Number.isInteger(this.commerceSlot), promptMentions: Boolean(mention), catalog })).map(item => ({
               ...item,
               source: "canvas",
             }));
           if (tab === "canvas") {
             this.items = canvasItems();
-            if (mention && bridge.promptCatalog) {
+            if (mention && !external && bridge.promptCatalog) {
               this.render();
               const catalog = await (mention.catalog ||= bridge.promptCatalog(session?.signal));
               if (!current()) return;
@@ -497,12 +539,12 @@
             if (!current()) return;
             if (paged && this.assetCache?.items !== results) this.assetCache = { items: results, expires: Date.now() + 15000 };
             const seen = new Set();
-            this.items = results.flat().map(referencePickerAssetEntry).filter(item => {
+            this.items = results.flat().map(entry => referencePickerAssetEntry(entry, Boolean(external))).filter(item => {
               if (!item || seen.has(item.id)) return false;
               seen.add(item.id);
               return true;
             }).map(item => {
-              const compatibility = mention ? bridge.promptCompatibility({ targetNodeId: state.node.dataset.id, type: item.type }) : bridge.canAddAsset?.({
+              const compatibility = external ? { ok: true } : mention ? bridge.promptCompatibility({ targetNodeId: state.node.dataset.id, type: item.type }) : bridge.canAddAsset?.({
                 targetNodeId: state.node.dataset.id,
                 asset: item,
               }) || { ok: true };
@@ -512,7 +554,7 @@
                 reason: compatibility.ok ? "" : String(compatibility.message || "当前节点不支持此素材。"),
               };
             });
-            if (mention) this.items.unshift(...canvasItems().filter(item => item.added));
+            if (mention && !external) this.items.unshift(...canvasItems().filter(item => item.added));
           }
           this.loading = false;
           this.render({ reset: this.renderedTab !== tab });
@@ -536,9 +578,21 @@
         const query = this.query.trim().toLocaleLowerCase("zh-CN");
         const mention = this.mention;
         const type = this.kind;
-        const visible = this.items.filter(item => {
+        const groups = mention && !external && !Number.isInteger(this.commerceSlot) ? promptReferenceGroups(state.node, mention.editor.part) : {};
+        const connected = Object.values(groups).flatMap(slots => slots.flatMap((slot, index) => slot && slot.sourceNodeId ? [{
+          ...slot, id: `canvas:${slot.sourceNodeId}:${slot.sourcePort || "output"}`,
+          source: "canvas", compatible: true, added: true, referencePosition: slot.commerceSlot === undefined ? index + 1 : undefined,
+          url: slot.originalUrl || slot.url,
+        }] : []));
+        const attached = external ? external.connected() : connected;
+        const items = [...attached, ...this.items.filter(item => external
+          ? !attached.some(ref => ref.id === item.id || ref.assetId && ref.assetId === item.assetId)
+          : findPromptReferenceSlot(groups[item.type], item) < 0)];
+        const visible = items.filter(item => {
           if (type !== "all" && (item.type === "llm" ? "text" : item.type) !== type) return false;
-          if (query && !`${item.name} ${item.text || ""}`.toLocaleLowerCase("zh-CN").includes(query)) return false;
+          const label = item.referencePosition ? `${referencePickerKindLabel(item.type)}${item.referencePosition} ` : "";
+          if (query && !`${label}${item.name} ${item.text || ""}`.toLocaleLowerCase("zh-CN").includes(query)) return false;
+          if (external) return external.accept(item);
           if (mention) return ["image", "video", "audio", "text"].includes(item.type);
           return Number.isInteger(this.commerceSlot) ? item.type === "image" : item.compatible !== false;
         });
@@ -546,11 +600,19 @@
         this.visibleItems = visible;
         this.activeCard = -1;
         const addCard = item => {
+          if (item.heading) {
+            const heading = document.createElement("div");
+            heading.className = "flora-reference-picker-section";
+            heading.textContent = item.heading;
+            return heading;
+          }
           const card = document.createElement("button");
           card.type = "button";
           card.className = "flora-reference-picker-item";
           card.dataset.referenceId = item.id;
           card.dataset.referenceType = item.type === "llm" ? "text" : item.type;
+          if (external) card.dataset.agentMentionId = item.sourceNodeId || item.id;
+          if (item.referencePosition) card.dataset.referencePosition = String(item.referencePosition);
           card.disabled = false;
           if (mention && (!item.compatible || !(item.url || item.text))) {
             card.setAttribute("aria-disabled", "true");
@@ -614,12 +676,14 @@
           const copy = document.createElement("span");
           copy.className = "flora-reference-picker-copy";
           const name = document.createElement("strong");
-          name.textContent = item.name || referencePickerKindLabel(card.dataset.referenceType);
+          name.textContent = item.referencePosition ? `${referencePickerKindLabel(item.type)}${item.referencePosition} · ${item.name || "素材"}`
+            : item.name || referencePickerKindLabel(card.dataset.referenceType);
           const meta = document.createElement("small");
           meta.textContent = mention
             ? [referencePickerKindLabel(item.type), this.isAdded(item) ? "已引用" : "", card.title].filter(Boolean).join(" · ")
             : this.isAdded(item) ? "已添加" : referencePickerKindLabel(card.dataset.referenceType);
           if (meta.textContent === "已添加") meta.className = "flora-reference-added";
+          if (external && this.isAdded(item)) card.classList.add("is-selected");
           copy.append(name, meta);
           card.append(preview, copy);
           if (mention) card.addEventListener("pointerdown", event => event.preventDefault());
@@ -628,7 +692,15 @@
         };
         this.createCard = addCard;
         elements.grid.classList.toggle("is-windowed", this.isPaged());
-        if (mention) {
+        if (external) {
+          const current = visible.filter(item => item.added);
+          const other = visible.filter(item => !item.added);
+          this.visibleItems = [
+            ...(current.length ? [{ id: "heading:attached", heading: "已添加素材" }, ...current] : []),
+            ...(other.length ? [{ id: "heading:others", heading: this.tab === "canvas" ? "本画布其他素材" : "资产库" }, ...other] : []),
+          ];
+          this.renderWindow();
+        } else if (mention) {
           elements.grid.replaceChildren();
           const heading = label => {
             const title = document.createElement("div");
@@ -637,9 +709,10 @@
             elements.grid.append(title);
           };
           const connected = visible.filter(item => item.added);
-          heading("已连接素材");
-          if (!connected.length) heading("暂无匹配的已连接素材");
-          connected.forEach(item => elements.grid.append(addCard(item)));
+          if (connected.length) {
+            heading("已连接素材");
+            connected.forEach(item => elements.grid.append(addCard(item)));
+          }
           heading(this.tab === "canvas" ? "本画布素材" : "资产库");
           const other = visible.filter(item => !item.added);
           if (!other.length) heading("暂无匹配的素材");
@@ -647,8 +720,8 @@
         } else if (this.isPaged()) {
           this.renderWindow();
         } else elements.grid.replaceChildren(...visible.map(addCard));
-        elements.empty.hidden = Boolean(mention || visible.length);
-        if (!mention && !visible.length) {
+        elements.empty.hidden = Boolean((mention && !external) || visible.length);
+        if ((!mention || external) && !visible.length) {
           const unsupported = this.items.some(item => this.kind !== "all"
             && item.type === this.kind
             && item.compatible === false);
@@ -662,13 +735,13 @@
         const items = this.visibleItems || [];
         if (!items.length) { grid.replaceChildren(); return; }
         const width = grid.clientWidth || this.picker.clientWidth - 24;
-        const columns = root.matchMedia("(max-width: 600px)").matches ? 1 : Math.max(1, Math.floor((width + 8) / 158));
+        const columns = external || root.matchMedia("(max-width: 600px)").matches ? 1 : Math.max(1, Math.floor((width + 8) / 158));
         // 48px thumbnail + 12px padding + 2px border, plus the existing 8px gap.
-        const rowStep = 70;
+        const rowStep = external ? 50 : 70;
         const rows = Math.ceil(items.length / columns);
         const first = Math.min(Math.max(0, rows - 1), Math.max(0, Math.floor(grid.scrollTop / rowStep) - 1));
         const last = Math.min(rows, first + Math.ceil((grid.clientHeight || 330) / rowStep) + 3);
-        const cards = new Map([...grid.querySelectorAll(".flora-reference-picker-item")].map(card => [card.dataset.referenceId, card]));
+        const cards = new Map([...grid.querySelectorAll("[data-reference-id]")].map(card => [card.dataset.referenceId, card]));
         const children = [];
         const spacer = (side, count) => {
           const element = grid.querySelector(`[data-reference-spacer="${side}"]`) || document.createElement("div");
@@ -681,8 +754,10 @@
         if (first) children.push(spacer("start", first));
         for (const item of items.slice(first * columns, last * columns)) {
           const previous = cards.get(item.id);
-          const signature = JSON.stringify([item.type, item.name, item.url, item.previewUrl, item.needsHydration, this.isAdded(item)]);
+          const signature = JSON.stringify([item.type, item.name, item.url, item.previewUrl, item.needsHydration,
+            item.referencePosition, item.heading, this.isAdded(item)]);
           const card = previous?.referenceSignature === signature ? previous : this.createCard(item);
+          card.dataset.referenceId = item.id;
           card.referenceSignature = signature;
           children.push(card);
         }
@@ -700,6 +775,15 @@
         }
       },
       async add(item) {
+        if (external) {
+          try {
+            if (await external.choose(item) !== false) this.close();
+          } catch (error) {
+            elements.empty.hidden = false;
+            elements.empty.textContent = error.message || "素材添加失败。";
+          }
+          return;
+        }
         if (this.mention) {
           void this.insertMention(item);
           return;
@@ -754,7 +838,7 @@
           const bridge = root.CanvasReferenceBridge;
           await bridge.hydratePromptSource(targetNodeId, item.sourceNodeId);
           if (this.mention !== mention) return;
-          const reference = bridge.pinPromptMaterial({ targetNodeId, item });
+          const reference = item.referencePosition ? item : bridge.pinPromptMaterial({ targetNodeId, item });
           mention.editor.insert(mention.range, reference);
           this.close();
         } catch (error) {
@@ -765,13 +849,17 @@
       },
     };
     const close = () => state.referencePicker.close();
+    const dismiss = () => {
+      const mention = state.referencePicker.mention;
+      close();
+      mention?.editor.restoreSelection(mention.restoreRange);
+    };
     const navigate = event => {
       const picker = state.referencePicker;
       if (!picker.mention || event.isComposing) return;
       if (event.key === "Escape") {
         event.preventDefault(); event.stopPropagation();
-        picker.mention.editor.element.focus({ preventScroll: true });
-        picker.close();
+        dismiss();
       } else if (event.key === "ArrowDown" || event.key === "ArrowUp" || (event.key === "Enter" && picker.activeCard >= 0)) {
         const buttons = [...elements.grid.querySelectorAll(".flora-reference-picker-item:not([aria-disabled])")];
         if (!buttons.length) return;
@@ -784,7 +872,7 @@
         buttons[picker.activeCard].scrollIntoView({ block: "nearest", inline: "nearest" });
       }
     };
-    elements.close.addEventListener("click", close);
+    elements.close.addEventListener("click", dismiss);
     elements.commerceActions.addEventListener("click", event => {
       const slot = state.referencePicker.commerceSlot;
       if (!Number.isInteger(slot)) return;
@@ -794,6 +882,7 @@
       close();
     });
     elements.upload.addEventListener("click", () => {
+      if (external) { external.upload(); return; }
       const slot = state.referencePicker.commerceSlot;
       if (Number.isInteger(slot)) {
         state.node.querySelector(`.canvas-h3-commerce-slot[data-slot="${slot}"] input[type=file]`)?.click();
@@ -830,6 +919,8 @@
         elements.picker.hidden
         || elements.picker.contains(event.target)
         || state.addReference?.contains?.(event.target)
+        || external?.anchor.contains(event.target)
+        || (state.referencePicker.mention && state.referencesView?.contains(event.target))
         || state.referencePicker.mention?.anchor?.closest?.(".flora-prompt-mention-trigger")?.contains(event.target)
         || state.referencePicker.commerceAnchor?.contains(event.target)
         || (event.button === 1 && event.target.closest?.("#infiniteCanvas"))
@@ -837,6 +928,7 @@
       close();
     };
     const refresh = event => {
+      if (external) return;
       if (event.detail?.nodeId === state.node.dataset.id && !elements.picker.hidden) state.referencePicker.load();
     };
     const refreshCanvas = () => {
@@ -858,6 +950,39 @@
       elements.picker.remove();
     });
     return state.referencePicker;
+  }
+
+  function createAgentReferencePicker(options) {
+    const picker = ensureReferencePicker({ externalPicker: options, panel: options.anchor.closest(".canvas-agent-panel"), cleanups: [] });
+    return {
+      open({ query = "", atCaret = true } = {}) {
+        const newlyOpened = picker.picker.hidden;
+        const needsQuery = picker.query !== query;
+        if (newlyOpened) {
+          picker.picker.classList.add("is-prompt-mention", "is-agent-reference-picker");
+          picker.picker.setAttribute("role", "dialog");
+          picker.title.textContent = atCaret ? "引用素材" : "添加素材";
+          picker.tabs[1].textContent = "资产库";
+          for (const button of picker.kinds) button.hidden = false;
+        }
+        picker.mention = { anchor: options.anchor, editor: { restoreSelection: options.restoreSelection } };
+        if (needsQuery) {
+          picker.query = query;
+          picker.search.value = query;
+        }
+        if (newlyOpened) picker.open();
+        else {
+          if (needsQuery) picker.render({ reset: true });
+          picker.schedulePosition();
+        }
+      },
+      close: () => picker.close(),
+      refresh: () => { if (!picker.picker.hidden) picker.render(); },
+      reload: () => { if (!picker.picker.hidden) picker.scheduleLoad(); },
+      reposition: () => picker.schedulePosition(),
+      contains: target => picker.picker.contains(target),
+      isOpen: () => !picker.picker.hidden,
+    };
   }
 
   function addReferenceControl(state) {
@@ -908,6 +1033,69 @@
     state.cleanups.push(() => input.removeEventListener("change", upload));
   }
 
+  function findPromptClipboardReferences(text) {
+    const pattern = /(?:(?<![\p{Script=Latin}_/@])@?(图片|图|视频|音频|文本)[ \t\u00a0\u3000]*([1-9]\d*|[零〇一二两三四五六七八九十百千万亿]+(?![零〇一二两三四五六七八九十百千万亿]))(?![张幅共些]|方面)|(?<![\p{Script=Latin}\p{Nd}_/@])@?(image|video|audio|text)[ \t\u00a0\u3000]+([1-9]\d*))(?![\p{Script=Latin}\p{Nd}_]|\.[a-z\d])/giu;
+    return [...text.matchAll(pattern)].flatMap(match => {
+      const type = ({ 图: "image", 图片: "image", 视频: "video", 音频: "audio", 文本: "text" })[match[1]] || match[3].toLowerCase();
+      const numeral = (match[2] || match[4]).replace(/两/g, "二");
+      const digits = "一二三四五六七八九";
+      const han = /^(?:([一二三四五六七八九])?十([一二三四五六七八九])?|([一二三四五六七八九]))$/.exec(numeral);
+      const digit = value => value ? digits.indexOf(value) + 1 : 0;
+      const position = han ? (han[3] ? digit(han[3]) : (digit(han[1]) || 1) * 10 + digit(han[2])) : Number(numeral);
+      return Number.isSafeInteger(position) ? [{ type, text: match[0], offset: match.index, position }] : [];
+    });
+  }
+
+  function exportPromptClipboardText(text) {
+    return text.replace(/@(图(?:片)?|视频|音频|文本)([1-9]\d*)(?![\p{Script=Latin}\p{Nd}_])/gu,
+      (_token, label, position) => `${label === "图片" ? "图" : label}${position}`);
+  }
+
+  function formatPromptReferenceLabel(type, position) {
+    return `@${referencePickerKindLabel(type)}${position}`;
+  }
+
+  function promptReferenceGroups(node, part = "") {
+    return Object.fromEntries(REFERENCE_TYPES.map(({ key }) => [key, root.getCanvasPromptReferenceSlots(node, key, part)]));
+  }
+
+  function findPromptReferenceSlot(slots, item) {
+    if (!slots?.length) return -1;
+    if (item.type === "image") return root.getCanvasImageReferenceSlotIndex(slots, item);
+    return slots.findIndex(slot => slot.sourceNodeId === item.sourceNodeId
+      && (slot.sourcePort || "output") === (item.sourcePort || "output") && (!item.url || slot.url === item.url));
+  }
+
+  function setPromptReferencePreview(container, type, item) {
+    const url = type === "image" ? item?.previewUrl || item?.url : type === "video" || type === "audio"
+      ? item?.previewUrl || item?.posterUrl || item?.thumbnailUrl : "";
+    const valid = /^(?:\/[^/]|https?:\/\/|data:image\/|blob:)/i.test(url || "");
+    if (valid || type === "image") {
+      const image = container.querySelector("img") || document.createElement("img");
+      image.alt = "";
+      image.draggable = false;
+      if (valid && image.getAttribute("src") !== url) image.src = url;
+      if (!valid) image.removeAttribute("src");
+      if (!image.parentNode) container.replaceChildren(image);
+    } else {
+      container.textContent = ({ audio: "♪", video: "▶", text: "T" })[type] || "";
+    }
+    container.setAttribute("aria-hidden", "true");
+  }
+
+  function createPromptReferenceChip(type, label, preview, renderPreview = setPromptReferencePreview) {
+    const chip = document.createElement("span");
+    chip.className = "flora-prompt-mention-chip";
+    const thumbnail = document.createElement("span");
+    thumbnail.className = "flora-prompt-mention-icon";
+    renderPreview(thumbnail, type, preview);
+    const text = document.createElement("span");
+    text.className = "flora-prompt-mention-label";
+    text.textContent = label;
+    chip.append(thumbnail, text);
+    return chip;
+  }
+
   function createPromptMentionEditor(state, source, part = "") {
     const editor = document.createElement("div");
     editor.className = "flora-prompt-mention-editor";
@@ -930,6 +1118,13 @@
       button.setAttribute("aria-label", `引用素材 ${part.toUpperCase()}`);
       source.parentElement.append(button);
     } else state.settings.insertBefore(button, state.visualPresetHost);
+    const copyButton = document.createElement("button");
+    copyButton.className = "flora-prompt-copy";
+    copyButton.type = "button";
+    copyButton.title = "复制提示词";
+    copyButton.setAttribute("aria-label", "复制提示词");
+    copyButton.innerHTML = '<i data-lucide="copy" aria-hidden="true"></i>';
+    if (!part && !state.node.dataset.photoFidelity) button.before(copyButton);
     const warning = document.createElement("small");
     warning.className = "flora-prompt-mention-warning";
     warning.setAttribute("role", "status");
@@ -939,6 +1134,7 @@
     const options = { signal: listeners.signal };
     const tokens = () => [...editor.querySelectorAll(".flora-prompt-mention-chip")];
     let lastText, lastMentions, lastDraft, lastPreviews, savedRange, composing = false;
+    let copyMenu;
     const reference = chip => JSON.parse(chip.dataset.image);
     const followsImageOutput = item => item.type === "image" && item.pendingOutput === true
       && item.requiresConnection === true && !item.url;
@@ -954,36 +1150,46 @@
       }
     };
     const showUnbound = (text, mentions, referenceMessage) => {
-      const unbound = root.findUnboundCanvasPromptMentions?.(text, mentions) || [];
-      const message = referenceMessage || (unbound.length ? `${[...new Set(unbound.map(match => match[0]))].join("、")} 未绑定素材` : "");
+      const positioned = mentions.filter(item => item.referencePosition);
+      const clipboardRefs = state.node.dataset.photoFidelity ? [] : findPromptClipboardReferences(text);
+      const groups = positioned.length || clipboardRefs.length ? promptReferenceGroups(state.node, part) : {};
+      const slotFor = item => groups[item.type]?.[(item.referencePosition || item.position) - 1];
+      const bound = new Set(mentions.map(item => item.offset));
+      const missing = clipboardRefs.filter(item => !bound.has(item.offset) && !slotFor(item));
+      const unsupported = missing.filter(item => !root.CanvasReferenceBridge.promptCompatibility({
+        targetNodeId: state.node.dataset.id, type: item.type,
+      }).ok);
+      const missingOffsets = new Set(missing.map(item => item.offset));
+      const unbound = (root.findUnboundCanvasPromptMentions?.(text, mentions) || []).filter(match => !missingOffsets.has(match.index));
+      const invalid = [...new Set(positioned.filter(item => !slotFor(item)).map(item => item.label))];
+      const moved = [...new Set(positioned.filter(item => slotFor(item) && slotFor(item).key !== item.key).map(item => item.label))];
+      const missingLabels = [...new Set(missing.filter(item => !unsupported.includes(item)).map(item => item.text))];
+      const message = [referenceMessage, invalid.length && `${invalid.join("、")} 的素材位置已失效，请重新引用。`,
+        moved.length && `${moved.join("、")} 已随素材区位置更新。`,
+        missingLabels.length && `${missingLabels.join("、")} 缺少对应素材。`,
+        unsupported.length && `当前节点或模式不支持 ${[...new Set(unsupported.map(item => item.text))].join("、")} 所对应的素材类型。`,
+        unbound.length && `${[...new Set(unbound.map(match => match[0]))].join("、")} 未绑定素材`].filter(Boolean).join(" ");
       warning.hidden = !message;
       warning.textContent = message;
     };
+    const syncPositionedPreviews = (mentions, chips) => {
+      if (!mentions.some(item => item.referencePosition)) return;
+      const groups = promptReferenceGroups(state.node, part);
+      mentions.forEach((item, index) => {
+        if (!item.referencePosition) return;
+        const chip = chips[index];
+        const slot = groups[item.type]?.[item.referencePosition - 1];
+        chip.classList.toggle("is-invalid-reference", !slot);
+        chip.title = slot?.name || `${item.label} 的素材位置已失效`;
+        setPromptReferencePreview(chip.querySelector(".flora-prompt-mention-icon"), item.type, slot);
+      });
+    };
     const createChip = (image, label, preview = image) => {
-      const chip = document.createElement("span");
-      chip.className = "flora-prompt-mention-chip";
+      const chip = createPromptReferenceChip(image.type, label, preview);
       chip.contentEditable = "false";
       chip.dataset.image = JSON.stringify(image);
       chip.dataset.mentionLabel = label;
       chip.title = preview?.name || (preview ? referencePickerKindLabel(image.type) : `${label} 未绑定素材`);
-      const thumbnail = document.createElement("span");
-      thumbnail.className = "flora-prompt-mention-icon";
-      if (image.type === "image") {
-        if (preview) {
-          const img = document.createElement("img");
-          if (/^(?:\/[^/]|https?:\/\/|data:image\/|blob:)/i.test(preview.url)) img.src = preview.url;
-          img.alt = "";
-          img.draggable = false;
-          thumbnail.append(img);
-        }
-      } else {
-        thumbnail.textContent = ({ audio: "♪", video: "▶", text: "T" })[image.type] || "";
-        thumbnail.setAttribute("aria-hidden", "true");
-      }
-      const text = document.createElement("span");
-      text.className = "flora-prompt-mention-label";
-      text.textContent = label;
-      chip.append(thumbnail, text);
       return chip;
     };
     const selectionRange = () => {
@@ -998,6 +1204,25 @@
       return range;
     };
     const clean = text => text.replace(/\u200b/g, "").replace(/\u00a0/g, " ");
+    const walkPrompt = (container, onText, onChip) => {
+      const walk = node => {
+        if (node.nodeType === Node.TEXT_NODE) { onText(clean(node.data)); return; }
+        if (node.nodeName === "BR") {
+          // Chromium inserts a placeholder BR for the final empty text line.
+          if (node.nextSibling || node.parentNode === container && node.previousSibling?.nodeName !== "BR") onText("\n");
+          return;
+        }
+        if (node.classList?.contains("flora-prompt-mention-chip")) { onChip(node); return; }
+        if ((node.nodeName === "DIV" || node.nodeName === "P") && node !== container && node.previousSibling) onText("\n");
+        node.childNodes.forEach(walk);
+      };
+      walk(container);
+    };
+    const serializeClipboard = container => {
+      let text = "";
+      walkPrompt(container, value => { text += value; }, chip => { text += exportPromptClipboardText(chipLabel(chip)); });
+      return text;
+    };
     const syncFromSource = () => {
       const mentions = root.readCanvasPromptMentions(state.node, source.value, part);
       const mentionsValue = mentions.length ? JSON.stringify(mentions) : "";
@@ -1005,6 +1230,8 @@
       const photoState = !part && root.getCanvasPhotoPromptReferenceState?.(state.node, mentions);
       const previews = photoState ? JSON.stringify([photoState.message, photoState.mentions]) : "";
       if (source.value === lastText && mentionsValue === lastMentions && draft === lastDraft && previews === lastPreviews) {
+        syncPositionedPreviews(mentions, tokens());
+        showUnbound(lastText, mentions, photoState?.message);
         if (!part && !photoState && mentions.some(followsImageOutput)) {
           const chips = tokens();
           mentions.forEach((item, index) => {
@@ -1029,6 +1256,7 @@
       }
       fragment.append(lastText.slice(offset));
       editor.replaceChildren(fragment);
+      syncPositionedPreviews(mentions, tokens());
       savedRange = null;
       showUnbound(lastText, mentions, photoState?.message);
     };
@@ -1052,33 +1280,24 @@
       for (const item of numbered) {
         if (visible.has(`${item.type}:${identity(item)}`)) numberFor(item);
       }
-      const walk = node => {
-        if (node.nodeType === Node.TEXT_NODE) { value += clean(node.data); return; }
-        if (node.nodeName === "BR") {
-          // Chromium inserts a placeholder BR for the final empty text line.
-          if (node.nextSibling || node.parentNode === editor && node.previousSibling?.nodeName !== "BR") value += "\n";
-          return;
-        }
-        if (node.classList?.contains("flora-prompt-mention-chip")) {
-          const image = reference(node);
-          const previousLabel = chipLabel(node);
-          const prefix = image.type === "image" && !previousLabel.startsWith("@图片") ? "图" : referencePickerKindLabel(image.type);
-          const label = locked ? previousLabel : `@${prefix}${part ? image.commerceSlot + 1 : numberFor(image)}`;
-          mentions.push({ ...image, label, offset: value.length });
-          const caption = node.querySelector(".flora-prompt-mention-label");
-          if (caption.textContent !== label) caption.firstChild.nodeValue = label;
-          value += label;
-          return;
-        }
-        if ((node.nodeName === "DIV" || node.nodeName === "P") && node !== editor && node.previousSibling) value += "\n";
-        node.childNodes.forEach(walk);
-      };
-      walk(editor);
+      walkPrompt(editor, text => { value += text; }, node => {
+        const image = reference(node);
+        const previousLabel = chipLabel(node);
+        const prefix = image.type === "image" && !previousLabel.startsWith("@图片") ? "图" : referencePickerKindLabel(image.type);
+        const preserve = image.referencePosition || root.usesCanvasImageReferencePositions(state.node) && image.type === "image"
+          || previous.some(entry => entry.type === image.type && entry.label === previousLabel && identity(entry) === identity(image));
+        const label = locked || preserve ? previousLabel : `@${prefix}${part ? image.commerceSlot + 1 : numberFor(image)}`;
+        mentions.push({ ...image, label, offset: value.length });
+        const caption = node.querySelector(".flora-prompt-mention-label");
+        if (caption.textContent !== label) caption.firstChild.nodeValue = label;
+        value += label;
+      });
       lastText = value;
       lastMentions = mentions.length ? JSON.stringify(mentions) : "";
       root.setCanvasPromptMentions(state.node, mentions, part);
       source.value = value;
       showUnbound(value, mentions, !part && root.getCanvasPhotoPromptReferenceState?.(state.node, mentions)?.message);
+      syncPositionedPreviews(mentions, tokens());
       // The native draft must be current before connection updates refresh the composer.
       source.dispatchEvent(new Event("input", { bubbles: true }));
       if (!locked) {
@@ -1092,14 +1311,58 @@
     const chipLabel = chip => chip.dataset.mentionLabel || chip.textContent;
     const controller = {
       element: editor,
+      part,
       has: item => tokens().some(chip => {
         const image = reference(chip);
+        if (image.referencePosition) return image.type === item.type && image.referencePosition === item.referencePosition;
         return item.source === "asset" ? image.assetId === item.assetId
           : image.sourceNodeId === item.sourceNodeId && (image.sourcePort || "output") === (item.sourcePort || "output")
             && image.url === item.url;
       }),
       insert(range, image) {
         if (!range || !editor.contains(range.commonAncestorContainer)) throw new Error("光标位置已变更，请重新打开素材面板。");
+        const positioned = !part && image.type === "image" && root.usesCanvasImageReferencePositions(state.node);
+        const bridge = root.CanvasReferenceBridge;
+        const targetNodeId = state.node.dataset.id;
+        let added = false;
+        let number = image.referencePosition || 1;
+        if (positioned && !image.referencePosition) {
+          let slots = root.getCanvasImageReferenceSlots(state.node);
+          let index = root.getCanvasImageReferenceSlotIndex(slots, image);
+          if (index < 0 && !bridge.isAdded({ targetNodeId, sourceNodeId: image.sourceNodeId, sourcePort: image.sourcePort })) {
+            bridge.add({ targetNodeId, sourceNodeId: image.sourceNodeId, sourcePort: image.sourcePort });
+            added = true;
+            slots = root.getCanvasImageReferenceSlots(state.node);
+            index = root.getCanvasImageReferenceSlotIndex(slots, image);
+          }
+          if (index >= 0) {
+            const slot = slots[index];
+            number = index + 1;
+            image = { ...slot, url: slot.originalUrl || slot.url, referencePosition: number };
+          } else {
+            const entries = tokens().map(chip => ({ ...reference(chip), label: chipLabel(chip) })).filter(item => item.type === "image");
+            const prior = entries.find(item => !item.referencePosition && item.url === image.url && item.sourceNodeId === image.sourceNodeId);
+            number = prior ? Number(prior.label.match(/\d+$/)[0]) : entries.reduce((slot, item) => Math.max(slot, Number(item.label.match(/\d+$/)[0]) + 1), 1);
+          }
+        } else if (!part && !image.referencePosition && !image.resultId
+          && !state.node.dataset.photoFidelity && !state.node.dataset.productionOwner) {
+          let slots = root.getCanvasPromptReferenceSlots(state.node, image.type);
+          let index = findPromptReferenceSlot(slots, image);
+          if (index < 0 && image.type === "image" && state.node.dataset.floraKind === "video-api" && slots.length) {
+            throw new Error("当前视频接口只提交首帧，请先替换首帧素材。");
+          }
+          if (index < 0 && !bridge.isAdded({ targetNodeId, sourceNodeId: image.sourceNodeId, sourcePort: image.sourcePort })) {
+            bridge.add({ targetNodeId, sourceNodeId: image.sourceNodeId, sourcePort: image.sourcePort });
+            added = true;
+            slots = root.getCanvasPromptReferenceSlots(state.node, image.type);
+            index = findPromptReferenceSlot(slots, image);
+          }
+          if (index >= 0) {
+            const slot = slots[index];
+            number = index + 1;
+            image = { ...slot, url: slot.originalUrl || slot.url, referencePosition: number };
+          }
+        }
         editor.focus({ preventScroll: true });
         const selection = root.getSelection();
         selection.removeAllRanges();
@@ -1108,14 +1371,15 @@
           targetNodeId: state.node.dataset.id, sourceNodeId: image.sourceNodeId, sourcePort: image.sourcePort,
         });
         const existing = [...tokens().map(reference), ...root.getCanvasOtherAudioMentions(state.node)];
-        const ownsConnection = part ? image.ownsConnection : existing.some(bound => {
+        const ownsConnection = part ? image.ownsConnection : added || (!image.referencePosition && (existing.some(bound => {
           return bound.ownsConnection && bound.sourceNodeId === image.sourceNodeId && bound.sourcePort === image.sourcePort;
-        }) || !connected;
+        }) || !connected));
         const chip = createChip({ ...image, ...(!part ? { requiresConnection: true } : {}), ...(ownsConnection ? { ownsConnection: true } : {}) },
-          state.node.dataset.photoFidelity && image.type === "image" ? "@图1" : `@${referencePickerKindLabel(image.type)}1`);
+          state.node.dataset.photoFidelity && image.type === "image" ? "@图1" : `@${referencePickerKindLabel(image.type)}${number}`);
         chip.dataset.insertion = root.createId();
         // One native edit transaction preserves the editor's undo/redo history.
         if (!document.execCommand("insertHTML", false, chip.outerHTML + "&#8203;")) {
+          if (added) bridge.remove({ targetNodeId, sourceNodeId: image.sourceNodeId, sourcePort: image.sourcePort });
           throw new Error("无法在当前光标位置插入素材。");
         }
         const inserted = editor.querySelector(`[data-insertion="${chip.dataset.insertion}"]`);
@@ -1132,6 +1396,14 @@
           savedRange = after.cloneRange();
         }
       },
+      restoreSelection(range) {
+        editor.focus({ preventScroll: true });
+        if (!editor.contains(range.commonAncestorContainer)) return;
+        const selection = root.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+        savedRange = range.cloneRange();
+      },
       sync: syncFromSource,
       dispose() {
         listeners.abort();
@@ -1139,13 +1411,25 @@
         editor.remove();
         warning.remove();
         button.remove();
+        copyButton.remove();
+        copyMenu?.remove();
         if (!part) state.mentionButton = null;
       },
     };
-    const open = (anchor, range, caret = null) => {
+    const open = (anchor, range, restoreRange = range) => {
       const picker = ensureReferencePicker(state);
       picker.close();
-      picker.mention = { anchor, range, caret, editor: controller, previous: { tab: picker.tab, kind: picker.kind, query: picker.query } };
+      const caret = restoreRange.cloneRange();
+      caret.collapse(false);
+      if (anchor === button) {
+        const box = caret.getBoundingClientRect();
+        const view = editor.getBoundingClientRect();
+        if (box.height && view.height && editor.offsetHeight) {
+          const clipped = box.top < view.top ? box.top - view.top : Math.max(0, box.bottom - view.bottom);
+          if (clipped) editor.scrollTop += clipped * editor.offsetHeight / view.height;
+        }
+      }
+      picker.mention = { anchor, range, restoreRange, caret, editor: controller, previous: { tab: picker.tab, kind: picker.kind, query: picker.query } };
       picker.picker.classList.add("is-prompt-mention");
       picker.picker.setAttribute("role", "dialog");
       picker.title.textContent = "引用素材";
@@ -1191,14 +1475,97 @@
     }, options);
     editor.addEventListener("focusout", () => { savedRange = selectionRange() || savedRange; }, options);
     editor.addEventListener("paste", event => {
+      if (!event.clipboardData) return;
       event.preventDefault();
-      document.execCommand("insertText", false, event.clipboardData.getData("text/plain"));
+      const text = event.clipboardData.getData("text/plain").replace(/\r\n?/g, "\n");
+      if (!text) return;
+      const groups = promptReferenceGroups(state.node, part);
+      const matches = findPromptClipboardReferences(text).filter(item => groups[item.type]?.[item.position - 1]);
+      if (state.referencePicker?.mention?.editor === controller) state.referencePicker.close();
+      if (!matches.length) { document.execCommand("insertText", false, text); return; }
+      const fragment = document.createElement("div");
+      const appendText = value => value.split("\n").forEach((line, index) => {
+        if (index) fragment.append(document.createElement("br"));
+        fragment.append(line);
+      });
+      let offset = 0;
+      for (const match of matches) {
+        const slot = groups[match.type][match.position - 1];
+        appendText(text.slice(offset, match.offset));
+        fragment.append(createChip({ ...slot, url: slot.originalUrl || slot.url,
+          ...(part ? {} : { referencePosition: match.position, requiresConnection: true }) },
+          formatPromptReferenceLabel(match.type, match.position)), "\u200b");
+        offset = match.offset + match.text.length;
+      }
+      appendText(text.slice(offset));
+      if (text.endsWith("\n")) fragment.append("\u200b");
+      if (!document.execCommand("insertHTML", false, fragment.innerHTML)) document.execCommand("insertText", false, text);
+    }, options);
+    const handleCopy = event => {
+      const range = selectionRange();
+      if (!range || range.collapsed || !event.clipboardData) return;
+      event.preventDefault();
+      event.clipboardData.setData("text/plain", serializeClipboard(range.cloneContents()));
+      if (event.type === "cut") document.execCommand("delete");
+    };
+    editor.addEventListener("copy", handleCopy, options);
+    editor.addEventListener("cut", handleCopy, options);
+    const writeClipboard = async range => {
+      const text = serializeClipboard(range ? range.cloneContents() : editor);
+      if (!text) return;
+      try {
+        if (root.navigator.clipboard?.writeText) await root.navigator.clipboard.writeText(text);
+        else {
+          const previous = selectionRange() || savedRange || atEnd();
+          const all = document.createRange();
+          all.selectNodeContents(editor);
+          controller.restoreSelection(range || all);
+          const copied = document.execCommand("copy");
+          controller.restoreSelection(previous);
+          if (!copied) throw new Error("无法写入剪贴板");
+        }
+        root.setCanvasStatus?.("已复制提示词。");
+      } catch {
+        root.setCanvasStatus?.("复制失败，请选中提示词后复制。");
+      }
+    };
+    copyButton.addEventListener("pointerdown", event => event.preventDefault(), options);
+    copyButton.addEventListener("click", event => {
+      event.stopPropagation();
+      void writeClipboard();
+    }, options);
+    editor.addEventListener("contextmenu", event => {
+      event.stopPropagation();
+      const range = selectionRange();
+      if (!range || range.collapsed) return;
+      event.preventDefault();
+      if (state.referencePicker?.mention?.editor === controller) state.referencePicker.close();
+      copyMenu?.remove();
+      copyMenu = document.createElement("div");
+      copyMenu.className = "flora-reference-picker flora-prompt-copy-menu";
+      copyMenu.setAttribute("popover", "auto");
+      const action = document.createElement("button");
+      action.type = "button";
+      action.className = "flora-reference-picker-upload";
+      action.textContent = "复制";
+      copyMenu.append(action);
+      (state.dialog?.open ? state.dialog : document.body).append(copyMenu);
+      copyMenu.style.visibility = "hidden";
+      copyMenu.showPopover();
+      const box = copyMenu.getBoundingClientRect();
+      const bounds = referencePickerBounds();
+      copyMenu.style.left = `${Math.max(bounds.left, Math.min(event.clientX, bounds.right - box.width))}px`;
+      copyMenu.style.top = `${Math.max(bounds.top, Math.min(event.clientY, bounds.bottom - box.height))}px`;
+      copyMenu.style.visibility = "";
+      action.addEventListener("pointerdown", down => down.preventDefault());
+      action.addEventListener("click", () => {
+        copyMenu.hidePopover();
+        controller.restoreSelection(range);
+        void writeClipboard(range);
+      }, { once: true });
     }, options);
     editor.addEventListener("drop", event => event.preventDefault(), options);
     source.addEventListener("input", syncFromSource, options);
-    editor.addEventListener("scroll", () => {
-      if (state.referencePicker?.mention?.caret) state.referencePicker.schedulePosition();
-    }, options);
     button.addEventListener("pointerdown", event => { event.preventDefault(); }, options);
     button.addEventListener("click", event => {
       event.stopPropagation();
@@ -1611,6 +1978,7 @@
     }
     if (signature !== state.referenceSignature) {
       state.referenceSignature = signature;
+      if (state.referencePicker?.mention && !state.referencePicker.picker.hidden) state.referencePicker.render();
       state.referencesView.replaceChildren();
       const grouped = new Map(REFERENCE_TYPES.map(type => [type.key, []]));
       items.forEach(item => grouped.get(item.referenceType).push(item));
@@ -1900,7 +2268,7 @@
 
   function collapsePanel(state, restoreFocus = true) {
     if (!state.expanded) return;
-    if (state.referencePicker?.mention) state.referencePicker.close();
+    state.referencePicker?.close();
     root.FloraGeneratorParameters?.close?.(state.node);
     state.modelPicker?.close?.();
     state.expanded = false;
@@ -1914,6 +2282,7 @@
 
   function expandPanel(state) {
     if (state.expanded || !state.node.isConnected) return;
+    state.referencePicker?.close();
     root.FloraGeneratorParameters?.close?.(state.node);
     state.modelPicker?.close?.();
     if (!state.dialog) {
@@ -2352,5 +2721,7 @@
     releaseGlobalListeners();
   }
 
-  root.FloraGeneratorComposer = Object.freeze({ mount, sync, syncViewport, unmount, mountEnginePicker, unmountEnginePickers });
+  root.FloraGeneratorComposer = Object.freeze({ mount, sync, syncViewport, unmount, mountEnginePicker, unmountEnginePickers,
+    findPromptClipboardReferences, exportPromptClipboardText, formatPromptReferenceLabel, setPromptReferencePreview, createPromptReferenceChip,
+    createAgentReferencePicker });
 })(typeof window !== "undefined" ? window : globalThis);

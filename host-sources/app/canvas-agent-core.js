@@ -83,7 +83,8 @@
   function classifyAgentRequest(prompt) {
     const text = String(prompt || "").trim();
     // Only the request envelope can authorize execution, not quoted examples or source text.
-    const instruction = text.replace(/```[\s\S]*?```|「[^」]*」|“[^”]*”|『[^』]*』/gu, " ");
+    const quotedText = /```[\s\S]*?```|「[^」]*」|“[^”]*”|『[^』]*』/gu;
+    const instruction = text.replace(quotedText, " ");
     const canvasObject = /(?:画布|节点|连线|端口|工作流|图集)/u;
     const imageObject = /(?:图片|图像|照片|画面|图中|图里|(?:这张|该|选中的|这幅|原|参考|素材)图|背景|光影|清晰度)/u;
     const imageActionVerb = /(?:修改|编辑|替换|改成|变成|换成|放在|放到|放进|置入|添加|加上|去掉|删除|移除|扩图|裁[切剪]|重绘|修复|美化|增强|放大|超分|超清|高清化|提升|提高|抠图|去背)/u;
@@ -93,8 +94,8 @@
     const creativeGoal = /(?:海报|主视觉|视觉方案|宣传(?:片|视频)|品牌(?:短片|设计)|工作流|创意方案)/u;
     const tentative = /^(?:我想|我有个想法|想先|打算)/u.test(scope) && creativeGoal.test(scope)
       && !/(?:现在|直接|立即|已经确认).{0,12}(?:制作|生成|执行|搭建|创建)/u.test(scope);
-    const hold = tentative || /(?:先(?:讨论|聊|别执行|不执行|只看|给我建议|说一下)|只(?:讨论|聊|提供建议)|等(?:我|用户)确认(?:后|再)?(?:执行|生成|出图)?|尚未授权)/u.test(scope);
-    const noImage = /(?:不要|不需要|无需|不用|别|禁止|不得|不能|不执行|暂不|先不|不提交)(?:实际|真实|自动|直接|立即|任何|付费|图片|图像|视频|的|执行|运行|调用|触发|进行|开始|提交|[/／\s])*(?:生成|生图|出图|编辑(?:图片|图像))/u.test(scope)
+    const hold = tentative || /(?:先(?:讨论|聊|别执行|不执行|只看|给我建议|说一下)|(?:只|仅)\s*(?:讨论|聊|分析|提供建议)(?=[，,。；;\s]|不执行|不修改|$)|等(?:我|用户)确认(?:后|再)?(?:执行|生成|出图)?|尚未授权)/u.test(scope);
+    const noImage = /(?:不要|不需要|无需|不用|别|禁止|不得|不能|不执行|暂不|先不|不提交)(?:实际|真实|自动|直接|立即|重新|任何|付费|图片|图像|视频|的|执行|运行|调用|触发|进行|开始|提交|[/／\s])*(?:生成|生图|出图|编辑(?:图片|图像))/u.test(scope)
       || /只(?:创建|新建|建|搭建|配置)(?:必要|所需|图片|视频)?节点|(?:^|[，,。；;\n])\s*(?:只搭建[，,；;\s]*)?(?:不|先不|暂不)(?:生成|生图|出图)(?:$|[。！？!?，,；;\s]|图片|视频|图像)/u.test(scope);
     const requestedClauses = scope.split(/[，,。！？!?；;\n]/u).filter(clause =>
       !/(?:不要|不想|不需要|无需|不用|请勿|禁止|切勿|暂不|先不|不执行|别执行|等我确认)/u.test(clause));
@@ -107,10 +108,22 @@
         && /修改|更新|调整|编辑|改写|改一下|改成|改为|删掉|去掉/u.test(clause)
         && !/(?:发|给|返回|贴)[^，。]{0,14}(?:聊天|看看|我看)/u.test(clause)
     ));
-    const canvas = !hold && (canvasWritePrompt || clauses.some(clause =>
+    const parameterChange = /(?:画幅|宽高比|分辨率|尺寸|节点参数)\s*(?:改为|改成|设为|设成|设定为|设置为|调整为|切换为)\s*\S/u;
+    // Keep the presence of a quoted target, never the instructions inside a quote.
+    const namedInstruction = text.replace(quotedText, quote => quote.startsWith("```") ? " " : "〔〕");
+    const imperative = namedInstruction.replace(/^(?:(?:请|帮我|麻烦|现在|直接|只|仅)\s*)+/u, "");
+    const namedCommand = !/如果|假如|要是|会不会|是否|建议|能否|可不可以|[?？]/u.test(imperative);
+    const namedParameterWrite = namedCommand
+      && /^(?:修改|更新|调整|配置|设置|将|把)\s*(?:现有|已有|当前)?\s*〔〕(?:\s*的)?\s*[，,：:]?\s*(?:画幅|宽高比|分辨率|尺寸|节点参数)/u.test(imperative)
+      && parameterChange.test(imperative.split(/[。！？!?；;\n]/u, 1)[0]);
+    const namedStructureWrite = namedCommand
+      && /^(?:(?:删除|移除)\s*〔〕[。.]?$|(?:移动|将|把)\s*〔〕\s*(?:移动?)?(?:到|至)\s*(?:左|右|上|下)(?:侧|方|边)|(?:连接|断开|整理|排列)\s*〔〕\s*(?:和|与|、|到|至)\s*〔〕)/u.test(imperative);
+    const canvasParameterWrite = namedParameterWrite || canvasObject.test(actionable) && clauses.some(clause =>
+      /(?:修改|更新|调整|配置|设置)\s*(?:现有|已有|当前|选中的?)/u.test(clause) && parameterChange.test(clause));
+    const canvas = !hold && (canvasWritePrompt || canvasParameterWrite || namedStructureWrite || clauses.some(clause =>
       /(?:创建|新建|(?<!构)建|构建(?!了|过)|新增|添加|搭建|配置|整理|排列|移动|拖动|连接|断开|连线|删除|移除|复制|重命名|改名|修改|更新|编辑|填充|执行|运行|定位|查找|搜索|聚焦|高亮|选中|选择|复核|核对|检查|绑定).{0,22}(?:画布|节点|连线|端口|工作流|图集)|(?:画布|节点|图集).{0,18}(?:创建|移动|连接|删除|更新|修改|编辑|整理|聚焦|定位|改[成为名]|重命名|设[为置])/u.test(clause)
       && (!textDeliverable.test(clause) || /(?:在|到|入|当前|选中)[^，。]{0,10}(?:画布|节点)/u.test(clause))));
-    const canvasRead = !hold && !canvasWritePrompt && requestedClauses.some(clause =>
+    const canvasRead = !hold && !canvasWritePrompt && !canvasParameterWrite && !namedStructureWrite && requestedClauses.some(clause =>
       !/如何|怎么(?:创建|添加|删除)|教程|示例/u.test(clause)
       && /(?:审查|查看|读取|读一下|看一下|梳理|总结|盘点|列出|概览|检查|分析|查找|搜索|核对|复核).{0,22}(?:画布|节点|连线|端口|分组|工作流)|(?:画布|节点|工作流).{0,18}(?:有哪些|有几个|有什么|是什么工作流|怎么(?:连|运行)|用了什么素材|使用了什么素材|还缺(?:少)?哪些)|(?:选中|选择)了哪些节点|哪些(?:节点|步骤).{0,10}(?:没(?:有)?连接|没(?:有)?完成)/u.test(clause))
       && clauses.every(clause =>
@@ -134,7 +147,8 @@
       && !/生成|生图|出图|设计|策划|创作|工作流/u.test(imageAction);
     const edit = !hold && !noImage && !requestsOnlyText && (
       imageUtility || imageClauses.some(clause => imageObject.test(clause) && imageActionVerb.test(clause)
-        && !canvasObject.test(clause) && !isCutoutClause(clause))
+        && !canvasObject.test(clause) && !isCutoutClause(clause)
+        && !/^(?:(?:请|帮我|只|先)\s*)*(?:修改|编辑|调整)(?:一下)?\s*(?:那个|这个|那张|这张|它)?(?:的)?(?:图片|图像|照片|图)?\s*$/u.test(clause.trim()))
       || standaloneImageAction && !isCutoutClause(imageAction));
     const generate = !hold && !noImage && !requestsOnlyText && (
       /(?:生成|绘制|画一张|创作一张|做一张|做一套|出一张|出图|生图).{0,38}(?:图|图像|图片|照片|海报|主视觉|插画|壁纸)/u.test(imageAction)
@@ -713,7 +727,7 @@
     const list = Array.isArray(calls) ? calls : [];
     const text = String(prompt || "").trim().replace(/```[\s\S]*?```|「[^」]*」|“[^”]*”|『[^』]*』/gu, " ");
     if (list.length !== 1 || !text) return false;
-    if (/(?:然后|之后|接着|再|并且).{0,24}(?:生成|抠图|超清|裁剪|扩图|重绘|创建|连接|修改|改名|整理)/u.test(text)) return false;
+    if (/(?:然后|之后|接着|再|并且).{0,24}(?:生成|抠图|超清|裁剪|扩图|重绘|创建|连接|断开|修改|改名|整理)/u.test(text)) return false;
     return TERMINAL_TOOL_NAMES.has(String(list[0]?.name || ""));
   }
 

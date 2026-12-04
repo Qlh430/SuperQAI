@@ -3,6 +3,9 @@ import path from "node:path"
 import crypto from "node:crypto"
 import { execFileSync } from "node:child_process"
 import visualPresetBuild from "./visual-presets-build.cjs"
+import canvasScriptBuild from "./canvas-script-build.cjs"
+import compilerProof from "../release-tools/css-compiler-proof.cjs"
+export const { ensureCanvasNavigationBridge } = canvasScriptBuild
 export const { compileGeneratorComposer } = visualPresetBuild
 export const cameraPreviewMappings = "camera-preview-mappings"
 export const stageOnlyPresetComponents = [cameraPreviewMappings, "visual-presets-script"]
@@ -36,9 +39,17 @@ const canvasAgentWorkflow = "canvas-agent-workflow"
 const canvasAgentAudio = "canvas-agent-audio"
 const canvasTextResize = "canvas-text-resize"
 const browserUuidCompatibility = "browser-uuid-compatibility"
-export const stageOnlyComponents = [...stageOnlyPresetComponents, canvasImageViewer, canvasImageHistorySync, canvasReferenceSync, canvasImageParameters, h3CommerceSubmission, canvasFileImportValidation, naturalPhotoFidelity, naturalPhotoOutput, naturalPhotoBriefStatus, imagePromptMentions, agentPromptMentions, livePromptMentionPreviews, agentWorkflowRecovery, canvasWireVideoPrompt, canvasSelectionPromptCursor, canvasPhotoReferenceFeedback, canvasAgentPoster, canvasAgentCreativeBatch, canvasAgentCreativeBatchLayout, canvasAgentUpscale, canvasAgentCutout, canvasAgentOrganize, canvasAgentAudio, canvasTextResize, canvasAgentImageThumbnails, canvasAgentComposerInteraction, browserUuidCompatibility]
+export const canvasPromptReferencePositions = "canvas-prompt-reference-positions"
+export const canvasAgentReferenceChip = "canvas-agent-reference-chip"
+export const canvasInlineOutpaint = "canvas-inline-outpaint"
+export const canvasNodeClipboard = "canvas-node-clipboard"
+export const canvasQwenOutpaintBackend = "canvas-qwen-outpaint-backend"
+export const stageOnlyComponents = [...stageOnlyPresetComponents, canvasImageViewer, canvasImageHistorySync, canvasReferenceSync, canvasImageParameters, h3CommerceSubmission, canvasFileImportValidation, canvasInlineOutpaint, naturalPhotoFidelity, naturalPhotoOutput, naturalPhotoBriefStatus, imagePromptMentions, agentPromptMentions, livePromptMentionPreviews, agentWorkflowRecovery, canvasWireVideoPrompt, canvasSelectionPromptCursor, canvasPhotoReferenceFeedback, canvasAgentPoster, canvasAgentCreativeBatch, canvasAgentCreativeBatchLayout, canvasAgentUpscale, canvasAgentCutout, canvasAgentOrganize, canvasAgentAudio, canvasTextResize, canvasAgentImageThumbnails, canvasAgentComposerInteraction, browserUuidCompatibility]
 const modules = Object.create(null)
 stageOnlyComponents.push(canvasReferencePickerPerformance)
+stageOnlyComponents.push(canvasPromptReferencePositions)
+stageOnlyComponents.push(canvasAgentReferenceChip)
+stageOnlyComponents.push(canvasNodeClipboard)
 stageOnlyComponents.push("canvas-text-renderer-source")
 const modulePairs = names => names.map(name => [`design-sources/${name}`, name])
 const previewInventory = JSON.parse(fs.readFileSync(new URL("./design-sources/visual-preset-release.json", import.meta.url), "utf8"))
@@ -97,7 +108,12 @@ modules["h3-commerce-inputs"] = [
   ["design-sources/script-before-save-bridge.js", "script.js"],
 ]
 modules[h3CommerceSubmission] = [["design-sources/script-before-save-bridge.js", "script.js"]]
-modules[canvasFileImportValidation] = [["design-sources/script-before-save-bridge.js", "script.js"]]
+modules["canvas-file-import"] = modulePairs(["canvas-file-import.js"])
+modules[canvasFileImportValidation] = [
+  ["design-sources/script-before-save-bridge.js", "script.js"],
+  ...modulePairs(["canvas-file-import.js", "canvas-asset-library.js", "flora-node-shell.css"]),
+  ["../host-sources/app/image-resource-manager.js", "image-resource-manager.js"],
+]
 modules[naturalPhotoFidelity] = [
   ["design-sources/script-before-save-bridge.js", "script.js"],
   ["design-sources/flora-generator-composer.js", "flora-generator-composer.js"],
@@ -197,6 +213,17 @@ modules[canvasReferenceSync] = [
   ...modulePairs(["flora-generator-composer.js"]),
 ]
 modules[canvasReferencePickerPerformance] = modules[canvasReferenceSync]
+modules[canvasPromptReferencePositions] = [
+  ["design-sources/script-before-save-bridge.js", "script.js"],
+  ["../host-sources/app/canvas-agent-ui.js", "canvas-agent-ui.js"],
+  ["../host-sources/app/canvas-agent.css", "canvas-agent.css"],
+  ...modulePairs(["flora-generator-composer.js", "flora-node-shell.css"]),
+]
+modules[canvasAgentReferenceChip] = [
+  ["../host-sources/app/canvas-agent-ui.js", "canvas-agent-ui.js"],
+  ["../host-sources/app/canvas-agent.css", "canvas-agent.css"],
+  ...modulePairs(["flora-generator-composer.js", "flora-node-shell.css"]),
+]
 modules[canvasImageParameters] = [
   ["design-sources/script-before-save-bridge.js", "script.js"],
   ...modulePairs(["flora-node-shell.js", "flora-generator-parameters.js"]),
@@ -434,6 +461,7 @@ hostInputs.add("../host-sources/app/server-components/composition.js")
 hostInputs.add("../host-sources/app/server-components/manifest.js")
 hostInputs.add("../host-sources/app/server-config.js")
 hostInputs.add("../host-sources/app/server.js")
+hostInputs.add("../host-sources/app/workflows/qwen2.1-turbo-outpaint.json")
 for (const [input] of modules["media-naming"]) if (input.startsWith("../host-sources/app/")) hostInputs.add(input)
 for (const [input] of modules["release-host-sync"]) {
   if (input.startsWith("../host-sources/app/")) hostInputs.add(input)
@@ -479,6 +507,16 @@ function inputPath(source, input, options) {
     : checkedPath(source, input, options)
 }
 for (const name of ["tool-crop", "tool-outpaint", "tool-angle", "tool-upscale", "node-image", "node-video", "node-audio", "node-text", "node-script", "node-upload"]) modules[name] = modulePairs([`canvas-features/${name}.js`])
+modules[canvasInlineOutpaint] = [
+  ["design-sources/script-before-save-bridge.js", "script.js"],
+  ["design-sources/flora-node-shell.css", "flora-node-shell.css"],
+]
+modules[canvasNodeClipboard] = [["design-sources/script-before-save-bridge.js", "script.js"]]
+modules[canvasQwenOutpaintBackend] = [
+  ...modulePairs(["comfy-workflow-task-service.js", "media-generation-http-api.js"]),
+  ["../host-sources/app/server-config.js", "server-config.js"],
+  ["../host-sources/app/workflows/qwen2.1-turbo-outpaint.json", "workflows/qwen2.1-turbo-outpaint.json"],
+]
 modules["tool-upscale"].push(...modulePairs(["canvas-feature-registry.js"]))
 modules[canvasAgentUpscale] = [
   ...modules["tool-upscale"],
@@ -519,6 +557,7 @@ export function componentInputs(names = releaseComponents) {
   componentTargets(names)
   const inputs = names.flatMap(name => modules[name].map(pair => pair[0]))
   if (inputs.includes("design-sources/flora-generator-composer.js")) inputs.push(...visualPresetBuild.visualPresetInputs)
+  if (componentTargets(names).includes("script.js")) inputs.push("canvas-script-build.cjs", ...canvasScriptBuild.inputs.map(name => "design-sources/" + name))
   return [...new Set(inputs)]
 }
 function unsharedTarget(file) {
@@ -564,29 +603,24 @@ function patchUrls(text, versions) {
   return result
 }
 
-function buildProject(source) {
+export function buildProject(source) {
   const options = { cwd: source, windowsHide: true, stdio: "inherit" }
+  const root = path.dirname(source)
   try {
+    const inputs = compilerProof.currentBuildInputs(root)
     // Invoke the pinned local toolchain directly. Spawning npm/cmd is blocked
     // by the current Windows portable environment with EPERM, while the same
     // Node entry points are allowed and keep the build reproducible.
     execFileSync(process.execPath, [path.join(source, "node_modules/typescript/bin/tsc"), "-b"], options)
     execFileSync(process.execPath, [path.join(source, "node_modules/vite/bin/vite.js"), "build", "--configLoader", "native"], options)
     execFileSync(process.execPath, [path.join(source, "build-document-reader.mjs")], options)
+    compilerProof.recordCurrentBuild(root, inputs)
   } catch (error) {
     throw new Error(`组件构建失败，运行时未修改：${error.message}`, { cause: error })
   }
 }
 
 /** Update only explicitly selected components after the initial full canvas migration. */
-export function ensureCanvasNavigationBridge(script) {
-  const source = String(script)
-  const marker = "saveForNavigation: async function"
-  if (source.includes(marker)) return source
-  const anchor = "window.CanvasWorkspace = {"
-  if (source.split(anchor).length !== 2) throw new Error("画布导航保存桥接入口不匹配，已停止部署。")
-  return source.replace(anchor, `${anchor}\n  saveForNavigation: async function () {\n    if (canvasState.isRestoring || canvasState.boardOpening) throw new Error("画布正在恢复，请完成后重试。");\n    await saveCanvasBoardNow();\n    if (canvasPagedStore.getPendingOperations().length || canvasState.hasUnsavedChanges) {\n      throw new Error("画布尚未保存成功，请重试后再返回。");\n    }\n  },`)
-}
 function updateCameraPreviewMappings(installed, compiled) {
   const prefix = "globalThis.FloraVisualPresetConfig = "
   const readConfig = text => {
@@ -638,6 +672,38 @@ function readSection(script, pattern) {
   const matches = [...script.matchAll(pattern)]
   if (matches.length !== 1) throw new Error(`定向同步锚点缺失或不唯一：${pattern.source}`)
   return matches[0][0]
+}
+
+function updateCanvasInlineOutpaint(installed, source) {
+  const eol = installed.includes("\r\n") ? "\r\n" : "\n"
+  const editor = /^(?:\/\* 扩图像素坐标和变换 \*\/[^]*?)?function getCanvasInlineOutpaint\(\)[^]*?(?=^function updateCanvasComfyOutpaintPreview\()/gm
+  const standalone = /^outpaintForm\.addEventListener\("submit",[^]*?^\}\);/gm
+  const comfyNodeRequest = /^      if \(mode === "outpaint"\) \{\r?\n(?:        if \(index === 0\) await requireCanvasQwenOutpaintBackend\(\);\r?\n)?        const expandedInput = [^]*?(?=^      \} else if \(mode === "outpaint2"\))/gm
+  const names = ["runCanvasImageTool", "resolveCanvasImageToolSource", "serializeCanvasNode", "restoreCanvasBoardNode",
+    "updateCanvasComfyHint", "createOutpaintAlphaInput"]
+  return [editor, standalone, comfyNodeRequest, ...names.map(functionPattern)]
+    .reduce((script, section) => script.replace(readSection(script, section),
+      () => readSection(source, section).replace(/\r?\n/g, eol)), installed)
+}
+
+function updateCanvasImageImports(installed, source) {
+  const eol = installed.includes("\r\n") ? "\r\n" : "\n"
+  const declarations = /^const canvasDetailImageDisposers = new WeakMap\(\);(?:\r?\nconst canvasImageImportJobs = new Map\(\);\r?\nconst canvasImportedImageLinks = new Map\(\);)?/gm
+  const helpers = /^function disposeCanvasImageImport\([^]*?(?=^async function fillCanvasAssetCollectionFromFile\()/gm
+  const drop = /^  viewport\.addEventListener\("dragover", \(event\) => \{\r?\n    if \(isCanvasTypingTarget\(event.target\)\) return;[^]*?(?=^  prepareBlankCanvasLanding\(\);)/gm
+  const host = /^window\.CanvasFileImport\?\.setHost\(\{[^]*?^\}\);/gm
+  const names = ["getCanvasRepresentationProtection", "insertCanvasAsset", "syncCanvasImageDependencyStatus",
+    "renderCanvasAssetCollectionNode", "fillCanvasAssetCollectionFromFile", "fillCanvasAssetCollectionNodesFromFiles",
+    "fillCanvasImageNode", "createCanvasImageFromGalleryDrop", "updateCanvasGenerationResult", "restoreCanvasGenerationHistory",
+    "removeCanvasNodeModels", "clearCanvasPlane", "handleCanvasClipboardPaste", "deleteCanvasNodes", "isCanvasAdaptiveMaterialNode",
+    "registerCanvasDetailImage", "uploadCanvasImageFile", "uploadImageFileInChunks"]
+  const updated = [declarations, drop, host, ...names.map(functionPattern)].reduce((script, section) =>
+    script.replace(readSection(script, section), () => readSection(source, section).replace(/\r?\n/g, eol)), installed)
+  const anchor = /^async function fillCanvasAssetCollectionFromFile\(/gm
+  const replacement = readSection(source, helpers).replace(/\r?\n/g, eol)
+  return [...updated.matchAll(helpers)].length
+    ? updated.replace(readSection(updated, helpers), () => replacement)
+    : updated.replace(readSection(updated, anchor), match => replacement + match)
 }
 
 function updateCanvasAgentUpscale(installed, source) {
@@ -763,6 +829,71 @@ function updateCanvasReferenceSections(installed, source, target) {
   // The installed preset configuration and other previously accepted Stage changes stay in place.
   return sections.reduce((text, section) => text.replace(readSection(text, section),
     () => readSection(source, section).replace(/\r?\n/g, eol)), installed)
+}
+
+function updateCanvasPromptReferencePositions(installed, source) {
+  const eol = installed.includes("\r\n") ? "\r\n" : "\n"
+  const fromSource = pattern => readSection(source, pattern).replace(/\r?\n/g, eol)
+  for (const helper of ["getCanvasPositionedImageRequest", "usesCanvasImageReferencePositions", "getCanvasImageReferenceSlots",
+    "getCanvasImageReferenceSlotIndex", "getCanvasPromptReferenceSlots", "sameCanvasReferenceOutput"]) {
+    const pattern = functionPattern(helper)
+    installed = installed.match(pattern) ? installed.replace(readSection(installed, pattern), () => fromSource(pattern))
+      : installed.replace(/^function updateCanvasNodeRefs\(/m, match => fromSource(pattern) + eol + eol + match)
+  }
+  const sections = [
+    ...["connectCanvasNodes", "getCanvasImageReferenceSignature", "planAgentCanvasPromptMentions", "syncCanvasPromptMentionConnections",
+      "resolveCanvasPromptMaterial", "resolveCanvasPromptMaterials", "hydrateCanvasPromptSources", "getCanvasPromptImageRequest",
+      "getCanvasIncomingItems", "runCanvasImageEditRequest", "runCanvasComfyQwen21Node", "canvasPromptMaterialCompatibility",
+      "readCanvasPromptMentions", "mergeCanvasPromptMaterials", "getCanvasGenerationPrompt", "stageCanvasOperation"].map(functionPattern),
+    /^const CANVAS_PROMPT_FIELD = [^\r\n]+/gm,
+    /^  pinPromptMaterial\([^]*?^  \},/gm,
+    /^  list\(\{ targetNodeId, commerceImages[^]*?^  \},/gm,
+  ]
+  for (const pattern of sections) installed = installed.replace(readSection(installed, pattern), () => fromSource(pattern))
+  return installed
+}
+
+function updateCanvasAgentPromptClipboard(installed, source) {
+  const eol = installed.includes("\r\n") ? "\r\n" : "\n"
+  const fromSource = pattern => readSection(source, pattern).replace(/\r?\n/g, eol)
+  const installedHelpers = /^  function (?:usesFixedCanvasAgentMaterials|getCanvasAgentClipboardReferenceGroups)\([^]*?(?=^  function canvasAgentMentionPattern\()/gm
+  const sourceHelpers = /^  function usesFixedCanvasAgentMaterials\([^]*?(?=^  function canvasAgentMentionPattern\()/gm
+  installed = installed.match(installedHelpers) ? installed.replace(readSection(installed, installedHelpers), () => fromSource(sourceHelpers))
+    : installed.replace(/^  function canvasAgentMentionPattern\(/m, match => fromSource(sourceHelpers) + match)
+  const functions = ["saveCanvasAgentComposerDraft", "restoreCanvasAgentComposerDraft", "renderCanvasAgentContext",
+    "resizeCanvasAgentPrompt", "renderCanvasAgentMentions", "chooseCanvasAgentMention", "handleCanvasAgentPaste",
+    "getCanvasAgentSubmissionAttachments", "handleCanvasAgentContextClick", "handleCanvasAgentBoardChanged",
+    "rememberCanvasAgentReference",
+    "createCanvasAgentContextChip", "applyCanvasAgentOpen", "closeCanvasAgentPopovers", "openCanvasAgentAttachments",
+    "updateCanvasAgentMentionPopover", "getAgentNodeById", "attachCanvasAgentFiles", "showCanvasAgentPendingSubmission",
+    "markCanvasAgentSubmissionAccepted", "restoreCanvasAgentSubmission", "createCanvasAgentImageAttachment",
+    "attachCanvasAgentVisualContext", "openCanvasAgentMaterialPreview"]
+  for (const [name, next] of [["getCanvasAgentOrderedMaterials", "createCanvasAgentContextChip"],
+    ["attachDirectCanvasAgentFiles", "attachCanvasAgentFiles"]]) {
+    const pattern = new RegExp(`^  (?:async )?function ${name}\\([^]*?^  \\}`, "gm")
+    const anchor = new RegExp(`^  (?:async )?function ${next}\\(`, "m")
+    installed = installed.match(pattern) ? installed.replace(readSection(installed, pattern), () => fromSource(pattern))
+      : installed.replace(anchor, match => fromSource(pattern) + eol + eol + match)
+  }
+  const sections = [
+    ...functions.map(name => new RegExp(`^  (?:async )?function ${name}\\([^]*?^  \\}`, "gm")),
+    /^    materialMentions: new Map\(\),[^]*?(?=^    materialRoles:)/gm,
+    /^            <option value="audio">音频<\/option>[^\r\n]*<option value="document">文档<\/option>/gm,
+    /^    prompt\?\.addEventListener\("input",[^]*?(?=^    let promptWidth)/gm,
+    /^    document.querySelector\("#canvasAgentContext"\)\?\.addEventListener\("click", handleCanvasAgentContextClick\);[^]*?(?=^    document.querySelector\("#canvasAgentMentions"\))/gm,
+    /^    window.addEventListener\("canvas:selectionchange",[^]*?(?=^    window.addEventListener\("canvas:board-changed")/gm,
+    /^    document.addEventListener\("click", \(event\) => \{\r?\n(?:      if \(!state.materialPicker\?\.contains\(event.target\)\r?\n        && |      if \()!event.target.closest\("(?:#canvasAgentPrompt, )?#canvasAgentHistoryPopover[^]*?(?=^    document.querySelector\("#canvasAgentStop"\))/gm,
+    /^      const selection = readCanvasAgentLiveSelection\(\);\r?\n      const input = document.querySelector\("#canvasAgentPrompt"\);[^]*?^      const submission = \{[^]*?^      \};/gm,
+    /^    (?:const useAttachedSnapshot = [^\r\n]+\r?\n    )?const materialReferences = [^]*?(?=^    const skillLabel)/gm,
+    /^    if \(!recovery && !confirmedWorkflow && explicitMentions\.some[^]*?(?=^    let intent =)/gm,
+    /^    (?:const positionedImages = [^\r\n]+\r?\n    )?state.currentRun.submissionSources =[^]*?(?=^    if \(editSnapshot\))/gm,
+    /^      const referenced = state.currentRun.materialContext.filter[^]*?(?=^      addCanvasAgentMessage\("user", message.text)/gm,
+    /^      const materials = isNaturalPhotoSkill \? run.materialContext[^]*?(?=^      let sources = run.submissionSources)/gm,
+    /^      const retainedPhotoContext = \[[^]*?(?=^      verifyCanvasAgentTurnIdentity\(turn, run\);)/gm,
+    /^        const isProductPhotography = [^]*?(?=^          photoRules: isProductPhotography)/gm,
+    /^        void navigator\.clipboard\.writeText\((?:prompt|window\.FloraGeneratorComposer[^\r\n]+)\)$/gm,
+  ]
+  return sections.reduce((code, pattern) => code.replace(readSection(code, pattern), () => fromSource(pattern)), installed)
 }
 
 function updateCanvasWireVideoPrompt(installed, source, target) {
@@ -926,7 +1057,7 @@ function updateAgentWorkflowRecovery(installed, source, target) {
   return installed
 }
 
-export async function deployComponents({ source, runtime, names, build = true, transforms = {}, verifyOnly = false, onlyFiles, preserveNativeFrontend = false } = {}) {
+export async function deployComponents({ source, runtime, names, build = true, transforms = {}, verifyOnly = false, onlyFiles, preserveNativeFrontend = false, retireOutpaintTemplate = false } = {}) {
   if (!Array.isArray(names) || names.length === 0 || names.some(name => typeof name !== "string" || !Object.hasOwn(modules, name))) throw new Error("请选择有效的白名单组件；未知组件禁止部署。")
   if (typeof source !== "string" || typeof runtime !== "string" || !source || !runtime) throw new Error("组件部署必须提供源码目录与运行时目录。")
   source = path.resolve(source)
@@ -951,7 +1082,7 @@ export async function deployComponents({ source, runtime, names, build = true, t
       checkedPath(runtime, "canvas-feature-registry.js", { required: true })
     } catch (error) { throw new Error(`缺少已安装的画布共享核心，请先通过 deploy.mjs 执行一次完整部署：${error.message}`, { cause: error }) }
   }
-  const metadataFiles = components.length === 1 && ["release-host-sync", "skill-wizard-backend", "h3-commerce-package-backend"].includes(components[0])
+  const metadataFiles = components.length === 1 && ["release-host-sync", "skill-wizard-backend", "h3-commerce-package-backend", canvasQwenOutpaintBackend].includes(components[0])
     ? []
     : ["index.html", "module-manifest.js", ...(components.some(name => ["naming", "media-naming", "workbench-frontend", "brand-display", browserUuidCompatibility].includes(name)) ? ["neon-workbench.html"] : [])]
   for (const file of metadataFiles) unsharedTarget(checkedPath(runtime, file, { required: true, label: "运行时入口文件" }))
@@ -1100,6 +1231,12 @@ export async function deployComponents({ source, runtime, names, build = true, t
         : [planRequest]
       contents = Buffer.from(sections.reduce((current, section) => current.replace(readSection(current, section),
         () => readSection(original, section).replace(/\r?\n/g, eol)), installed))
+    } else if (components.includes(canvasInlineOutpaint) && target === "flora-node-shell.css") {
+      const installed = fs.readFileSync(to, "utf8")
+      const eol = installed.includes("\r\n") ? "\r\n" : "\n"
+      const section = /^\.canvas-inline-outpaint \{[^]*?(?=^\/\* 内联裁剪：)/gm
+      contents = Buffer.from(installed.replace(readSection(installed, section),
+        () => readSection(contents.toString("utf8"), section).replace(/\r?\n/g, eol)))
     } else if (components.includes(canvasPhotoReferenceFeedback)) {
       contents = Buffer.from(updateCanvasPhotoReferenceFeedback(fs.readFileSync(to, "utf8"), contents.toString("utf8"), target))
     } else if (components.includes(canvasSelectionPromptCursor)) {
@@ -1208,6 +1345,10 @@ export async function deployComponents({ source, runtime, names, build = true, t
       ]
       contents = Buffer.from(sections.reduce((text, section) => text.replace(readSection(text, section),
         () => readSection(original, section).replace(/\r?\n/g, eol)), installed))
+    } else if (components.includes(canvasPromptReferencePositions) && target === "script.js") {
+      contents = Buffer.from(updateCanvasPromptReferencePositions(fs.readFileSync(to, "utf8"), contents.toString("utf8")))
+    } else if (components.includes(canvasPromptReferencePositions) && target === "canvas-agent-ui.js") {
+      contents = Buffer.from(updateCanvasAgentPromptClipboard(fs.readFileSync(to, "utf8"), contents.toString("utf8")))
     } else if (components.includes(canvasReferenceSync)) {
       contents = Buffer.from(updateCanvasReferenceSections(fs.readFileSync(to, "utf8"), contents.toString("utf8"), target))
     } else if (target === "flora-generator-composer.js") {
@@ -1227,6 +1368,7 @@ export async function deployComponents({ source, runtime, names, build = true, t
     if (input === "design-sources/script-before-save-bridge.js" && target === "script.js"
       && !components.includes(browserUuidCompatibility)
       && !components.includes(canvasReferencePickerPerformance)
+      && !components.includes(canvasPromptReferencePositions)
       && !components.includes(canvasAgentCreativeBatchLayout)
       && !components.includes(canvasReferenceSync) && !components.includes(imagePromptMentions) && !components.includes(agentPromptMentions)
       && !components.includes(livePromptMentionPreviews)
@@ -1321,14 +1463,11 @@ export async function deployComponents({ source, runtime, names, build = true, t
         contents = Buffer.from(installed.replace(readSection(installed, section),
           () => readSection(contents.toString("utf8"), section).replace(/\r?\n/g, eol)))
       } else if (components.includes(canvasFileImportValidation)) {
-        const installed = fs.readFileSync(to, "utf8")
-        const fillMediaSection = /  async fillMedia\(node, file\) \{[\s\S]*?(?=\r?\n  fillText\(node,)/g;
-        const sourceApiSection = /  getH3CommerceImage:[\s\S]*?(?=\r?\n  addH3CommerceMaterial:)/g;
-        const eol = installed.includes("\r\n") ? "\r\n" : "\n"
-        const source = contents.toString("utf8");
-        const updated = [fillMediaSection, sourceApiSection].reduce((script, section) =>
-          script.replace(readSection(script, section), () => readSection(source, section).replace(/\r?\n/g, eol)), installed);
-        contents = Buffer.from(updated)
+        const original = contents.toString("utf8")
+        const imports = updateCanvasImageImports(fs.readFileSync(to, "utf8"), original)
+        contents = Buffer.from(components.includes(canvasInlineOutpaint) ? updateCanvasInlineOutpaint(imports, original) : imports)
+      } else if (components.includes(canvasInlineOutpaint)) {
+        contents = Buffer.from(updateCanvasInlineOutpaint(fs.readFileSync(to, "utf8"), contents.toString("utf8")))
       } else if (components.includes(canvasAgentPoster)) {
         const installed = fs.readFileSync(to, "utf8")
         const eol = installed.includes("\r\n") ? "\r\n" : "\n"
@@ -1390,10 +1529,8 @@ export async function deployComponents({ source, runtime, names, build = true, t
         }
         contents = Buffer.from(updated)
       } else {
-        let canonical = ensureCanvasNavigationBridge(contents.toString("utf8"))
-        canonical += "\n" + fs.readFileSync(checkedPath(source, "design-sources/canvas-script-production.js", { required: true }), "utf8")
-        canonical += "\n" + fs.readFileSync(checkedPath(source, "design-sources/canvas-asset-entry.js", { required: true }), "utf8")
-        contents = Buffer.from(canonical, "utf8")
+        contents = Buffer.from(canvasScriptBuild.buildCanvasScript(null,
+          name => fs.readFileSync(checkedPath(source, "design-sources/" + name, { required: true }), "utf8")), "utf8")
       }
     }
     if (target === "script.js" && !contents.toString("utf8").includes("saveForNavigation: async function")) throw new Error("新画布脚本缺少导航保存桥接，已停止部署。")
@@ -1412,6 +1549,9 @@ export async function deployComponents({ source, runtime, names, build = true, t
     const previous = fs.readFileSync(to)
     const current = plan.get(file)?.contents || previous
     let patched = patchUrls(current.toString("utf8"), sourceVersions.has(file) ? sourceVersions : versions)
+    if (file === "module-manifest.js" && components.includes(canvasInlineOutpaint)) {
+      patched = patched.replace(/^    \{\r?\n      id: "canvas-outpaint-geometry",[^]*?^    \},\r?\n/gm, "")
+    }
     if (components.includes("brand-display") && file.endsWith(".html")) {
       patched = patchBrandDisplay(patched)
       const brand = checkedPath(path.resolve(source, "../host-sources/app"), "assets/branding/bendo-logo.svg", { required: true })
@@ -1445,6 +1585,18 @@ export async function deployComponents({ source, runtime, names, build = true, t
     if (!patched.equals(previous)) plan.set("index.html", { to, contents: patched, previous })
     else plan.delete("index.html")
   }
+  if (retireOutpaintTemplate) {
+    if (components.length !== 1 || components[0] !== canvasQwenOutpaintBackend) throw new Error("旧扩图模板只可在 Qwen 专项部署中退役。")
+    const obsolete = "workflows/z-image-outpaint.json"
+    const to = unsharedTarget(checkedPath(runtime, obsolete))
+    if (fs.existsSync(to)) {
+      const previous = fs.readFileSync(to)
+      if (hash(previous) !== "f98bfaae86d7f8bd1d5621e235087fb71183e5826de14814171333cb464e205e") {
+        throw new Error("旧扩图模板与内置模板不一致，已保留文件。")
+      }
+      plan.set(obsolete, { to, contents: null, previous })
+    }
+  }
   if (!plan.size) return { components, changed: [], backupDir: null, restartRequired: false }
   if (verifyOnly) return { components, changed: [...plan.keys()], backupDir: null, restartRequired: false }
 
@@ -1458,7 +1610,7 @@ export async function deployComponents({ source, runtime, names, build = true, t
   return { components, changed: [...plan.keys()], backupDir, restartRequired: [...plan.keys()].some(file => backend.has(file) || file.startsWith('desktop/')) }
 }
 
-export function syncVerifiedDesktopFrontend({ source, runtime, stage, files, verifyOnly }) {
+export function syncVerifiedDesktopFrontend({ source, runtime, stage, files, patchEntrypoints, verifyOnly }) {
   const plan = new Map()
   for (const file of files) {
     const from = checkedPath(stage, file.path, { required: true })
@@ -1467,6 +1619,17 @@ export function syncVerifiedDesktopFrontend({ source, runtime, stage, files, ver
     const to = unsharedTarget(checkedPath(runtime, file.path))
     const previous = fs.existsSync(to) ? fs.readFileSync(to) : null
     if (!previous?.equals(contents)) plan.set(file.path, { to, contents, previous })
+  }
+  if (patchEntrypoints) {
+    const versions = new Map(files.map(file => [file.path, file.sha256.slice(0, 16)]))
+    for (const file of ["module-manifest.js", "index.html", "neon-workbench.html"]) {
+      const to = unsharedTarget(checkedPath(runtime, file, { required: true }))
+      const previous = fs.readFileSync(to)
+      const contents = Buffer.from(patchUrls(previous.toString("utf8"), versions))
+      if (previous.equals(contents)) continue
+      plan.set(file, { to, contents, previous })
+      if (file === "module-manifest.js") versions.set(file, hash(contents).slice(0, 16))
+    }
   }
   const backupRoot = path.resolve(source, "..", ".design", "deploy-backups")
   noLinks(backupRoot)
@@ -1487,13 +1650,19 @@ function writeDeploymentPlan(runtime, backupRoot, components, plan) {
     fs.mkdirSync(path.dirname(backup), { recursive: true })
     fs.writeFileSync(backup, entry.previous)
   }
-  fs.writeFileSync(path.join(backupDir, "component-deploy.json"), JSON.stringify({ components, files: [...plan].map(([file, entry]) => ({ file, existed: Boolean(entry.previous), sha256: hash(entry.contents) })) }, null, 2))
+  fs.writeFileSync(path.join(backupDir, "component-deploy.json"), JSON.stringify({ components, files: [...plan].map(([file, entry]) => ({
+    file, existed: Boolean(entry.previous), sha256: entry.contents ? hash(entry.contents) : null,
+  })) }, null, 2))
   const touched = []
   try {
     for (const [file, entry] of plan) {
       unsharedTarget(checkedPath(runtime, file))
       fs.mkdirSync(path.dirname(entry.to), { recursive: true })
       touched.push([file, entry])
+      if (entry.contents === null) {
+        fs.unlinkSync(entry.to)
+        continue
+      }
       fs.writeFileSync(entry.to, entry.contents)
       if (hash(fs.readFileSync(entry.to)) !== hash(entry.contents)) throw new Error(`组件写入校验失败：${file}`)
     }

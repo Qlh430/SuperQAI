@@ -1,8 +1,9 @@
 import { execFileSync } from "node:child_process"
 import { readFileSync, writeFileSync, copyFileSync, existsSync, mkdirSync, readdirSync } from "node:fs"
-import { dirname, resolve, join, relative as relativePath, isAbsolute, sep } from "node:path"
+import { basename, dirname, resolve, join, relative as relativePath, isAbsolute, sep } from "node:path"
 import { fileURLToPath } from "node:url"
 import { createRequire } from "node:module"
+import canvasScriptBuild from "./canvas-script-build.cjs"
 import { compileStartupHtml, compileGeneratorComposer } from "./component-deploy.mjs"
 const { patchAuthService, patchDesktopShell } = createRequire(import.meta.url)("./design-sources/auth-onboarding-patches.cjs")
 const { patchAssetComposition, patchAssetManifest, patchAssetServer, patchMediaLifecycleComposition } = createRequire(import.meta.url)("./design-sources/asset-history-deploy-patches.cjs")
@@ -190,21 +191,56 @@ export function patchQwenImage21Composition(text) {
 const source = dirname(fileURLToPath(import.meta.url))
 if (process.argv.includes("--sync-desktop-frontend")) {
   const valid = new Set(["--sync-desktop-frontend", "--verify-only"])
-  if (!process.argv.slice(2).every(arg => valid.has(arg))) throw new Error("桌面前端同步必须单独运行。")
+  const fileOption = process.argv.slice(2).filter(arg => arg.startsWith("--frontend-files="))
+  const componentOption = process.argv.slice(2).filter(arg => arg.startsWith("--components="))
+  if (fileOption.length + componentOption.length > 1 || !process.argv.slice(2).every(arg => valid.has(arg) || arg === fileOption[0] || arg === componentOption[0])) throw new Error("桌面前端同步必须单独运行。")
   const { development } = createRequire(import.meta.url)("../release-tools/release-source-sync.cjs")
-  const { frontendFiles } = await import("./daily-workbench.mjs")
-  const { syncVerifiedDesktopFrontend } = await import("./component-deploy.mjs")
+  const { frontendFiles, runningBackend } = await import("./daily-workbench.mjs")
+  const { syncVerifiedDesktopFrontend, canvasPromptReferencePositions, canvasAgentReferenceChip, canvasInlineOutpaint, canvasQwenOutpaintBackend, canvasNodeClipboard, componentTargets, deployComponents } = await import("./component-deploy.mjs")
   const baseline = await development(resolve(source, ".."))
+  if (componentOption.length) {
+    const names = [...new Set(componentOption[0].slice("--components=".length).split(","))]
+    if (names.some(name => ![canvasPromptReferencePositions, canvasAgentReferenceChip, canvasInlineOutpaint, canvasNodeClipboard, "canvas-file-import-validation"].includes(name))) throw new Error("桌面定向同步必须使用已支持的前端组件。")
+    const targets = new Set(componentTargets(names))
+    const permittedStandby = new Set(["index.html", "module-manifest.js"])
+    if (names.includes(canvasInlineOutpaint) && baseline.active.startsWith("dev-preview-") && !baseline.processError) {
+      const backend = await deployComponents({
+        source, runtime: baseline.app, names: [canvasQwenOutpaintBackend],
+        build: false, verifyOnly: true, retireOutpaintTemplate: true,
+      })
+      if (!backend.changed.length) {
+        for (const target of componentTargets([canvasQwenOutpaintBackend])) permittedStandby.add(target)
+        permittedStandby.add("workflows/z-image-outpaint.json")
+      }
+    }
+    if (!baseline.active.startsWith("dev-preview-") || baseline.processError
+      || baseline.loadedDifferences.some(file => !targets.has(file) && !permittedStandby.has(file))) {
+      throw new Error("桌面同步仅允许已核实的活动开发环境。")
+    }
+    await runningBackend(source)
+    const stage = await deployComponents({ source, runtime: baseline.stage, names, build: false, verifyOnly: true })
+    if (stage.changed.length) throw new Error("请先完成固定工作台的相应组件同步。")
+    const verifyOnly = process.argv.includes("--verify-only")
+    const result = await deployComponents({ source, runtime: baseline.app, names, build: false, verifyOnly })
+    console.log(JSON.stringify({ ...result, runtime: baseline.app, restartRequired: !verifyOnly && result.changed.length > 0 }, null, 2))
+    process.exit(0)
+  }
   if (!baseline.active.startsWith("dev-preview-") || baseline.processState !== "一致且已验证") {
     throw new Error("桌面同步只允许指纹一致的活动开发 Runtime，禁止写入稳定版或未验证进程。")
   }
   const pendingFrontend = baseline.pending.filter(entry => frontendFiles.has(entry.path))
   if (pendingFrontend.length) throw new Error("固定工作台与源码存在差异：" + pendingFrontend.map(entry => entry.path).join("、"))
+  const fixed = baseline.effective.filter(file => file.origin === "fixed-stage")
+  const requested = fileOption[0]?.slice("--frontend-files=".length).split(",")
+  if (requested?.some(name => !/\.(js|css)$/.test(name) || name === "module-manifest.js" || !fixed.some(file => file.path === name))) {
+    throw new Error("指定文件必须是在固定工作台验证通过的前端 JS 或 CSS。")
+  }
   const result = syncVerifiedDesktopFrontend({
     source,
     runtime: baseline.app,
     stage: baseline.stage,
-    files: baseline.effective.filter(file => file.origin === "fixed-stage"),
+    files: requested ? fixed.filter(file => requested.includes(file.path)) : fixed,
+    patchEntrypoints: Boolean(requested),
     verifyOnly: process.argv.includes("--verify-only"),
   })
   console.log(JSON.stringify({ ...result, runtime: baseline.app }, null, 2))
@@ -247,13 +283,17 @@ if (backendMode) {
   const backendComponents = process.argv.find(arg => arg.startsWith('--components='))?.slice('--components='.length).split(',').filter(Boolean) || []
   const backendArgs = process.argv.slice(2).filter(arg => arg !== '--verify-components' && arg !== backendFilesArg)
   const nativeUuid = backendComponents.length === 1 && backendComponents[0] === 'browser-uuid-compatibility'
-  if (backendArgs.length !== 2 || !backendComponents.length || !nativeUuid && backendComponents.some(name => !['qwen-tts-backend', 'canvas-redraw-backend', 'media-naming-backend', 'minimax-h3-quality-backend', 'canvas-agent-backend', 'skill-management-backend', 'chat-backend', 'release-host-sync', 'skill-wizard-backend', 'h3-commerce-backend', 'h3-commerce-package-backend'].includes(name))) throw new Error('后端/桌面独立部署仅允许显式宿主组件，禁止叠加前端、候选或任意目标参数。')
+  if (backendArgs.length !== 2 || !backendComponents.length || !nativeUuid && backendComponents.some(name => !['qwen-tts-backend', 'canvas-redraw-backend', 'canvas-qwen-outpaint-backend', 'media-naming-backend', 'minimax-h3-quality-backend', 'canvas-agent-backend', 'skill-management-backend', 'chat-backend', 'release-host-sync', 'skill-wizard-backend', 'h3-commerce-backend', 'h3-commerce-package-backend'].includes(name))) throw new Error('后端/桌面独立部署仅允许显式宿主组件，禁止叠加前端、候选或任意目标参数。')
   if (backendComponents.includes('h3-commerce-package-backend') && backendComponents.length !== 1) throw new Error('H3 方案后端只能单独定向同步。')
   const { runningBackend, dailyPaths } = await import('./daily-workbench.mjs')
   await runningBackend(source)
   const portable = dailyPaths(source).portable
   const diagnostic = JSON.parse(readFileSync(join(portable, 'data/.logs/runtime-diagnostics.json'), 'utf8'))
   backendRuntime = diagnostic.appRoot
+  if (backendComponents.includes('canvas-qwen-outpaint-backend')
+    && !basename(resolve(backendRuntime, '..', '..')).startsWith('dev-preview-')) {
+    throw new Error('Qwen 扩图只允许同步已确认的开发宿主。')
+  }
 }
 let dailyTarget
 if (dailyMode) {
@@ -312,7 +352,9 @@ if (selectedComponents) {
   if (!verifyDevelopment && !compatibilityFrontendPreview && !nativeUuid && names.some(name => stageOnlyComponents.includes(name)) && (!dailyMode || names.length !== 1)) throw new Error('定向组件只能单独同步到固定开发工作台。')
   const verifyOnly = Boolean(verifyDevelopment) || process.argv.includes('--verify-components')
   const result = await deployComponents({ source, runtime, names, build: !verifyOnly, verifyOnly, onlyFiles: onlyBackendFiles,
-    preserveNativeFrontend: nativeUuid, transforms: {
+    preserveNativeFrontend: nativeUuid,
+    retireOutpaintTemplate: backendMode && names.length === 1 && names[0] === "canvas-qwen-outpaint-backend",
+    transforms: {
     ...(dailyMode && names.includes("canvas-agent-cutout") ? {
       "script.js": () => readFileSync(join(runtime, "script.js"), "utf8"),
       "canvas-agent-capabilities.js": () => readFileSync(join(runtime, "canvas-agent-capabilities.js"), "utf8"),
@@ -620,15 +662,7 @@ const sourceScript = join(source, "design-sources/script-before-save-bridge.js")
 writeFileSync(manifestPath, readFileSync(manifestPath, "utf8")
   .replace(/(?:script|canvas-h3-node-renderer|canvas-text-node-renderer|canvas-comfy-node-renderer)\.js\?v=[^"']*/g,
     match => `${match.split("?")[0]}?v=20261015-cutout-fallback`), "utf8")
-if (existsSync(sourceScript)) {
-  let canonicalScript = readFileSync(sourceScript, "utf8")
-  if (!canonicalScript.includes("saveForNavigation: async function")) {
-    canonicalScript = canonicalScript.replace("window.CanvasWorkspace = {", `window.CanvasWorkspace = {\n  saveForNavigation: async function () {\n    if (canvasState.isRestoring || canvasState.boardOpening) throw new Error("画布正在恢复，请完成后重试。");\n    await saveCanvasBoardNow();\n    if (canvasPagedStore.getPendingOperations().length || canvasState.hasUnsavedChanges) {\n      throw new Error("画布尚未保存成功，请重试后再返回。");\n    }\n  },`)
-  }
-  canonicalScript += "\n" + readFileSync(join(source, "design-sources/canvas-script-production.js"), "utf8")
-  canonicalScript += "\n" + readFileSync(join(source, "design-sources/canvas-asset-entry.js"), "utf8")
-  writeFileSync(join(runtime, "script.js"), canonicalScript, "utf8")
-}
+if (existsSync(sourceScript)) writeFileSync(join(runtime, "script.js"), canvasScriptBuild.buildCanvasScript(join(source, "design-sources")), "utf8")
 // Four preparation-only content Skills join the existing host registry.
 for (const entry of readdirSync(join(source, "design-sources/script-production-skills"), { withFileTypes: true })) {
   if (!entry.isDirectory()) continue

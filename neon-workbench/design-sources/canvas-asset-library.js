@@ -135,6 +135,8 @@
     const url = resource?.metadata?.url || resource?.metadata?.localUrl || entry?.preview?.url || (resource?.refType === "output_media" ? resource.refId : "");
     if (!registration || entry.access?.locked || resource?.deletedAt || !["image", "video", "audio"].includes(kind) || !url) return null;
     return { id: registration.id, resourceId: resource.id, kind, url, name: registration.name || resource.title,
+      thumbnailUrl: resource.metadata?.thumbnailUrl || entry.preview?.thumbnailUrl || (entry.preview?.url !== url ? entry.preview?.url : ""),
+      width: resource.metadata?.width, height: resource.metadata?.height,
       mine: registration.permission === "owner", owner: { displayName: registration.ownerDisplayName },
       categoryName: state.categories.find(item => item.id === registration.categoryId)?.name || "",
       folderName: state.folders.find(item => item.id === registration.folderId)?.name || "" };

@@ -21,6 +21,7 @@
       this.unloadTimers = new WeakMap();
       this.requestVersions = new WeakMap();
       this.originalPromises = new WeakMap();
+      this.decodePromises = new Map();
       this.paintCleanups = new WeakMap();
       this.worker = null;
       this.workerJobs = new Map();
@@ -59,18 +60,20 @@
       return img;
     }
 
-    registerCanvasImage(img, source) {
+    registerCanvasImage(img, source, { onPaint, onRelease } = {}) {
       if (!img || !source) return img;
-      img.removeAttribute("src");
+      const preview = Boolean(img.getAttribute("src") && img.complete && img.naturalWidth);
+      this.requestVersions.set(img, (this.requestVersions.get(img) || 0) + 1);
+      if (!preview) img.removeAttribute("src");
       img.setAttribute("data-original-src", source);
       img.setAttribute("data-canvas-original-src", source);
-      img.dataset.imageQuality = "unloaded";
+      img.dataset.imageQuality = preview ? "preview" : "unloaded";
       img.dataset.requestedQuality = "unloaded";
-      img.dataset.imagePaintQuality = "unloaded";
+      img.dataset.imagePaintQuality = preview ? "preview" : "unloaded";
       img.decoding = "async";
       img.classList.add("deferred-image");
       this.bindImageEvents(img);
-      this.options.set(img, { unload: true, maxQuality: "original", allowOriginalFallback: false, canvas: true });
+      this.options.set(img, { unload: true, maxQuality: "original", allowOriginalFallback: false, canvas: true, onPaint, onRelease });
       return img;
     }
 
@@ -79,6 +82,7 @@
       img.dataset.resourceEventsBound = "true";
       img.addEventListener("load", () => {
         if (!img.isConnected) return;
+        if (this.options.get(img)?.canvas) return;
         if (img.dataset.requestedQuality === "original" || img.dataset.fallbackStage === "original") {
           img.dataset.imageQuality = "original";
         } else if (img.dataset.requestedQuality === "thumbnail") {
@@ -112,7 +116,7 @@
     hasDisplayedImage(img) {
       return Boolean(
         img?.hasAttribute("src")
-        && ["thumbnail", "original"].includes(img.dataset.imageQuality || "")
+        && ["preview", "thumbnail", "original"].includes(img.dataset.imageQuality || "")
       );
     }
 
@@ -181,6 +185,11 @@
 
     markImageError(img) {
       if (!img) return;
+      if (this.options.get(img)?.canvas && this.hasDisplayedImage(img)) {
+        img.dataset.requestedQuality = img.dataset.imageQuality;
+        img.dispatchEvent(new CustomEvent("image-resource-state", { detail: { state: "error" } }));
+        return;
+      }
       img.removeAttribute("src");
       img.dataset.requestedQuality = "error";
       img.dataset.imageQuality = "error";
@@ -260,6 +269,94 @@
       if (source.startsWith("/output/")) throw new Error("Local thumbnail is unavailable.");
       const generated = await this.generateThumbnail(source);
       return this.uploadThumbnail(generated);
+    }
+
+    decodeSource(source) {
+      if (this.decodePromises.has(source)) return this.decodePromises.get(source);
+      const image = new Image();
+      image.decoding = "async";
+      image.src = source;
+      let timer;
+      const promise = Promise.race([image.decode(), new Promise((_, reject) => {
+        timer = root.setTimeout(() => reject(new Error("图片读取超时。")), 12000);
+      })]).then(() => {
+        if (!image.naturalWidth || !image.naturalHeight) throw new Error("图片无法解码。");
+        return { width: image.naturalWidth, height: image.naturalHeight };
+      }).finally(() => {
+        root.clearTimeout(timer);
+        this.decodePromises.delete(source);
+      });
+      this.decodePromises.set(source, promise);
+      return promise;
+    }
+
+    async prepareCanvasSource(source) {
+      const thumbnail = await this.requestThumbnail(source);
+      if (thumbnail?.thumbnailUrl) {
+        try {
+          const dimensions = await this.decodeSource(thumbnail.thumbnailUrl);
+          return { url: thumbnail.thumbnailUrl, width: thumbnail.width || dimensions.width,
+            height: thumbnail.height || dimensions.height };
+        } catch {
+          this.thumbnailCache.delete(source);
+        }
+      }
+      const dimensions = await this.decodeSource(source);
+      return { url: source, ...dimensions };
+    }
+
+    rememberCanvasThumbnail(source, thumbnailUrl, width, height) {
+      if (!source || !thumbnailUrl || source === thumbnailUrl || this.thumbnailCache.has(source)) return;
+      this.thumbnailCache.set(source, { source, thumbnailUrl, width: Number(width) || 0, height: Number(height) || 0 });
+    }
+
+    retryCanvasImage(img) {
+      const source = img.getAttribute("data-original-src");
+      if (!source) return;
+      this.failures.delete(source);
+      delete img.dataset.canvasDirectFallback;
+      void this.showThumbnail(img);
+    }
+
+    showPreparedCanvasSource(img, prepared) {
+      const source = img.getAttribute("data-original-src");
+      if (!source) return Promise.resolve(false);
+      const quality = prepared.url === source ? "original" : "thumbnail";
+      return this.paintCanvasSource(img, prepared.url, this.beginImageRequest(img, quality, source), prepared, quality);
+    }
+
+    async paintCanvasSource(img, url, request, dimensions, quality) {
+      if (!this.isCurrentImageRequest(img, request)) return false;
+      const previousSrc = img.getAttribute("src");
+      const previousQuality = img.dataset.imageQuality;
+      const previousPaint = img.dataset.imagePaintQuality;
+      const clearPaint = this.hasDisplayedImage(img) ? this.preserveCanvasImagePaint(img) : () => {};
+      img.dataset.imageUpgradePending = "true";
+      if (previousSrc !== url) img.src = url;
+      try {
+        await img.decode();
+        if (!this.isCurrentImageRequest(img, request)) return false;
+        img.dataset.originalWidth = String(dimensions.width);
+        img.dataset.originalHeight = String(dimensions.height);
+        img.dataset.imageQuality = quality;
+        img.dataset.imagePaintQuality = quality;
+        img.dataset.requestedQuality = quality;
+        delete img.dataset.fallbackStage;
+        this.options.get(img)?.onPaint?.(url);
+        img.dispatchEvent(new CustomEvent("canvas-image-decoded"));
+        return true;
+      } catch {
+        if (this.isCurrentImageRequest(img, request)) {
+          if (previousSrc) img.src = previousSrc;
+          else img.removeAttribute("src");
+          img.dataset.imageQuality = previousQuality;
+          img.dataset.imagePaintQuality = previousPaint;
+        }
+        return false;
+      } finally {
+        clearPaint();
+        delete img.dataset.imageUpgradePending;
+      }
     }
 
     getWorker() {
@@ -362,6 +459,7 @@
       const request = this.beginImageRequest(img, "thumbnail", source);
       const hadDisplayedImage = this.hasDisplayedImage(img);
       if (!hadDisplayedImage) img.dataset.imageQuality = "loading";
+      if (this.options.get(img)?.canvas) return this.showCanvasThumbnail(img, request, hadDisplayedImage);
       return this.requestThumbnail(source).then((item) => {
         if (!this.isCurrentImageRequest(img, request)) return item;
         if (item?.thumbnailUrl) {
@@ -381,6 +479,25 @@
         }
         return item;
       });
+    }
+
+    async showCanvasThumbnail(img, request, hadDisplayedImage) {
+      const item = await this.requestThumbnail(request.source);
+      if (!this.isCurrentImageRequest(img, request)) return item;
+      if (item?.thumbnailUrl) {
+        try {
+          const dimensions = await this.decodeSource(item.thumbnailUrl);
+          if (await this.paintCanvasSource(img, item.thumbnailUrl, request, {
+            width: item.width || dimensions.width, height: item.height || dimensions.height,
+          }, "thumbnail")) return item;
+        } catch {
+          this.thumbnailCache.delete(request.source);
+        }
+      }
+      if (!this.isCurrentImageRequest(img, request)) return null;
+      if (hadDisplayedImage && img.dataset.imageQuality !== "preview") img.dataset.requestedQuality = img.dataset.imageQuality;
+      else this.markImageError(img);
+      return null;
     }
 
     showOriginal(img) {
@@ -413,6 +530,26 @@
           continue;
         }
         this.originalActive += 1;
+        if (this.options.get(task.img)?.canvas) {
+          void this.decodeSource(task.source).then(dimensions =>
+            this.paintCanvasSource(task.img, task.source, task.request, dimensions, "original")
+          ).then(success => {
+            if (success) task.img.dispatchEvent(new CustomEvent("canvas-image-original-ready", {
+              bubbles: true, detail: { source: task.source },
+            }));
+            else if (this.isCurrentImageRequest(task.img, task.request)) this.markImageError(task.img);
+            return success;
+          }, () => {
+            if (this.isCurrentImageRequest(task.img, task.request)) this.markImageError(task.img);
+            return false;
+          }).then(success => {
+            if (this.originalPromises.get(task.img)?.promise === task.promise) this.originalPromises.delete(task.img);
+            task.resolve(success);
+            this.originalActive -= 1;
+            this.pumpOriginalQueue();
+          });
+          continue;
+        }
         const preload = new Image();
         preload.decoding = "async";
         let finished = false;
@@ -508,6 +645,7 @@
       const timer = this.unloadTimers.get(img);
       if (timer) clearTimeout(timer);
       this.unloadTimers.delete(img);
+      this.options.get(img)?.onRelease?.();
       this.options.delete(img);
       this.unload(img);
     }

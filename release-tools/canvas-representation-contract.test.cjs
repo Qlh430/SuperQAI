@@ -20,7 +20,7 @@ assert.deepEqual(
   '旧 Host 缺少滚动恢复方法时必须被接口审计识别'
 );
 
-assert.match(packager, /canvas-fullscreen-original-preview,canvas-light-visual/, '发布时必须同时装配画布 bridge 与 representation host');
+assert.match(packager, /copyLockedFiles\(sourceLock\.effective\.filter/, '发布时必须从锁定清单装配画布 bridge 与 representation host');
 assert.match(packager, /assertCanvasRepresentationCompatible\(/, '发布候选必须在写入清单前校验画布接口');
 
 console.log('canvas representation release contract passed');

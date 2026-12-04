@@ -19,7 +19,7 @@ const quantiles = values => {
 };
 const writeJSON = (file, value) => { fs.mkdirSync(path.dirname(file), { recursive:true }); fs.writeFileSync(file, JSON.stringify(value,null,2)); };
 
-async function openFixture({ baseline = false, width = 1440, height = 1050 } = {}) {
+async function openFixture({ baseline = false, width = 1440, height = 1050, preparePage } = {}) {
   const browser = await chromium.launch({ executablePath: EDGE, headless:true, args:['--disable-background-timer-throttling','--disable-renderer-backgrounding','--enable-precise-memory-info'] });
   const context = await browser.newContext({ viewport:{width,height}, reducedMotion:'no-preference' });
   const page = await context.newPage();
@@ -41,6 +41,11 @@ async function openFixture({ baseline = false, width = 1440, height = 1050 } = {
     }
     else if (/\/boards$/.test(pathname) && request.method() === 'POST') json = { ...body, id:body.id || 'dom-scaling-mock-board', revision:0, success:true };
     else if (/\/meta$/.test(pathname)) json = { revision };
+    else if (/\/export-page$/.test(pathname)) {
+      const query = new globalThis.URL(request.url()).searchParams;
+      const items = query.get("entity") === "nodes" ? [...savedModels.values()] : [...savedConnections.values()];
+      json = { items, nextCursor: null, boardRevision: revision };
+    }
     else if (/\/nodes$/.test(pathname)) {const ids=new globalThis.URL(request.url()).searchParams.getAll('nodeId');json={nodes:ids.map(id=>savedModels.get(id)).filter(Boolean),connections:[...savedConnections.values()]};}
     // No scene page is supplied: local resident rendering must work on its own.
     else if (/\/viewport$/.test(pathname)) json = { mode:'detail', nodes:[...savedModels.values()], connections:[...savedConnections.values()], complete:true, boardRevision:revision, engineVersion:'canvas-visual-fidelity-v2' };
@@ -98,6 +103,7 @@ async function openFixture({ baseline = false, width = 1440, height = 1050 } = {
     window.NeonCanvasPerformanceFlags = { ...(window.NeonCanvasPerformanceFlags || {}), ...Object.fromEntries(flags.map(key => [key,!baseline])), diagnostics:true };
   }, {baseline,flags:FLAGS});
   try {
+    await preparePage?.(page);
     await page.goto(URL,{waitUntil:'domcontentloaded',timeout:60000});
     await page.evaluate(async () => {
       await AiOsModuleLoader.ensure(['canvas-runtime','canvas-node-generator','canvas-node-minimax-h3','canvas-node-text','canvas-node-note']);
