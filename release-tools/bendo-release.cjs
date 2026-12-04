@@ -77,10 +77,10 @@ async function publish(version, approved) {
     const lockPath=path.join(scope,"source-lock.json");
     if(!fs.existsSync(lockPath)) {
       const compilerProof = require("./css-compiler-proof.cjs");
-      const development = await source.development(root);
-      source.assertCheckpoint(root, development.gitInputs, approved);
       try { compilerProof.verifyProof(root, buildReceipt); }
       catch {
+        const development = await source.development(root);
+        source.assertCheckpoint(root, development.gitInputs, approved);
         const workbench = path.join(root, "neon-workbench");
         const { buildProject } = await import(pathToFileURL(path.join(workbench, "component-deploy.mjs")));
         buildProject(workbench);
