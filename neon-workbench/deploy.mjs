@@ -196,11 +196,11 @@ if (process.argv.includes("--sync-desktop-frontend")) {
   if (fileOption.length + componentOption.length > 1 || !process.argv.slice(2).every(arg => valid.has(arg) || arg === fileOption[0] || arg === componentOption[0])) throw new Error("桌面前端同步必须单独运行。")
   const { development } = createRequire(import.meta.url)("../release-tools/release-source-sync.cjs")
   const { frontendFiles, runningBackend } = await import("./daily-workbench.mjs")
-  const { syncVerifiedDesktopFrontend, canvasPromptReferencePositions, canvasAgentReferenceChip, canvasInlineOutpaint, canvasQwenOutpaintBackend, canvasNodeClipboard, componentTargets, deployComponents } = await import("./component-deploy.mjs")
+  const { syncVerifiedDesktopFrontend, canvasPromptReferencePositions, canvasAgentReferenceChip, canvasInlineOutpaint, canvasQwenOutpaintBackend, canvasNodeClipboard, canvasImageInteraction, componentTargets, deployComponents } = await import("./component-deploy.mjs")
   const baseline = await development(resolve(source, ".."))
   if (componentOption.length) {
     const names = [...new Set(componentOption[0].slice("--components=".length).split(","))]
-    if (names.some(name => ![canvasPromptReferencePositions, canvasAgentReferenceChip, canvasInlineOutpaint, canvasNodeClipboard, "canvas-file-import-validation"].includes(name))) throw new Error("桌面定向同步必须使用已支持的前端组件。")
+    if (names.some(name => ![canvasPromptReferencePositions, canvasAgentReferenceChip, canvasInlineOutpaint, canvasNodeClipboard, canvasImageInteraction, "canvas-file-import-validation"].includes(name))) throw new Error("桌面定向同步必须使用已支持的前端组件。")
     const targets = new Set(componentTargets(names))
     const permittedStandby = new Set(["index.html", "module-manifest.js"])
     if (names.includes(canvasInlineOutpaint) && baseline.active.startsWith("dev-preview-") && !baseline.processError) {
@@ -283,16 +283,16 @@ if (backendMode) {
   const backendComponents = process.argv.find(arg => arg.startsWith('--components='))?.slice('--components='.length).split(',').filter(Boolean) || []
   const backendArgs = process.argv.slice(2).filter(arg => arg !== '--verify-components' && arg !== backendFilesArg)
   const nativeUuid = backendComponents.length === 1 && backendComponents[0] === 'browser-uuid-compatibility'
-  if (backendArgs.length !== 2 || !backendComponents.length || !nativeUuid && backendComponents.some(name => !['qwen-tts-backend', 'canvas-redraw-backend', 'canvas-qwen-outpaint-backend', 'media-naming-backend', 'minimax-h3-quality-backend', 'canvas-agent-backend', 'skill-management-backend', 'chat-backend', 'release-host-sync', 'skill-wizard-backend', 'h3-commerce-backend', 'h3-commerce-package-backend'].includes(name))) throw new Error('后端/桌面独立部署仅允许显式宿主组件，禁止叠加前端、候选或任意目标参数。')
+  if (backendArgs.length !== 2 || !backendComponents.length || !nativeUuid && backendComponents.some(name => !['qwen-tts-backend', 'canvas-redraw-backend', 'canvas-qwen-outpaint-backend', 'canvas-kandinsky-sr-backend', 'media-naming-backend', 'minimax-h3-quality-backend', 'canvas-agent-backend', 'skill-management-backend', 'chat-backend', 'release-host-sync', 'skill-wizard-backend', 'h3-commerce-backend', 'h3-commerce-package-backend'].includes(name))) throw new Error('后端/桌面独立部署仅允许显式宿主组件，禁止叠加前端、候选或任意目标参数。')
   if (backendComponents.includes('h3-commerce-package-backend') && backendComponents.length !== 1) throw new Error('H3 方案后端只能单独定向同步。')
   const { runningBackend, dailyPaths } = await import('./daily-workbench.mjs')
   await runningBackend(source)
   const portable = dailyPaths(source).portable
   const diagnostic = JSON.parse(readFileSync(join(portable, 'data/.logs/runtime-diagnostics.json'), 'utf8'))
   backendRuntime = diagnostic.appRoot
-  if (backendComponents.includes('canvas-qwen-outpaint-backend')
+  if (backendComponents.some(name => ['canvas-qwen-outpaint-backend', 'canvas-kandinsky-sr-backend'].includes(name))
     && !basename(resolve(backendRuntime, '..', '..')).startsWith('dev-preview-')) {
-    throw new Error('Qwen 扩图只允许同步已确认的开发宿主。')
+    throw new Error('图片工作流后端只允许同步已确认的开发宿主。')
   }
 }
 let dailyTarget

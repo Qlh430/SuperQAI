@@ -281,7 +281,7 @@
         timer = root.setTimeout(() => reject(new Error("图片读取超时。")), 12000);
       })]).then(() => {
         if (!image.naturalWidth || !image.naturalHeight) throw new Error("图片无法解码。");
-        return { width: image.naturalWidth, height: image.naturalHeight };
+        return { width: image.naturalWidth, height: image.naturalHeight, image };
       }).finally(() => {
         root.clearTimeout(timer);
         this.decodePromises.delete(source);
@@ -296,7 +296,7 @@
         try {
           const dimensions = await this.decodeSource(thumbnail.thumbnailUrl);
           return { url: thumbnail.thumbnailUrl, width: thumbnail.width || dimensions.width,
-            height: thumbnail.height || dimensions.height };
+            height: thumbnail.height || dimensions.height, image: dimensions.image };
         } catch {
           this.thumbnailCache.delete(source);
         }

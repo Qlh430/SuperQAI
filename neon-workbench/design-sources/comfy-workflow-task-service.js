@@ -5,6 +5,11 @@ const defaultFs = require("node:fs");
 const path = require("node:path");
 const QWEN_OUTPAINT_VERSION = "qwen2.1-turbo-outpaint-v1";
 const OUTPAINT_LONG_EDGE = 5120;
+const KANDINSKY_SCALES = Object.freeze(["2x", "4x"]);
+const KANDINSKY_NODES = Object.freeze({
+  "2": "KandinskyImageSRLoader", "3": "VAELoader", "4": "LoadImage",
+  "5": "KandinskyImageSRUpscale", "6": "SaveImage",
+});
 
 function createComfyWorkflowTaskService({
   mediaTaskService,
@@ -71,6 +76,7 @@ function createComfyWorkflowTaskService({
 
   function getWorkflowFile(workflowType) {
     if (workflowType === "seedvr2") return workflowFiles.seedvr2;
+    if (workflowType === "kandinsky-sr") return workflowFiles.kandinskySr;
     if (workflowType === "shoe-swap") return workflowFiles.shoeSwap;
     if (workflowType === "outpaint") return workflowFiles.outpaint;
     if (workflowType === "runninghub-outpaint") return workflowFiles.runninghubOutpaint;
@@ -439,6 +445,15 @@ function createComfyWorkflowTaskService({
   async function handleUpscale(req, res, workflowType = "ttp") {
     try {
       const workflowFile = getWorkflowFile(workflowType);
+      if (req.method === "GET" && workflowType === "kandinsky-sr") {
+        try {
+          await prepareKandinskyWorkflow(comfyClient.normalizeUrl());
+          sendJson(res, 200, { available: true, scales: KANDINSKY_SCALES });
+        } catch (error) {
+          sendJson(res, 503, { available: false, code: "plugin_unavailable", error: formatErrorMessage(error) });
+        }
+        return;
+      }
       if (req.method === "GET" && workflowType === "outpaint") {
         const available = fs.existsSync(workflowFile);
         sendJson(res, available ? 200 : 503, {
@@ -463,11 +478,15 @@ function createComfyWorkflowTaskService({
       }
       // 抠图默认不带工作流文件：运行时会按目标 ComfyUI 实际安装的抠图节点自动组装。
       if (workflowType !== "remove-background" && !fs.existsSync(workflowFile)) {
-        sendJson(res, 500, { error: `${workflowType} workflow file is missing.` });
+        sendJson(res, 500, { error: workflowType === "kandinsky-sr" ? "开发宿主缺少 KandinskySR 2.0 高清模板。" : `${workflowType} workflow file is missing.` });
         return;
       }
 
       const payload = await readJson(req);
+      if (workflowType === "kandinsky-sr" && !KANDINSKY_SCALES.includes(payload.scale ?? "4x")) {
+        sendJson(res, 400, { error: "高清放大倍率仅支持 2x 或 4x。" });
+        return;
+      }
       if (workflowType === "shoe-swap" && (!payload.person_image || !payload.shoe_image)) {
         sendJson(res, 400, { error: "Missing person image or shoe image." });
         return;
@@ -490,7 +509,7 @@ function createComfyWorkflowTaskService({
         images: [],
       });
 
-      const taskLabel = ({ "remove-background": "抠图", outpaint: "扩图" })[workflowType] || "放大";
+      const taskLabel = ({ "remove-background": "抠图", outpaint: "扩图", "kandinsky-sr": "高清" })[workflowType] || "放大";
       runTask(taskId, { ...payload, workflowType }).catch((error) => {
         updateWorkflowTask(taskId, {
           status: "failed",
@@ -525,6 +544,10 @@ function createComfyWorkflowTaskService({
   }
 
   async function runTask(taskId, payload) {
+    if (payload.workflowType === "kandinsky-sr") {
+      await runKandinskyTask(taskId, payload);
+      return;
+    }
     if (payload.workflowType === "shoe-swap") {
       await runShoeSwapTask(taskId, payload);
       return;
@@ -631,6 +654,62 @@ function createComfyWorkflowTaskService({
       images,
       comfy: comfyUrl,
     });
+  }
+
+  async function prepareKandinskyWorkflow(comfyUrl) {
+    const file = workflowFiles.kandinskySr;
+    if (!file || !fs.existsSync(file)) throw new Error("开发宿主缺少 KandinskySR 2.0 高清模板。");
+    // 读取并解析成该次任务独有的副本，工作流原件保留对比预览节点。
+    const workflow = JSON.parse(fs.readFileSync(file, "utf8"));
+    for (const [id, type] of Object.entries(KANDINSKY_NODES)) {
+      if (workflow[id]?.class_type !== type || !workflow[id].inputs) throw new Error(`高清模板缺少节点 ${id}（${type}）。`);
+    }
+    if (workflow["103"]?.class_type === "Image Comparer (rgthree)") delete workflow["103"];
+    let info;
+    try {
+      info = await comfyClient.fetchObjectInfo(comfyUrl);
+    } catch {
+      throw new Error("无法读取 ComfyUI 节点列表，请检查当前服务连接。");
+    }
+    const missing = [...new Set(Object.values(workflow).map(node => node.class_type))].filter(type => !Object.hasOwn(info, type));
+    if (missing.length) throw new Error(`ComfyUI 缺少高清工作流节点：${missing.join("、")}。`);
+    const hasOption = (type, key, value) => {
+      const field = info[type].input?.required?.[key] || info[type].input?.optional?.[key];
+      const choices = Array.isArray(field?.[0]) ? field[0] : Array.isArray(field?.options) ? field.options : field?.[1]?.options;
+      return Array.isArray(choices) && choices.includes(value);
+    };
+    const model = workflow["2"].inputs.model, vae = workflow["3"].inputs.vae_name;
+    if (!hasOption(KANDINSKY_NODES["2"], "model", model)) throw new Error(`ComfyUI 缺少高清模型：${model}。`);
+    if (!hasOption(KANDINSKY_NODES["3"], "vae_name", vae)) throw new Error(`ComfyUI 缺少高清 VAE：${vae}。`);
+    if (!KANDINSKY_SCALES.every(scale => hasOption(KANDINSKY_NODES["5"], "scale", scale))
+      || !hasOption(KANDINSKY_NODES["5"], "kernels", workflow["5"].inputs.kernels)) {
+      throw new Error("当前 KandinskySR 节点版本不支持所需放大倍率或 exact 内核。");
+    }
+    return workflow;
+  }
+
+  async function runKandinskyTask(taskId, payload) {
+    const scale = payload.scale ?? "4x";
+    if (!KANDINSKY_SCALES.includes(scale)) throw new Error("高清放大倍率仅支持 2x 或 4x。");
+    const comfyUrl = comfyClient.normalizeUrl();
+    updateWorkflowTask(taskId, { status: "running", progress: 10, message: "正在检查 KandinskySR 2.0 工作流..." });
+    const workflow = await prepareKandinskyWorkflow(comfyUrl);
+    updateWorkflowTask(taskId, { progress: 20, message: "正在上传原图到 ComfyUI..." });
+    const token = makeUploadToken(taskId);
+    const uploaded = await comfyClient.uploadDataUrl(comfyUrl, payload.image, makeUploadFilename(payload.name || "kandinsky_input.png", token));
+    const outputPrefix = `kandinsky_sr_${token}`;
+    workflow["4"].inputs.image = uploaded.subfolder ? `${uploaded.subfolder}/${uploaded.name}` : uploaded.name;
+    workflow["5"].inputs.scale = scale;
+    workflow["6"].inputs.filename_prefix = outputPrefix;
+    const promptId = await comfyClient.submitPrompt(comfyUrl, workflow);
+    updateWorkflowTask(taskId, { progress: 35, message: "ComfyUI 已接收高清任务，正在排队或运行...",
+      workflow_type: "kandinsky-sr", prompt_id: promptId, scale, input: workflow["4"].inputs.image });
+    const history = await comfyClient.waitForHistory(comfyUrl, promptId, status => updateWorkflowTask(taskId, status));
+    updateWorkflowTask(taskId, { progress: 94, message: "正在保存高清图片..." });
+    const images = await saveTaskImages(taskId, comfyUrl, history, outputPrefix + "_", ["6"],
+      { strictPreferred: true, filenamePrefix: outputPrefix });
+    if (!images.length) throw new Error("KandinskySR 任务已完成，保存节点没有返回图片。");
+    updateWorkflowTask(taskId, { status: "success", progress: 100, message: "高清完成。", images, comfy: comfyUrl });
   }
 
   // ComfyUI 抠图：优先用 workflows/background-removal.json（用户自备工作流），

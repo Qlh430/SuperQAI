@@ -1,6 +1,16 @@
 (function (root) {
   'use strict';
   const resolutions = [2048, 4096];
+  const scales = ['2x', '4x'];
+  root.CanvasFeatureRegistry.registerTool({
+    id: 'quality',
+    open: ({ node, button }) => root.openCanvasImageQualityMenu(node, button),
+    close: () => root.document.querySelectorAll('.flora-image-quality-menu').forEach(menu => {
+      const node = menu.closest('.canvas-node');
+      if (node) root.closeCanvasImageQualityMenu(node);
+      else menu.remove();
+    }),
+  });
   async function inspect({ signal } = {}) {
     try {
       const response = await root.fetch('/api/upscale2', { cache: 'no-store', signal });
@@ -25,6 +35,27 @@
         return { ok: false, state: 'failed', code: 'invalid_arguments', error: '超清长边仅支持 2K 或 4K。' };
       }
       return root.runCanvasImageTool(node, 'upscale', { resolution, signal, guard, onProgress, expectedSource, structured: true });
+    },
+  });
+  root.CanvasFeatureRegistry.registerTool({
+    id: 'kandinsky-sr',
+    open: ({ node }) => root.openCanvasImageToolPanel(node, 'kandinsky-sr', { scales }),
+    close: () => root.document.querySelectorAll('.canvas-node[data-flora-tool-panel="kandinsky-sr"]').forEach(node => root.closeCanvasImageToolPanel(node)),
+    async inspect({ signal } = {}) {
+      try {
+        const response = await root.fetch('/api/kandinsky-sr', { cache: 'no-store', signal });
+        const data = await response.json();
+        return response.ok && data.available === true && scales.every(scale => data.scales?.includes(scale))
+          ? { ok: true, available: true, input: 'image', scales }
+          : { ok: false, state: 'unavailable', code: 'plugin_unavailable', error: data.error || 'KandinskySR 高清暂不可用。' };
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        return { ok: false, state: 'unavailable', code: 'plugin_unavailable', error: '无法连接 KandinskySR 高清服务。' };
+      }
+    },
+    async execute({ node, scale = '4x', signal, guard, onProgress, expectedSource }) {
+      if (!scales.includes(scale)) return { ok: false, state: 'failed', code: 'invalid_arguments', error: '高清放大倍率仅支持 2x 或 4x。' };
+      return root.runCanvasImageTool(node, 'kandinsky-sr', { scale, signal, guard, onProgress, expectedSource, structured: true });
     },
   });
 })(window);

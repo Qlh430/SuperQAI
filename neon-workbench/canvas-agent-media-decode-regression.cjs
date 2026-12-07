@@ -25,7 +25,13 @@ async function measure(assets) {
         contentType: 'application/javascript', body: fs.readFileSync(path.join(assets, 'script.js')),
       }));
     }
-    await page.route('**/output/agent-decode.mp4', route => route.fulfill({ contentType: 'video/mp4', body: video }));
+    await page.route('**/output/agent-decode.mp4', route => {
+      const range = /bytes=(\d+)-(\d*)/.exec(route.request().headers().range || '');
+      if (!range) return route.fulfill({ contentType: 'video/mp4', body: video });
+      const start = Number(range[1]), end = range[2] ? Math.min(Number(range[2]), video.length - 1) : video.length - 1;
+      return route.fulfill({ status: 206, contentType: 'video/mp4', body: video.subarray(start, end + 1),
+        headers: { 'Accept-Ranges': 'bytes', 'Content-Range': `bytes ${start}-${end}/${video.length}` } });
+    });
   } });
   try {
     const { page, context } = fixture;
@@ -63,7 +69,10 @@ async function measure(assets) {
       __qaAttachVideo(id);
       observe();
     }, id);
-    await settle(page, 750);
+    if (assets === stage) await page.locator('#canvasAgentContext img.canvas-agent-video-cover.is-loaded').waitFor();
+    else await settle(page, 750);
+    const requestsBeforePan = queries.length;
+    const playersBeforePan = players.size;
     await page.mouse.move(105, 450);
     await page.mouse.down({ button: 'middle' });
     await page.mouse.move(165, 490, { steps: 18 });
@@ -73,6 +82,8 @@ async function measure(assets) {
     return {
       ...(await page.evaluate(() => __agentMedia)), mediaRequests: queries.length,
       decoderPlayers: [...players.values()].filter(props => props.kVideoDecoderName).map(props => props.kVideoDecoderName),
+      addedRequestsDuringPan: queries.length - requestsBeforePan,
+      addedPlayersDuringPan: players.size - playersBeforePan,
     };
   } finally {
     await fixture.close();
@@ -80,10 +91,12 @@ async function measure(assets) {
 }
 
 (async () => {
-  assert.ok(before, '请传入修复前固定工作台备份路径');
-  const results = { before: await measure(path.resolve(before)), after: await measure(stage) };
-  assert.ok(results.before.elements >= 1);
-  assert.deepEqual(results.after, { elements: 0, decodedFrames: 0, mediaRequests: 0, decoderPlayers: [] });
+  const results = { ...(before ? { before: await measure(path.resolve(before)) } : {}), after: await measure(stage) };
+  assert.equal(results.after.elements, 0);
+  assert.equal(results.after.decodedFrames, 0);
+  assert.equal(results.after.decoderPlayers.length, 1, '只为缺少封面的视频解码一次');
+  assert.equal(results.after.addedRequestsDuringPan, 0);
+  assert.equal(results.after.addedPlayersDuringPan, 0);
   writeJSON(output, results);
   console.log(JSON.stringify(results));
 })().catch(err => { console.error(err); process.exitCode = 1; });

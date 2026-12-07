@@ -2214,6 +2214,25 @@ body.canvas-agent-panel-resizing .canvas-workspace * {
   display: none;
 }
 
+.has-agent-video-cover {
+  position: relative;
+}
+
+.has-agent-video-cover > img.canvas-agent-video-cover {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  object-fit: cover;
+  pointer-events: none;
+  visibility: hidden;
+}
+
+.has-agent-video-cover > img.canvas-agent-video-cover.is-loaded {
+  visibility: visible;
+}
+
 .canvas-agent-context-preview:hover,
 .canvas-agent-context-video:hover {
   outline: 1px solid var(--agent-neutral-focus);

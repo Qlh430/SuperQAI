@@ -398,6 +398,7 @@ const getComfyWorkflowTaskService = createLazyValue(() => createComfyWorkflowTas
   workflowFiles: {
     ttp: UPSCALE_WORKFLOW_FILE,
     seedvr2: UPSCALE2_WORKFLOW_FILE,
+    kandinskySr: path.join(WORKFLOW_DIR, "kandinsky-sr-2.0.json"),
     shoeSwap: SHOE_SWAP_WORKFLOW_FILE,
     outpaint: OUTPAINT_WORKFLOW_FILE,
     runninghubOutpaint: RUNNINGHUB_OUTPAINT_WORKFLOW_FILE,

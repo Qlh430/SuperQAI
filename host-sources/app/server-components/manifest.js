@@ -147,6 +147,7 @@ const SERVER_COMPONENT_MANIFEST = Object.freeze([
     routePrefixes: [
       "/api/upscale",
       "/api/upscale2",
+      "/api/kandinsky-sr",
       "/api/videos",
       "/api/outpaint",
       "/api/runninghub-outpaint",

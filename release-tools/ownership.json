@@ -26330,6 +26330,21 @@
       "origin": "current-runtime-source-promoted"
     },
     {
+      "path": "workflows/kandinsky-sr-2.0.json",
+      "owner": "content-assets",
+      "recipe": "copy",
+      "inputs": [
+        {
+          "path": "host-sources/app/workflows/kandinsky-sr-2.0.json",
+          "size": 2400,
+          "sha256": "068eddc2ea88ca81ad03ba6bc641c3677643e65f83fbccb7c78040109c3bb57"
+        }
+      ],
+      "size": 2400,
+      "sha256": "068eddc2ea88ca81ad03ba6bc641c3677643e65f83fbccb7c78040109c3bb57",
+      "origin": "current-runtime-source-promoted"
+    },
+    {
       "path": "workflows/SeedVR2高清放大工作流_api.json",
       "owner": "content-assets",
       "recipe": "copy",

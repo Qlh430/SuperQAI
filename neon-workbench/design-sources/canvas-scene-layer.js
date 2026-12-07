@@ -253,10 +253,14 @@
         || topLeft.y > renderBounds.bottom
       )) return false;
       const rich = node.representation !== 'canvas' && width >= 140;
-      const bodySurface = geometry?.bodySurface ?? true;
+      const visual = node.visualContent || visuals?.project(node);
+      const paintOptions = {theme:this.theme,resolveTexture,node,cachedOnly:!textured};
+      const imageSurface = visuals?.resolveImageSurface?.(visual, geometry, paintOptions);
+      const fullImage = Boolean(imageSurface?.fillsBounds);
+      const bodySurface = (geometry?.bodySurface ?? true) && !fullImage;
       const isGroup = node.kind === 'group';
       if (bodySurface) {
-          context.fillStyle = node.kind==='note' ? (node.visualContent || visuals?.project(node))?.paperColor || '#e6d990'
+          context.fillStyle = node.kind==='note' ? visual?.paperColor || '#e6d990'
             : isGroup ? 'rgba(255,255,255,.06)' : this.theme?.card || SURFACES[String(node.kind || "")] || "#1a1a1a";
         context.beginPath();
         const radius = Math.min(finite(geometry?.borderRadius, 16) * scale, width / 2, height / 2);
@@ -273,7 +277,7 @@
         context.stroke();
       }
       if (visuals && geometry) {
-        visuals.paint(context, node.visualContent || visuals.project(node), geometry, transform, {theme:this.theme,resolveTexture,node,cachedOnly:!textured});
+        visuals.paint(context, visual, geometry, transform, {...paintOptions,imageSurface});
       } else if (ready) {
         context.save();
         context.beginPath();context.roundRect(mediaTopLeft.x, mediaTopLeft.y, mediaWidth, mediaHeight, Math.min(finite(geometry?.borderRadius, 16) * scale, mediaWidth / 2, mediaHeight / 2));context.clip();
@@ -344,6 +348,7 @@
       this.hitRegions.push({
         id: String(node.id),
         item: node,
+        imageRadius: fullImage ? Math.min(finite(geometry?.borderRadius, 16) * scale, width / 2, height / 2) : 0,
         // Hit regions are kept in viewport coordinates while the backing canvas
         // draws at an offset padded origin.
         left: topLeft.x - this.padding,
@@ -464,7 +469,17 @@
         if (!rendered) return;
         renderedNodeCount += 1;
         const region = this.hitRegions.at(-1);
-        if (region?.id === String(node.id) && selectedIds.has(region.id) && node.visualGeometry?.bodySurface === false) {
+        if (region?.id !== String(node.id)) return;
+        const selected = selectedIds.has(region.id);
+        const highlight = ['selected','focused','connecting'].includes(node.visualState);
+        if (region.imageRadius && (selected || highlight)) {
+          context.strokeStyle = this.theme.primary;
+          context.lineWidth = Math.min(2, Math.max(1, 2 * drawTransform.scale));
+          context.beginPath();
+          context.roundRect(region.left + this.padding, region.top + this.padding, region.right - region.left,
+            region.bottom - region.top, region.imageRadius);
+          context.stroke();
+        } else if (selected && node.visualGeometry?.bodySurface === false) {
           context.strokeStyle = this.theme.primary;
           context.lineWidth = 2;
           context.strokeRect(region.left + this.padding, region.top + this.padding, region.right - region.left, region.bottom - region.top);

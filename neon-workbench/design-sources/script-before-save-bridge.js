@@ -33,6 +33,7 @@ const MINIMAX_H3_LOCAL_MODELS = Object.freeze([
 ]);
 const UPSCALE_API_URL = "/api/upscale";
 const UPSCALE2_API_URL = "/api/upscale2";
+const KANDINSKY_SR_API_URL = "/api/kandinsky-sr";
 const SHOE_SWAP_API_URL = "/api/shoe-swap";
 const OUTPAINT_API_URL = "/api/outpaint";
 const RUNNINGHUB_OUTPAINT_API_URL = "/api/runninghub-outpaint";
@@ -471,7 +472,6 @@ const canvasState = {
   y: 0,
   nextNode: 1,
   activeNode: null,
-  activeStackNodeId: "",
   menuPoint: null,
   imageContextNode: null,
   imageContextMemberId: "",
@@ -844,6 +844,7 @@ function rememberCanvasIncomingOutput(key, output) {
 const canvasPersistedConnections = new Map();
 let canvasVisibleConnectionBaselineIds = new Set();
 let canvasOperationFlushPromise = null;
+const canvasOperationsInFlight = new Set();
 
 function updateCanvasViewportStatus(status = {}) {
   if (status.state === "error") {
@@ -993,6 +994,7 @@ async function beginCanvasSceneNodeInteraction(event, hit, { preview = false, pr
     if (!event.ctrlKey && !preserveSelection) {
       // A deliberate single click opens the original node UI. Bulk selection
       // remains a lightweight operation and does not hydrate every member.
+      if (pointerStart.button === 0) bringCanvasModelToFront(getCanvasNodeModel(id) || model);
       const node = openCanvasNodeInteraction(id);
       if (node) beginCanvasNodeDrag(event, node, { initialMove: latestMove, initialEnd: ended });
       if (node && clickToPlay) window.CanvasFloraNodeShell?.playMedia?.(node);
@@ -1033,9 +1035,7 @@ async function beginCanvasSceneNodeInteraction(event, hit, { preview = false, pr
     } else {
       if (!event.ctrlKey && !preserveSelection) clearCanvasSelection();
       canvasState.selectedIds.add(id);
-      // Preserve additive selection and its existing stacking behavior.
-      const selectedModel=bringCanvasModelToFront(model);
-      canvasVirtualStore.upsert(selectedModel);
+      const selectedModel = getCanvasNodeModel(id) || model;
       canvasState.selectedSceneItems.set(id,selectedModel);
       const mounted=canvasVirtualStore.getMounted(id);
       if(mounted)mounted.dataset.zOrder=String(selectedModel.zOrder||0);
@@ -1072,7 +1072,7 @@ async function beginCanvasSceneNodeInteraction(event, hit, { preview = false, pr
     pinCanvasNode(hit.id);
     const node = ensureCanvasNodeMounted(hit.id);
     if (!node) return;
-    bringCanvasNodeToFront(node);
+    if (event.button === 0 && !event.ctrlKey && !preview && !preserveSelection) bringCanvasNodeToFront(node);
     if (event.ctrlKey) toggleCanvasNodeSelection(node);
     else if (preserveSelection) addCanvasNodeToSelection(node);
     else selectCanvasNode(node);
@@ -1123,8 +1123,8 @@ function ensureCanvasSceneLayer() {
   return canvasSceneLayer;
 }
 
-// A single transient raster sits between idle DOM and active editors. Selected
-// group members remain Canvas/Light; raising a group never hydrates its members.
+// Keep the interaction raster below mounted nodes. It only hosts sprites that
+// can be split from the base raster without reversing an overlap.
 let canvasInteractionLayer = null;
 function getCanvasInteractionIds() {
   const ids = new Set(canvasState.selectedIds);
@@ -1142,7 +1142,7 @@ function ensureCanvasInteractionLayer() {
   if (!plane) return null;
   const wrapper = document.createElement('div');
   wrapper.id = 'canvasInteractionRaster';
-  wrapper.style.cssText = 'position:absolute;left:0;top:0;z-index:500000;pointer-events:none;transform-origin:0 0;';
+  wrapper.style.cssText = 'position:absolute;left:0;top:0;z-index:1;pointer-events:none;transform-origin:0 0;';
   const canvas = document.createElement('canvas');
   canvas.className = 'canvas-scene-layer';
   canvas.setAttribute('aria-hidden', 'true');
@@ -1359,10 +1359,30 @@ function renderCanvasSceneLayer() {
   layer.resize(width, height, padding);
   const visualNodes = getCanvasSceneVisualNodes(page);
   const activeIds = getCanvasInteractionIds();
-  const activeRows = visualNodes.filter(node => activeIds.has(String(node.id)));
+  const activeRows = [];
+  let baseRows = visualNodes;
+  if (visualNodes.some(node => activeIds.has(String(node.id)))) {
+    baseRows = [];
+    const sorted = [...visualNodes].sort((a, b) => Number(b.kind !== "group") - Number(a.kind !== "group") || compareCanvasStackOrder(b, a));
+    const boundsCache = new Map();
+    const boundsOf = node => {
+      if (!boundsCache.has(node)) boundsCache.set(node, (node.visualGeometry || resolveNodeVisualGeometry(node))?.outerBounds);
+      return boundsCache.get(node);
+    };
+    for (const node of sorted) {
+      const bounds = activeIds.has(String(node.id)) && boundsOf(node);
+      if (bounds && !baseRows.some(other => {
+        const otherBounds = boundsOf(other);
+        return otherBounds && CanvasGeometryRules.rectsIntersect(bounds, otherBounds);
+      })) activeRows.push(node);
+      else baseRows.push(node);
+    }
+    baseRows.reverse();
+    activeRows.reverse();
+  }
   const interaction = activeRows.length ? ensureCanvasInteractionLayer() : canvasInteractionLayer;
   const renderOptions = {
-    visualNodes: visualNodes.filter(node => !activeIds.has(String(node.id))),
+    visualNodes: baseRows,
     visualConnections: getCanvasSceneConnectionSegments(page),
     texturedNodeIds: (page.texturedNodeIds || []).slice(0, 256),
     selectedIds: canvasState.selectedIds,
@@ -5862,6 +5882,17 @@ function initializeCanvasBoard() {
   });
 
   viewport.addEventListener("pointerdown", (event) => {
+    // Canvas gestures cancel the default pointer action, so Chromium may keep
+    // the Agent editor focused even after the user selects a canvas node.
+    if ((event.button === 0 || event.button === 2)
+      && document.activeElement?.id === "canvasAgentPrompt"
+      && !event.target.closest("#canvasAgentPanel, #canvasAgentMaterialPicker")) {
+      if (!viewport.hasAttribute("tabindex")) viewport.tabIndex = -1;
+      viewport.focus({ preventScroll: true });
+    }
+  }, { capture: true });
+
+  viewport.addEventListener("pointerdown", (event) => {
     if (event.button !== 1) return;
     event.stopImmediatePropagation();
     beginCanvasPan(event);
@@ -5884,7 +5915,8 @@ function initializeCanvasBoard() {
     const editingNote = document.activeElement?.closest?.('.canvas-note-text[contenteditable="true"]');
     if (editingNote && !editingNote.contains(event.target) && !event.target.closest(".canvas-note-palette")) editingNote.blur();
     if (node && plane.contains(node)) {
-      bringCanvasNodeToFront(node);
+      if (event.button === 0 && !event.ctrlKey && !event.metaKey
+        && !(canvasState.selectedIds.size > 1 && canvasState.selectedIds.has(node.dataset.id))) bringCanvasNodeToFront(node);
       // 标题、历史、媒体按钮会阻止冒泡；点其它节点时仍需退出原组选择。
       if (event.button === 0 && !event.ctrlKey && !canvasState.selectedIds.has(node.dataset.id)
         && canvasState.activeNode?.classList.contains("canvas-node-group")) selectCanvasNode(node);
@@ -5897,14 +5929,13 @@ function initializeCanvasBoard() {
     }
   });
 
-  // The promoted raster is inert. Resolve its actual pixel owner before an
-  // idle DOM node underneath can consume the selection/drag.
+  // Raster nodes have no DOM target. Mounted nodes own their visible pixels.
   viewport.addEventListener('pointerdown', event => {
     if (event.button !== 0 || !canvasInteractionLayer || event.target.closest('.canvas-port,button,input,textarea,[contenteditable="true"]')) return;
     const point = getCanvasViewportPoint(viewport, event);
     const hit = canvasInteractionLayer.hitTest(point.x, point.y);
     const direct = event.target.closest('.canvas-node');
-    if (!hit || getCanvasInteractionIds().has(String(direct?.dataset.id))) return;
+    if (!hit || direct) return;
     event.preventDefault();event.stopImmediatePropagation();
     if (!event.ctrlKey && canvasState.selectedIds.size > 1 && canvasState.selectedIds.has(String(hit.id))) {
       beginCanvasSceneSelectionDrag(event);
@@ -6011,7 +6042,6 @@ function initializeCanvasBoard() {
         beginCanvasSceneSelectionDrag(event);
         return;
       }
-      if (event.button === 0) bringCanvasNodeToFront(node);
       if (!node.classList.contains("is-selected")) selectCanvasNode(node);
       beginCanvasNodeDrag(event, node);
       return;
@@ -18505,6 +18535,7 @@ async function runCanvasComfyNode(node, options) {
 // 结果作为新的图片节点落在原节点右侧，不覆盖原图。
 const CANVAS_IMAGE_TOOL_LABELS = Object.freeze({
   upscale: "放大图片",
+  "kandinsky-sr": "高清图片",
   outpaint: "扩展图片区域",
   angle: "调整拍摄角度",
 });
@@ -18873,6 +18904,7 @@ function positionCanvasImageToolPanel(node, { reveal = true } = {}) {
 
 function closeCanvasImageToolPanel(node) {
   if (!node) return;
+  closeCanvasImageQualityMenu(node);
   const observers = canvasImageToolPanelObservers.get(node);
   if (observers) {
     window.removeEventListener("resize", observers.onResize);
@@ -18880,9 +18912,72 @@ function closeCanvasImageToolPanel(node) {
   }
   canvasImageToolPanelObservers.delete(node);
   node.querySelectorAll(":scope > .flora-node-shell > .flora-node-tool-panel").forEach((panel) => panel.remove());
-  node.querySelectorAll('[data-flora-action="upscale"], [data-flora-action="outpaint"], [data-flora-action="angle"]')
+  node.querySelectorAll('[data-flora-action="quality"], [data-flora-action="outpaint"], [data-flora-action="angle"]')
     .forEach((button) => button.setAttribute("aria-expanded", "false"));
   delete node.dataset.floraToolPanel;
+}
+
+function closeCanvasImageQualityMenu(node) {
+  const toolbar = node?.querySelector(":scope > .flora-node-shell > .flora-node-toolbar");
+  const menu = toolbar?.querySelector(":scope > .flora-image-quality-menu");
+  if (!menu) return;
+  document.removeEventListener("pointerdown", menu.dismissOnOutside, true);
+  menu.remove();
+  toolbar.querySelector('[data-flora-action="quality"]')?.setAttribute("aria-expanded", "false");
+  if (canvasImageToolInteraction?.node === node && canvasImageToolInteraction?.tool === "quality") canvasImageToolInteraction = null;
+}
+
+async function openCanvasImageQualityMenu(node, button) {
+  if (!node?.classList?.contains("canvas-node") || !button?.isConnected) return false;
+  const toolbar = button.closest(".flora-node-toolbar");
+  if (!toolbar) return false;
+  const existing = toolbar.querySelector(":scope > .flora-image-quality-menu");
+  if (existing) {
+    closeCanvasImageQualityMenu(node);
+    return true;
+  }
+  beginCanvasImageToolInteraction(node, "quality");
+  const menu = document.createElement("div");
+  menu.className = "flora-image-quality-menu";
+  menu.style.left = `${button.offsetLeft}px`;
+  menu.setAttribute("role", "menu");
+  menu.setAttribute("aria-label", "画质");
+  menu.addEventListener("pointerdown", event => event.stopPropagation());
+  menu.addEventListener("click", event => event.stopPropagation());
+  for (const [tool, label, icon] of [
+    ["upscale", "放大", "maximize"],
+    ["kandinsky-sr", "高清", "sparkles"],
+  ]) {
+    const item = document.createElement("button");
+    item.type = "button";
+    item.className = "flora-image-quality-item";
+    item.dataset.qualityTool = tool;
+    item.setAttribute("role", "menuitem");
+    item.setAttribute("aria-label", label);
+    const glyph = document.createElement("i");
+    glyph.dataset.lucide = icon;
+    const text = document.createElement("span");
+    text.textContent = label;
+    item.append(glyph, text);
+    item.addEventListener("click", async event => {
+      event.stopPropagation();
+      closeCanvasImageQualityMenu(node);
+      const result = await window.CanvasFeatureRegistry?.openTool?.(tool, {
+        node,
+        onError: error => setCanvasNodeStatus(node, error?.message || `${label}功能暂不可用。`),
+      });
+      if (result === false) setCanvasNodeStatus(node, `${label}功能暂不可用。`);
+    });
+    menu.append(item);
+  }
+  menu.dismissOnOutside = event => {
+    if (!button.contains(event.target) && !menu.contains(event.target)) closeCanvasImageQualityMenu(node);
+  };
+  document.addEventListener("pointerdown", menu.dismissOnOutside, true);
+  toolbar.append(menu);
+  button.setAttribute("aria-expanded", "true");
+  window.lucide?.createIcons?.({ root: menu, attrs: { "aria-hidden": "true", "stroke-width": 1.8 } });
+  return true;
 }
 
 // 工具栏工具的参数面板：点按钮展开，面板里的「执行」才真正提交。
@@ -18924,20 +19019,23 @@ function openCanvasImageToolPanel(node, tool, options = {}) {
 
   const body = document.createElement("div");
   body.className = "flora-node-tool-panel-body";
-  if (tool === "upscale") {
+  if (tool === "upscale" || tool === "kandinsky-sr") {
     const field = document.createElement("label");
     field.className = "flora-node-tool-field";
     const label = document.createElement("span");
-    label.textContent = "目标长边";
+    label.textContent = tool === "kandinsky-sr" ? "放大倍率" : "目标长边";
     const select = document.createElement("select");
-    (options.resolutions || [2048, 4096]).forEach(value => {
+    const values = tool === "kandinsky-sr" ? (options.scales || ["2x", "4x"]) : (options.resolutions || [2048, 4096]);
+    values.forEach(value => {
       const option = document.createElement("option");
       option.value = String(value);
-      option.textContent = `${value / 1024}K`;
+      option.textContent = tool === "kandinsky-sr" ? value : `${value / 1024}K`;
       select.append(option);
     });
-    select.value = normalizeCanvasComfyResolution(node.dataset.comfyResolution || "2048") === "2048" ? "2048" : "4096";
-    select.addEventListener("change", () => {
+    select.value = tool === "kandinsky-sr"
+      ? "4x"
+      : normalizeCanvasComfyResolution(node.dataset.comfyResolution || "2048") === "2048" ? "2048" : "4096";
+    if (tool === "upscale") select.addEventListener("change", () => {
       node.dataset.comfyResolution = select.value;
       scheduleCanvasSave();
     });
@@ -18971,10 +19069,14 @@ function openCanvasImageToolPanel(node, tool, options = {}) {
   submit.addEventListener("click", async (event) => {
     event.stopPropagation();
     submit.disabled = true;
-    const resolution = Number(body.querySelector("select")?.value || 2048);
+    const choice = body.querySelector("select")?.value || (tool === "kandinsky-sr" ? "4x" : "2048");
+    const resolution = Number(choice);
     closeCanvasImageToolPanel(node);
     if (tool === "upscale" && window.CanvasFeatureRegistry?.hasTool(tool)) {
-      const result = await window.CanvasFeatureRegistry.callTool(tool, "execute", { node, resolution });
+      const result = await window.CanvasFeatureRegistry.callTool(tool, "execute", { node, resolution: Number(choice) });
+      if (!result.ok) setCanvasNodeStatus(node, result.error);
+    } else if (tool === "kandinsky-sr" && window.CanvasFeatureRegistry?.hasTool(tool)) {
+      const result = await window.CanvasFeatureRegistry.callTool(tool, "execute", { node, scale: choice });
       if (!result.ok) setCanvasNodeStatus(node, result.error);
     } else {
       await runCanvasImageTool(node, tool, { resolution });
@@ -18998,13 +19100,16 @@ function openCanvasImageToolPanel(node, tool, options = {}) {
   return true;
 }
 
-function resolveCanvasImageToolSource(node, { preferOriginal = false } = {}) {
+function resolveCanvasImageToolSource(node, { preferOriginal = false, requireOriginal = false } = {}) {
   if (!node?.classList?.contains("canvas-node")) return null;
   const output = getCanvasNodeOutput(node);
   const image = node.querySelector(".canvas-image-upload img, .canvas-node-result img, .canvas-media-shell img, img");
-  const url = node.dataset.resultSrc || (preferOriginal ? output?.originalUrl || node.dataset.originalSrc : "")
-    || output?.url || node.dataset.imageSrc || node.dataset.originalSrc
-    || image?.getAttribute?.("data-original-src") || image?.getAttribute?.("src") || "";
+  const url = requireOriginal
+    ? node.dataset.resultDownloadUrl || output?.originalUrl || node.dataset.originalSrc
+      || image?.getAttribute("data-original-src") || node.dataset.resultSrc || node.dataset.imageSrc || ""
+    : node.dataset.resultSrc || (preferOriginal ? output?.originalUrl || node.dataset.originalSrc : "")
+      || output?.url || node.dataset.imageSrc || node.dataset.originalSrc
+      || image?.getAttribute("data-original-src") || image?.getAttribute("src") || "";
   if (!url) return null;
   return {
     url,
@@ -19044,7 +19149,7 @@ function findCanvasImageToolResultPoint(node, index = 0, { tool = "", displayWid
 }
 
 // 五种图片工具共用真实生成节点的结果、历史和来源接线；必须先接线再写入图片。
-function createCanvasImageToolResultNode(sourceNode, image, { point, connectSource = true, displaySize, tool } = {}) {
+function createCanvasImageToolResultNode(sourceNode, image, { point, connectSource = true, displaySize, tool, prepared } = {}) {
   if (!displaySize && tool === "angle" && sourceNode) {
     const bounds = getCanvasNodeBox(sourceNode);
     const media = sourceNode.querySelector?.(".canvas-node-result:not([hidden]), .canvas-image-upload:not([hidden]), .canvas-assets-body:not([hidden]), .canvas-media-shell:not([hidden])");
@@ -19076,15 +19181,15 @@ function createCanvasImageToolResultNode(sourceNode, image, { point, connectSour
     if (tool === "angle") node.dataset.floraAngleResult = "true";
   }
   if (connectSource && sourceNode?.isConnected) connectCanvasNodes(sourceNode.dataset.id, node.dataset.id, "input", "output");
-  if (image?.src || image?.savedUrl) writeCanvasImageToolResult(node, image);
+  if (image?.src || image?.savedUrl) writeCanvasImageToolResult(node, image, prepared);
   applyCanvasNodeSize(node);
   return node;
 }
 
-function writeCanvasImageToolResult(node, image) {
+function writeCanvasImageToolResult(node, image, prepared) {
   const item = { ...image, id: image.id || createId(), kind: "image", src: image.src || image.savedUrl,
     savedUrl: image.savedUrl || image.src, createdAt: image.createdAt || new Date().toISOString() };
-  updateCanvasGenerationResult(node, item);
+  updateCanvasGenerationResult(node, item, prepared);
   window.FloraGenerationHistory?.add(node, item);
   node.dataset.imageName = image.name || "生成结果.png";
   const title = node.querySelector(":scope > .canvas-node-bar .canvas-node-title");
@@ -19167,7 +19272,10 @@ async function runCanvasImageTool(node, tool, options = {}) {
   const fail = (error, code = "tool_failed", state = "failed", extra = {}) => structured
     ? { ok: false, state, code, error, ...extra } : false;
   guard?.assertActive();
-  const source = resolveCanvasImageToolSource(node, { preferOriginal: tool === "upscale" || tool === "outpaint" });
+  const source = resolveCanvasImageToolSource(node, {
+    preferOriginal: tool === "upscale" || tool === "outpaint",
+    requireOriginal: tool === "kandinsky-sr",
+  });
   if (!source) {
     setCanvasNodeStatus(node, "请先让节点上有一张图片再使用这个工具。");
     return fail("目标节点没有可用图片。", "image_required", "waiting-input");
@@ -19178,19 +19286,24 @@ async function runCanvasImageTool(node, tool, options = {}) {
     return fail(message, "source_changed");
   }
   const resolution = options.resolution ?? Number(node.dataset.comfyResolution || 2048);
+  const scale = options.scale ?? "4x";
   if (tool === "upscale" && ![2048, 4096].includes(resolution)) return fail("超清长边仅支持 2K 或 4K。", "invalid_arguments");
+  if (tool === "kandinsky-sr" && !["2x", "4x"].includes(scale)) return fail("高清放大倍率仅支持 2x 或 4x。", "invalid_arguments");
   if (signal?.aborted) return fail("已取消，未提交任务。", "cancelled", "cancelled");
-  if (tool === "upscale" && [...canvasImageToolJobs.values()].some(job => job.sourceNode === node && job.tool === tool)) {
-    return fail("这张图片已有超清任务在执行，未重复提交。", "task_running", "running");
+  if (["upscale", "kandinsky-sr"].includes(tool) && [...canvasImageToolJobs.values()].some(job =>
+    job.sourceNode === node && ["upscale", "kandinsky-sr"].includes(job.tool))) {
+    return fail("这张图片已有画质任务在执行，未重复提交。", "task_running", "running");
   }
   const apiUrl = ({
     upscale: UPSCALE2_API_URL,
+    "kandinsky-sr": KANDINSKY_SR_API_URL,
     outpaint: OUTPAINT_API_URL,
     angle: QWEN_EDIT_ANGLE_API_URL,
   })[tool];
   if (!apiUrl) return fail("该画布工具暂不可用。", "plugin_unavailable", "unavailable");
-  const toolLabel = ({ upscale: "放大", outpaint: "扩图", angle: "换角度" })[tool];
-  const runButton = node.querySelector('[data-flora-action="upscale"], [data-flora-action="outpaint"], [data-flora-action="angle"]');
+  const toolLabel = ({ upscale: "放大", "kandinsky-sr": "高清", outpaint: "扩图", angle: "换角度" })[tool];
+  const action = tool === "upscale" || tool === "kandinsky-sr" ? "quality" : tool;
+  const runButton = node.querySelector(`[data-flora-action="${action}"]`);
   if (runButton) runButton.disabled = true;
   setCanvasNodeStatus(node, `提交 ComfyUI ${toolLabel}...`);
   // 结果节点先建出来，作为进行中的占位，进度和取消都挂在它身上。
@@ -19223,6 +19336,8 @@ async function runCanvasImageTool(node, tool, options = {}) {
         name: source.name,
         resolution,
       };
+    } else if (tool === "kandinsky-sr") {
+      body = { image: source.url, name: source.name, scale };
     } else if (tool === "outpaint") {
       outpaintGeometry = options.geometry || getCanvasComfyPadding(node);
       const expanded = await createOutpaintAlphaInput(source.url, outpaintGeometry);
@@ -19267,6 +19382,8 @@ async function runCanvasImageTool(node, tool, options = {}) {
     const images = (task.images || []).filter(Boolean);
     if (!images.length) throw new Error("ComfyUI 没有返回图片。");
     let dimensions;
+    let anglePreviews;
+    let preparedResults;
     let outpaintDimensionMatches = false;
     if (tool === "upscale" && structured) {
       const image = await loadImageElement(images[0]).catch(() => null);
@@ -19274,15 +19391,36 @@ async function runCanvasImageTool(node, tool, options = {}) {
       if (Math.max(dimensions.width, dimensions.height) !== resolution) {
         throw new Error(`超清产物像素未达到所选长边（实际 ${dimensions.width} × ${dimensions.height}）。`);
       }
+    } else if (tool === "kandinsky-sr") {
+      const preview = await window.imageResources?.prepareCanvasSource(images[0]);
+      if (preview) {
+        preparedResults = [preview];
+      } else {
+        const image = await loadImageElement(images[0]);
+        await image.decode();
+        preparedResults = [{ url: images[0], width: image.naturalWidth, height: image.naturalHeight, image }];
+      }
+      dimensions = { width: preparedResults[0].width, height: preparedResults[0].height };
     } else if (tool === "outpaint") {
       const image = await loadImageElement(images[0]).catch(() => null);
       dimensions = { width: image?.naturalWidth || 0, height: image?.naturalHeight || 0 };
       outpaintDimensionMatches = dimensions.width === outpaintGeometry.outputWidth
         && dimensions.height === outpaintGeometry.outputHeight;
+    } else if (tool === "angle") {
+      anglePreviews = await Promise.all(images.map(async url => {
+        if (window.imageResources?.prepareCanvasSource) return window.imageResources.prepareCanvasSource(url);
+        const image = await loadImageElement(url);
+        await image.decode();
+        return { url, width: image.naturalWidth, height: image.naturalHeight };
+      }));
+      dimensions = { width: anglePreviews[0].width, height: anglePreviews[0].height };
     }
     guard?.assertActive();
     if (controller.signal.aborted) throw new DOMException("已停止等待。", "AbortError");
     if (!pending.isConnected || !node.isConnected) throw new Error("源图或结果节点已经移除，未写入超清结果。");
+    // The fit-to-results viewport can immediately put a tall result into the
+    // lightweight renderer. Warm the same thumbnails before that switch.
+    if (anglePreviews || preparedResults) images.forEach(url => resolveCanvasSceneTexture(url));
     // 第一张填进占位节点，其余按顺序落在它下面。
     closeCanvasImageGeneratingOverlay(pending);
     if (outpaintGeometry) {
@@ -19292,15 +19430,24 @@ async function runCanvasImageTool(node, tool, options = {}) {
         actualHeight: dimensions?.height || 0,
       });
     }
-    writeCanvasImageToolResult(pending, {
-      src: images[0],
-      name: `${toolLabel}结果.png`,
-    });
+    const result = (src, index) => {
+      const preview = anglePreviews?.[index] || preparedResults?.[index];
+      return { src, name: `${toolLabel}结果${index ? ` ${index + 1}` : ""}.png`,
+        ...(preview ? { actualSize: { width: preview.width, height: preview.height } } : {}) };
+    };
+    writeCanvasImageToolResult(pending, result(images[0], 0), anglePreviews?.[0] || preparedResults?.[0]);
     applyCanvasNodeSize(pending);
     refreshCanvasConnectedNodes(pending.dataset.id);
-    const created = [pending, ...images.slice(1).map((url, index) => createCanvasImageToolResultNode(node, {
-      src: url, name: `${toolLabel}结果 ${index + 2}.png`,
-    }, { point: findCanvasImageToolResultPoint(node, index + 1), tool }))];
+    const created = [pending];
+    for (let index = 1; index < images.length; index += 1) {
+      const point = findCanvasImageToolResultPoint(node, index);
+      if (anglePreviews) {
+        const previous = created.at(-1);
+        point.x = Number(pending.dataset.x);
+        point.y = Number(previous.dataset.y) + Number(previous.dataset.height) + 72;
+      }
+      created.push(createCanvasImageToolResultNode(node, result(images[index], index), { point, tool, prepared: anglePreviews?.[index] || preparedResults?.[index] }));
+    }
     await saveImageHistory(`${toolLabel}：${source.name || "图片"}`, images, `ComfyUI ${toolLabel}`, "canvas");
     const outpaintStatus = tool === "outpaint"
       ? outpaintDimensionMatches
@@ -19405,10 +19552,20 @@ function extractChatText(data) {
   return String(data?.output_text || "").trim();
 }
 
-function updateCanvasGenerationResult(node, image) {
+function updateCanvasGenerationResult(node, image, prepared) {
   const src = typeof image === "string" ? image : image?.savedUrl || image?.src;
   const savedUrl = typeof image === "string" ? image : image?.savedUrl || image?.src;
   if (!src) return;
+  const cached = canvasImageDimensions.get(src);
+  const pixelWidth = Number(image?.actualSize?.width || image?.width || cached?.width);
+  const pixelHeight = Number(image?.actualSize?.height || image?.height || cached?.height);
+  if (pixelWidth > 0 && pixelHeight > 0) {
+    node.dataset.resultPixelWidth = String(pixelWidth);
+    node.dataset.resultPixelHeight = String(pixelHeight);
+  } else if (node.dataset.resultSrc !== src) {
+    delete node.dataset.resultPixelWidth;
+    delete node.dataset.resultPixelHeight;
+  }
   node.dataset.resultSrc = src;
   node.dataset.resultDownloadUrl = savedUrl || src;
   node.dataset.imageName = image?.name || "生成结果";
@@ -19439,6 +19596,8 @@ function updateCanvasGenerationResult(node, image) {
   window.imageResources?.rememberCanvasThumbnail(src, image?.thumbnailUrl || (savedUrl && image?.src), image?.width, image?.height);
   if (img.getAttribute("data-original-src") !== src) registerCanvasDetailImage(img, src);
   if (!img.parentElement) result.append(img);
+  window.CanvasFloraNodeShell?.syncImagePreview?.(node);
+  if (prepared) void window.imageResources?.showPreparedCanvasSource(img, prepared);
   // A freshly generated result is a multi-megabyte local file, and the server
   // builds its 640px webp on first request (0.1-0.9s for the big ones). Ask for
   // it now, in the background, so the canvas never has to wait for that decode
@@ -19547,8 +19706,8 @@ function addCanvasAudioGeneratorNode(point, options = {}) {
   return node;
 }
 
-function applyCanvasGenerationHistoryItem(node, item) {
-  if (!node?.isConnected) return;
+function applyCanvasGenerationHistoryItem(node, item, { detached = false } = {}) {
+  if (!node || (!detached && !node.isConnected)) return;
   if (item?.assetId) node.dataset.assetId = item.assetId;
   else delete node.dataset.assetId;
   if (node.classList.contains("canvas-node-text") || node.classList.contains("canvas-node-llm")) {
@@ -19590,7 +19749,7 @@ function applyCanvasGenerationHistoryItem(node, item) {
   }
   window.FloraGeneratorComposer?.sync?.(node);
   window.CanvasFloraNodeShell?.syncToolbar?.(node);
-  refreshCanvasConnectedNodes(node.dataset.id);
+  if (!detached) refreshCanvasConnectedNodes(node.dataset.id);
 }
 
 function restoreCanvasHistoryModel(node, id) {
@@ -19828,13 +19987,16 @@ function openCanvasImageOriginalPreview(node, image) {
     || node?.dataset?.videoSrc
     || node?.dataset?.audioSrc;
   const isCollection = node.classList.contains("canvas-node-gallery-container");
-  if (!isCollection && ["image", "comfy", "midjourney"].includes(getCanvasNodeKind(node)) && window.CanvasNodeImageViewer) {
-    const history = window.FloraGenerationHistory?.serialize(node) || {};
-    if (!source && !node.dataset.assetId && !history.generationHistory?.length) return;
+  const kind = getCanvasNodeKind(node);
+  const assetCollection = kind === "asset-collection" ? getCanvasAssetCollection(node) : null;
+  const member = assetCollection?.members.find(item => item.id === assetCollection.activeMemberId);
+  if ((["image", "comfy", "midjourney"].includes(kind) || member?.kind === "image") && window.CanvasNodeImageViewer) {
+    const history = member ? {} : window.FloraGenerationHistory?.serialize(node) || {};
     window.CanvasNodeImageViewer.open({
       node,
-      source: node.dataset.resultDownloadUrl || node.dataset.resultSrc || node.dataset.originalSrc
-        || image?.getAttribute?.("data-original-src") || node.dataset.imageSrc || "",
+      source: member ? member.savedUrl || member.src : node.dataset.resultDownloadUrl || node.dataset.resultSrc
+        || node.dataset.originalSrc || image?.getAttribute?.("data-original-src") || node.dataset.imageSrc || "",
+      current: member,
       history,
       resolveAsset: resolveCanvasMediaAsset,
       download: (url, name, mime, button) => downloadAsset(url, canvasDownloadFileName(name, mime, url), button),
@@ -20111,6 +20273,7 @@ function syncCanvasNodeModel(node) {
 
 function preserveCanvasMediaPreview(node, model) {
   if (!canvasRepresentation?.enabled() || !window.CanvasNodeVisuals) return;
+  if (node.querySelector(".canvas-media-handoff")) return;
   const visual = window.CanvasNodeVisuals.project(model);
   if (!['image','image-generator','video','audio'].includes(visual.renderer)) return;
   if (['image','image-generator'].includes(visual.renderer) && !visual.source) return;
@@ -20170,7 +20333,7 @@ function preserveCanvasMediaPreview(node, model) {
   media.addEventListener('loadeddata', loaded, { signal: controller.signal });
   media.addEventListener('error', failed, { signal: controller.signal });
   media.addEventListener('image-resource-state', event => { if (event.detail?.state === 'error') failed(); else loaded(); }, { signal: controller.signal });
-  failed(); loaded();
+  if (node.isConnected) { failed(); loaded(); }
 }
 
 function syncMountedCanvasModels() {
@@ -20335,7 +20498,6 @@ function clearCanvasPlane() {
   canvasState.selectedIds.clear();
   canvasState.selectionFrameVisible = false;
   canvasState.activeNode = null;
-  canvasState.activeStackNodeId = "";
   canvasState.selectedSceneItems.clear();
   canvasState.selectionRevision += 1;
   canvasState.selectionDragging = false;
@@ -20378,6 +20540,7 @@ function serializeCanvasNode(node) {
   if (node.dataset.mediaSizeMode === "manual") base.mediaSizeMode = "manual";
   if (node.dataset.floraAngleResult === "true") base.floraAngleResult = true;
   if (node.dataset.assetId) base.assetId = node.dataset.assetId;
+  if (node.dataset.videoPoster) base.videoPoster = node.dataset.videoPoster;
   if (node.dataset.promptUploadHash) base.promptUploadHash = node.dataset.promptUploadHash;
   window.CanvasScriptProduction?.serialize(node, base);
   Object.assign(base, window.FloraGenerationHistory?.serialize(node) || {});
@@ -20690,7 +20853,10 @@ function stageCanvasOperation(operation, options = {}) {
   const last = pending?.findLast(item => String(item.entityId || '') === entityId && String(item.type).split('.')[0] === scope);
   // Coalesce within the latest lifecycle only. A queued delete must not
   // remain later than the upsert which restores it through Undo.
-  const existing = options.pendingByEntity?.get(operationKey) || (last?.type === operation.type ? last : null);
+  const queued = options.pendingByEntity?.get(operationKey) || (last?.type === operation.type ? last : null);
+  // A sent revision must keep its ID until acknowledgement. A later edit on
+  // the same node gets its own operation so that acknowledgement cannot erase it.
+  const existing = queued && !canvasOperationsInFlight.has(queued.operationId) ? queued : null;
   const next = {
     ...operation,
     entityId,
@@ -20828,7 +20994,8 @@ function collectCanvasDirtyOperations({ recordUndo = true, nodeIds = null } = {}
       ? toCanvasOperationNode(canvasPersistedNodes.get(id))
       : null;
     if (sameCanvasOperationValue(before, after)) return;
-    const alreadyPending = pendingByEntity.has(`node.upsert\u0000${id}`);
+    const alreadyPending = pendingByEntity.get(`node.upsert\u0000${id}`);
+    if (alreadyPending && sameCanvasOperationValue(alreadyPending.after, after)) return;
     const operation = stageCanvasOperation({
       type: "node.upsert",
       entityId: id,
@@ -20856,6 +21023,8 @@ function collectCanvasDirtyOperations({ recordUndo = true, nodeIds = null } = {}
   currentConnections.forEach((after, id) => {
     const before = canvasPersistedConnections.get(id) || null;
     if (sameCanvasOperationValue(before, after)) return;
+    const queued = pendingByEntity.get(`connection.upsert\u0000${id}`);
+    if (queued && sameCanvasOperationValue(queued.after, after)) return;
     const operation = stageCanvasOperation({
       type: "connection.upsert",
       entityId: id,
@@ -21239,6 +21408,7 @@ async function flushCanvasOperations(options = {}) {
       canvasState.hasUnsavedChanges = false;
       return { boardRevision: canvasState.activeBoardRevision, results: [] };
     }
+    batch.forEach(operation => canvasOperationsInFlight.add(operation.operationId));
     const send = () => sendCanvasOperationBatch(canvasState.activeBoardId, canvasState.activeBoardRevision, batch,
       { keepalive: Boolean(options.keepalive) });
     let sent = await send();
@@ -21270,6 +21440,7 @@ async function flushCanvasOperations(options = {}) {
   try {
     return await canvasOperationFlushPromise;
   } finally {
+    canvasOperationsInFlight.clear();
     canvasOperationFlushPromise = null;
   }
 }
@@ -21824,15 +21995,14 @@ function restoreCanvasBoardNode(item, board, context) {
     window.CanvasFloraNodeShell?.mount?.(node);
     if (node.dataset.floraKind === "generator") window.FloraVisualPresets?.hydrate?.(node, item.visualPresets);
   }
-  placeCanvasNode(node);
+  placeCanvasNode(node, { historyItem: item });
   delete node.dataset.virtualMounting;
   applyCanvasNodeSize(node);
-  restoreCanvasGenerationHistory(node, item);
   delete node.dataset.representationRestoring;
   return node;
 }
 
-function restoreCanvasGenerationHistory(node, item) {
+function restoreCanvasGenerationHistory(node, item, options) {
   const previousRestore=node.dataset.representationRestoring;
   node.dataset.representationRestoring='true';
   try {
@@ -21857,9 +22027,9 @@ function restoreCanvasGenerationHistory(node, item) {
   if (restored?.generationHistory.length) {
     const current = restored.generationHistory.find(value => value.id === restored.currentGenerationId);
     applyCanvasGenerationHistoryItem(node, item.kind === "text" && current?.kind === "text"
-      ? { ...current, text: item.text ?? current.text, richHtml: item.textRichHtml ?? current.richHtml } : current);
+      ? { ...current, text: item.text ?? current.text, richHtml: item.textRichHtml ?? current.richHtml } : current, options);
   } else if (hasHistory && item.kind !== "text") {
-    applyCanvasGenerationHistoryItem(node, null);
+    applyCanvasGenerationHistoryItem(node, null, options);
     if (item.kind === "image" && item.imageSrc && !item.resultSrc && item.assetId) {
       node.dataset.assetId = String(item.assetId);
     }
@@ -23080,17 +23250,90 @@ function pasteCanvasNodes(event) {
     pending.then(() => pasteCanvasNodes({ preventDefault() {} }));
     return;
   }
-  if (!canvasState.clipboard || isCanvasTypingTarget(document.activeElement)) return;
+  const clipboard = canvasState.clipboard;
+  if (!clipboard) return;
   event.preventDefault();
-  if (canvasState.clipboard.nodes.length > 120 || canvasState.clipboard.nodes.some(node => node.kind === "group")) {
-    pasteCanvasModelClipboard();
+  const sources = getCanvasClipboardPreviewSources(clipboard);
+  const missing = sources.filter(source => canvasSceneTextureCache.get(source)?.state !== "ready");
+  if (!missing.length || !window.imageResources?.prepareCanvasSource) {
+    commitCanvasClipboard(clipboard);
     return;
   }
-  const offset = nextCanvasPasteOffset(canvasState.clipboard);
+  const boardId = canvasState.activeBoardId;
+  const epoch = canvasState.externalClipboardEpoch;
+  setCanvasStatus("正在准备粘贴素材…");
+  void prepareCanvasClipboardPreviews(missing).then(() => {
+    if (boardId === canvasState.activeBoardId && epoch === canvasState.externalClipboardEpoch) commitCanvasClipboard(clipboard);
+  }).catch(error => setCanvasStatus(`粘贴失败：${error.message}`));
+}
+
+function getCanvasClipboardPreviewSources(clipboard) {
+  const sources = new Set();
+  for (const model of clipboard.nodes) {
+    const visual = window.CanvasNodeVisuals?.project(model);
+    const collection = model.assetCollection?.members || model.galleryContainer?.members || [];
+    for (const source of [visual?.posterSource, getCanvasClipboardImageSource(model),
+      ...collection.filter(member => member.kind === "image" || !member.kind).map(member => member.savedUrl || member.src || member.url)]) {
+      if (typeof source === "string" && source) sources.add(source);
+    }
+  }
+  return [...sources];
+}
+
+function getCanvasClipboardImageSource(model) {
+  if (model.kind === "asset-collection" && model.assetCollection?.mode === "single") {
+    const member = model.assetCollection.members?.[0];
+    return member?.kind === "image" ? member.savedUrl || member.src || member.url : "";
+  }
+  if (!["image", "upload", "comfy", "midjourney"].includes(model.kind)) return "";
+  const history = model.generationHistory?.find(item => item.id === model.currentGenerationId) || model.generationHistory?.at(-1);
+  return model.resultSrc || model.imageSrc || (history?.kind === "image" && (history.savedUrl || history.src)) || "";
+}
+
+function sizeCanvasClipboardImage(model) {
+  const size = canvasImageDimensions.get(getCanvasClipboardImageSource(model));
+  if (!(size?.width > 0 && size?.height > 0)) return model;
+  const width = Number(model.width) || 400;
+  return { ...model, width, height: width * size.height / size.width };
+}
+
+const canvasClipboardPreviewJobs = new Map();
+
+async function prepareCanvasClipboardPreviews(sources) {
+  const boardEpoch = canvasState.externalClipboardEpoch;
+  let cursor = 0;
+  async function worker() {
+    while (cursor < sources.length && boardEpoch === canvasState.externalClipboardEpoch) {
+      const source = sources[cursor++];
+      if (canvasSceneTextureCache.get(source)?.state === "ready") continue;
+      let job = canvasClipboardPreviewJobs.get(source);
+      if (!job) {
+        job = window.imageResources.prepareCanvasSource(source).catch(() => null)
+          .finally(() => canvasClipboardPreviewJobs.delete(source));
+        canvasClipboardPreviewJobs.set(source, job);
+      }
+      const preview = await job;
+      if (!preview?.image || boardEpoch !== canvasState.externalClipboardEpoch
+        || canvasSceneTextureCache.get(source)?.state === "ready") continue;
+      const { image, width, height, url } = preview;
+      canvasSceneTextureCache.set(source, { state: "ready", image, thumbnail: image,
+        quality: url === source ? "original" : "thumbnail", width, height });
+      canvasImageDimensions.set(source, { width, height });
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(sources.length, 4) }, worker));
+}
+
+function commitCanvasClipboard(clipboard) {
+  if (clipboard.nodes.length > 120 || clipboard.nodes.some(node => node.kind === "group")) {
+    pasteCanvasModelClipboard(clipboard);
+    return;
+  }
+  const offset = nextCanvasPasteOffset(clipboard);
   const idMap = new Map();
   const pasted = [];
-  canvasState.clipboard.nodes.forEach((legacyItem) => {
-    const item = migrateLegacyCanvasGalleryItem(legacyItem);
+  getCanvasClipboardNodesInStackOrder(clipboard).forEach((legacyItem) => {
+    const item = sizeCanvasClipboardImage(migrateLegacyCanvasGalleryItem(legacyItem));
     const legacyComfyGenerator = isLegacyCanvasComfyGenerator(item);
     const node = createCanvasNode(legacyComfyGenerator ? "comfy" : getCanvasCreateKindFromSerialized(item.kind));
     idMap.set(String(item.id), node.dataset.id);
@@ -23271,26 +23514,24 @@ function pasteCanvasNodes(event) {
         syncCanvasModelParameterOptions(node, node.dataset.canvasModel || model?.value || item.model || "", item.modelParameters || {});
       }
     }
-    applyCanvasNodeSize(node);
-    placeCanvasNode(node);
-    restoreCanvasGenerationHistory(node, item);
+    placeCanvasNode(node, { historyItem: item });
     pasted.push(node);
   });
-  canvasState.clipboard.connections
+  const edges = clipboard.connections
     .map((item) => cloneCanvasConnectionWithMappedNodes(item, idMap))
-    .filter(Boolean)
-    .forEach((item) => canvasState.connections.push(item));
-  const sameBoard = canvasState.clipboard.sourceBoardId === canvasState.activeBoardId;
-  if (sameBoard) canvasState.clipboard.externalConnections?.forEach((item) => {
+    .filter(Boolean);
+  const sameBoard = clipboard.sourceBoardId === canvasState.activeBoardId;
+  if (sameBoard) clipboard.externalConnections?.forEach((item) => {
     if (item.selectedSide === "from" && getCanvasNode(item.to)) {
       const from = idMap.get(String(item.from));
-      if (from) canvasState.connections.push({ from, fromPort: item.fromPort || "output", to: item.to, toPort: item.toPort || "input" });
+      if (from) edges.push({ from, fromPort: item.fromPort || "output", to: item.to, toPort: item.toPort || "input" });
     }
     if (item.selectedSide === "to" && getCanvasNode(item.from)) {
       const to = idMap.get(String(item.to));
-      if (to) canvasState.connections.push({ from: item.from, fromPort: item.fromPort || "output", to, toPort: item.toPort || "input" });
+      if (to) edges.push({ from: item.from, fromPort: item.fromPort || "output", to, toPort: item.toPort || "input" });
     }
   });
+  canvasState.connections.push(...edges);
   pasted.forEach((node) => {
     if (node.classList.contains("canvas-node-grid-editor")) {
       const remapped = remapCanvasGridEditorState(getCanvasGridEditorState(node), idMap);
@@ -23304,10 +23545,12 @@ function pasteCanvasNodes(event) {
     updateCanvasNodeRefs(node);
   });
   if (pasted.some(node => node.classList.contains("canvas-node-audio-generator"))) void loadCanvasAudioModels();
-  const selectedCloneId = idMap.get(String(canvasState.clipboard.selectedId));
+  stageCanvasClipboardCreation(pasted.map(node => toCanvasOperationNode(syncCanvasNodeModel(node))), edges, { applyLocal: false });
+  const selectedCloneId = idMap.get(String(clipboard.selectedId));
   clearCanvasSelection();
   pasted.forEach((node) => addCanvasNodeToSelection(node));
   if (selectedCloneId) canvasState.activeNode = getCanvasNode(selectedCloneId);
+  syncCanvasNodeStacking();
   scheduleCanvasConnectionRender();
   scheduleCanvasSave();
   setCanvasStatus(`已粘贴 ${pasted.length} 个节点。`);
@@ -28772,7 +29015,7 @@ window.addEventListener("keydown", (event) => {
   closeCanvasImageToolInteractions();
 });
 
-function placeCanvasNode(node) {
+function placeCanvasNode(node, { historyItem } = {}) {
   // Every mount path — new node, board restore and virtualised remount — now
   // enters the Flora shell adapter before the legacy renderer is exposed. The
   // adapter owns the visible shell while the existing children remain the
@@ -28783,6 +29026,20 @@ function placeCanvasNode(node) {
   // currently mounts, so the two cards stay the single place to manage image or
   // video generation.
   insertCanvasGenerationEngineSwitch(node);
+  if (historyItem) {
+    restoreCanvasGenerationHistory(node, historyItem, { detached: true });
+    applyCanvasNodeSize(node);
+    const visual = window.CanvasNodeVisuals?.project(historyItem);
+    const video = visual?.posterSource && node.querySelector("video");
+    if (video) {
+      node.dataset.videoPoster = visual.posterSource;
+      video.poster = canvasSceneTextureCache.get(visual.posterSource)?.image?.src || visual.posterSource;
+    }
+    if (canvasSceneTextureCache.get(visual?.source)?.state === "ready") {
+      preserveCanvasMediaPreview(node, { ...historyItem, x: Number(node.dataset.x), y: Number(node.dataset.y),
+        width: Number(node.dataset.width), height: Number(node.dataset.height) });
+    }
+  }
   document.querySelector("#canvasPlane")?.append(node);
   // Group toolbars are rendered while the node is detached. Refresh their
   // Lucide placeholders after every mount so restored/virtualized groups get
@@ -29828,25 +30085,19 @@ function nextCanvasNodeZOrder() {
 
 function syncCanvasNodeStacking() {
   const nodes = canvasVirtualStore.mountedElements().filter(node => node?.isConnected);
-  const interactionIds = getCanvasInteractionIds();
-  // 选中的节点永远排在最后（z-index 最高），这样它的悬浮工具栏与底部操作区不会
-  // 被上板顺序更靠后的节点盖住；同组内部仍按上板顺序。
-  const isActiveNode = (node) => interactionIds.has(String(node.dataset.id)) || String(node.dataset.id) === String(canvasState.activeStackNodeId || "") || node.classList.contains("is-selected")
-    || node.classList.contains("selected")
-    || node.classList.contains("is-connecting")
-    || node.matches?.(":focus-within");
-  nodes.sort((a, b) => (Number(isActiveNode(a)) - Number(isActiveNode(b)))
-    || ((Number(a.dataset.zOrder) || 0) - (Number(b.dataset.zOrder) || 0)));
+  nodes.sort((a, b) => compareCanvasStackOrder(a.dataset, b.dataset));
   sortCanvasGroupsBelowMembers(nodes);
   nodes.forEach((node, index) => {
     // CSS z-index is a 32-bit integer; use compact display ranks rather than
     // the durable order. Changing a style leaves decoded images in place.
-    const active = isActiveNode(node);
-    const group = node.classList.contains('canvas-node-group');
-    const level = String(active ? (group ? 499000 : 500001) + index : index + 2);
+    const level = String(index + 2);
     if (node.style.zIndex !== level) node.style.zIndex = level;
     node.style.setProperty("--canvas-stack-level", level);
   });
+}
+
+function compareCanvasStackOrder(a, b) {
+  return (Number(a.zOrder) || 0) - (Number(b.zOrder) || 0) || String(a.id).localeCompare(String(b.id));
 }
 
 // 组框是成员的地板：半透明的组框底色画在成员之上会把组里的图片整片压暗，
@@ -29854,41 +30105,53 @@ function syncCanvasNodeStacking() {
 // 组的名称与工具栏都在成员区域之外，选中状态不靠压在图片上表达。
 // 这一步只改显示层级，不动保存下来的 zOrder。
 function sortCanvasGroupsBelowMembers(nodes) {
-  nodes.forEach((group) => {
-    if (!group.classList.contains("canvas-node-group")) return;
-    const memberIds = new Set(getCanvasGroupMemberIds(group));
-    if (!memberIds.size) return;
+  for (const group of nodes.filter(node => node.classList.contains("canvas-node-group") || node.dataset.canvasVisualKind === "group")) {
+    const memberIds = new Set(group.dataset.virtualLevel === "light"
+      ? canvasVirtualStore.get(group.dataset.id)?.groupMembers || []
+      : getCanvasGroupMemberIds(group));
+    if (!memberIds.size) continue;
     const memberIndex = nodes.findIndex((node) => node !== group && memberIds.has(String(node.dataset.id || "")));
-    if (memberIndex < 0) return;
+    if (memberIndex < 0) continue;
     const groupIndex = nodes.indexOf(group);
-    if (groupIndex < memberIndex) return;
+    if (groupIndex < memberIndex) continue;
     nodes.splice(groupIndex, 1);
     nodes.splice(memberIndex, 0, group);
-  });
+  }
   return nodes;
 }
 
 function bringCanvasNodeToFront(node) {
   if (!node?.isConnected || !node.dataset.id) return;
-  // Keep the last clicked node visually promoted after selection is cleared by
-  // clicking the canvas. This is display-only; the durable model zOrder stays
-  // unchanged until the user explicitly arranges nodes.
-  canvasState.activeStackNodeId = String(node.dataset.id);
-  const model = syncCanvasNodeModel(node);
-  const after = bringCanvasModelToFront(model);
-  node.dataset.zOrder = String(after.zOrder || 0);
-  syncCanvasNodeStacking();
+  bringCanvasModelToFront(syncCanvasNodeModel(node));
 }
 
 function bringCanvasModelToFront(model) {
-  // Selection is transient. Durable order changes only on explicit creation
-  // or arrangement, never as a side effect of clicking/editing.
+  if (!model?.id || canvasState.isRestoring) return;
+  const page = canvasPagedStore.scenePage;
+  const candidates = [...canvasVirtualStore.values(), ...(page?.visualNodes || []),
+    ...(page?.occludedStacks || []).flatMap(([, rows]) => rows)];
+  let high = Number(model.zOrder) || 0;
+  let alreadyFirst = high > 0;
+  for (const candidate of candidates) {
+    const id = String(Array.isArray(candidate) ? candidate[0] : candidate.id);
+    if (id === model.id || canvasPagedStore.deletedNodeIds.has(id)) continue;
+    const zOrder = Number(canvasVirtualStore.get(id)?.zOrder
+      ?? (Array.isArray(candidate) ? candidate[candidate.length < 5 ? 1 : 6] : candidate.zOrder)) || 0;
+    if (compareCanvasStackOrder({ id, zOrder }, model) > 0) alreadyFirst = false;
+    high = Math.max(high, zOrder);
+  }
+  if (alreadyFirst) return;
+  canvasNodeStackClock = Math.max(canvasNodeStackClock, high);
+  const node = canvasVirtualStore.getMounted(model.id);
+  const after = { ...toCanvasOperationNode(model), zOrder: nextCanvasNodeZOrder() };
+  stageCanvasOperation({ type: "node.upsert", entityId: model.id, before: toCanvasOperationNode(model), after });
+  if (node) node.dataset.zOrder = String(after.zOrder);
+  if (canvasState.selectedSceneItems.has(model.id)) canvasState.selectedSceneItems.set(model.id, after);
+  syncCanvasNodeStacking();
   scheduleCanvasSceneRender();
-  return model;
 }
 
 function selectCanvasNode(node) {
-  bringCanvasNodeToFront(node);
   canvasState.selectionFrameVisible = false;
   clearCanvasSelection();
   addCanvasNodeToSelection(node);
@@ -30046,13 +30309,18 @@ async function deleteCanvasSceneSelection() {
   setCanvasStatus(`已删除 ${selected.nodes.length} 个节点，可撤销。`);
 }
 
-function pasteCanvasModelClipboard() {
-  const clipboard = canvasState.clipboard;
+function getCanvasClipboardNodesInStackOrder(clipboard) {
+  return [...clipboard.nodes].sort((left, right) =>
+    (Number(left.zOrder ?? left.z) || 0) - (Number(right.zOrder ?? right.z) || 0));
+}
+
+function pasteCanvasModelClipboard(clipboard = canvasState.clipboard) {
   const offset = nextCanvasPasteOffset(clipboard);
   const idMap = new Map(clipboard.nodes.map(model => [String(model.id), createId()]));
-  const nodes = clipboard.nodes.map(source => {
-    const model = cloneCanvasOperationValue(source);
+  const nodes = getCanvasClipboardNodesInStackOrder(clipboard).map(source => {
+    const model = sizeCanvasClipboardImage(cloneCanvasOperationValue(source));
     model.id = idMap.get(String(source.id));
+    model.zOrder = nextCanvasNodeZOrder();
     model.x = Number(source.x || 0) + offset;
     model.y = Number(source.y || 0) + offset;
     if (model.groupMembers) model.groupMembers = model.groupMembers.map(id => idMap.get(String(id))).filter(Boolean);
@@ -30070,18 +30338,8 @@ function pasteCanvasModelClipboard() {
     edges.push({ ...item, id: undefined, from: idMap.get(String(item.from)) || item.from,
       to: idMap.get(String(item.to)) || item.to });
   });
-  const forward = [
-    ...nodes.map(after => ({ type: "node.upsert", entityId: after.id, before: null, after })),
-    ...edges.map(edge => {
-      const after = normalizeVisibleCanvasConnection(edge);
-      return { type: "connection.upsert", entityId: after.id, before: null, after };
-    }),
-  ];
-  recordCanvasUndo({ label: "粘贴节点", forward, inverse: [...forward].reverse().map(op => ({
-    type: op.type.replace(".upsert", ".delete"), entityId: op.entityId, before: op.after, after: null,
-  })) });
   clearCanvasSelection();
-  forward.forEach(op => stageCanvasOperation(op, { applyLocal: true }));
+  stageCanvasClipboardCreation(nodes, edges, { applyLocal: true });
   canvasState.selectedIds = new Set(nodes.map(node => node.id));
   canvasState.selectedSceneItems = new Map(nodes.map(node => [node.id, node]));
   canvasState.selectionFrameVisible = true;
@@ -30092,6 +30350,21 @@ function pasteCanvasModelClipboard() {
   scheduleCanvasSceneRender();
   scheduleCanvasSave();
   setCanvasStatus(`已粘贴 ${nodes.length} 个节点。`);
+}
+
+function stageCanvasClipboardCreation(nodes, edges, { applyLocal }) {
+  const forward = [
+    ...nodes.map(after => ({ type: "node.upsert", entityId: after.id, before: null, after })),
+    ...edges.map(edge => {
+      const after = normalizeVisibleCanvasConnection(edge);
+      return { type: "connection.upsert", entityId: after.id, before: null, after };
+    }),
+  ];
+  recordCanvasUndo({ label: "粘贴节点", forward, inverse: [...forward].reverse().map(op => ({
+    type: op.type.replace(".upsert", ".delete"), entityId: op.entityId, before: op.after, after: null,
+  })) });
+  const pendingByEntity = new Map();
+  forward.forEach(op => stageCanvasOperation(op, { applyLocal, pendingByEntity }));
 }
 
 async function createCanvasSceneGroup(ids = [...canvasState.selectedIds]) {

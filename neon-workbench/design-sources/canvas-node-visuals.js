@@ -232,6 +232,24 @@
       posterJobs.add(finish);video.muted=true;video.playsInline=true;video.preload='auto';video.crossOrigin='anonymous';video.addEventListener('loadeddata',loaded);video.addEventListener('error',failed);timer=setTimeout(failed,8000);video.src=task.source;video.load();
     }
   }
+  function resolveImageSurface(visual, geometry, {resolveTexture, node, cachedOnly} = {}) {
+    if (!geometry || !visual?.source || !['image','image-generator'].includes(visual.renderer)) return null;
+    const image = resolveTexture?.(visual.source, node, {cachedOnly});
+    if (!image || typeof image.then === 'function' || image.complete === false) return null;
+    const sourceWidth = image.naturalWidth || image.width;
+    const sourceHeight = image.naturalHeight || image.height;
+    const bounds = geometry.contentBounds || geometry.outerBounds;
+    const width = bounds.right - bounds.left;
+    const height = bounds.bottom - bounds.top;
+    if (!(sourceWidth > 0 && sourceHeight > 0 && width > 0 && height > 0)) return null;
+    // A proportional thumbnail rounds its short side to an integer pixel.
+    // Use the clip rectangle exactly when the aspect differs only by that rounding.
+    const shortSideError = width >= height
+      ? Math.abs(sourceHeight - sourceWidth * height / width)
+      : Math.abs(sourceWidth - sourceHeight * width / height);
+    return {image, sourceWidth, sourceHeight, fillsBounds: shortSideError <= 0.500001};
+  }
+
   function paint(context, visual, geometry, transform, options = {}) {
     if (!visual || !geometry) return;
     paintCount++;
@@ -285,7 +303,20 @@
       centered('生成结果',top+66,14);
     };
     switch(visual.renderer) {
-      case 'image':case 'image-generator': if(!image(visual.source,0,0,width,height))placeholder();break;
+      case 'image':case 'image-generator': {
+        const surface = options.imageSurface === undefined
+          ? resolveImageSurface(visual, geometry, options) : options.imageSurface;
+        if (!surface) { placeholder(); break; }
+        const {image: bitmap, sourceWidth, sourceHeight, fillsBounds} = surface;
+        if (fillsBounds) {
+          context.drawImage(bitmap, 0, 0, width, height);
+        } else {
+          const fit = Math.min(width / sourceWidth, height / sourceHeight);
+          const drawnWidth = sourceWidth * fit, drawnHeight = sourceHeight * fit;
+          context.drawImage(bitmap, (width - drawnWidth) / 2, (height - drawnHeight) / 2, drawnWidth, drawnHeight);
+        }
+        break;
+      }
       case 'video':case 'video-generator':case 'h3':
         {const frame=!visual.posterSource&&visual.mediaSource&&poster(visual.mediaSource);
         if(frame){const fit=Math.min(width/frame.width,height/frame.height);context.drawImage(frame,(width-frame.width*fit)/2,(height-frame.height*fit)/2,frame.width*fit,frame.height*fit);playMark(width/2,height/2);}
@@ -390,5 +421,5 @@
     });
     return imagePlaceholderPaths;
   }
-  return Object.freeze({ textLayoutVersion:2, project, paint, layoutText, layoutRichText, list:()=>[...renderers.keys()], clear(){layouts.clear();textLayoutIndex.clear();waves.clear();posterEpoch++;posterQueue.length=0;for(const cancel of [...posterJobs])cancel();posters.clear();posterPixels=0;layoutHits=layoutMisses=paintCount=0;},diagnostics:()=>({layoutEntries:layouts.size,layoutLimit:LIMIT,layoutHits,layoutMisses,waveformEntries:waves.size,waveformLimit:256,posterEntries:posters.size,posterLimit:64,posterPixels,posterPixelLimit:MAX_POSTER_PIXELS,posterJobs:posterJobs.size,posterQueue:posterQueue.length,paintCount}) });
+  return Object.freeze({ textLayoutVersion:2, project, paint, resolveImageSurface, layoutText, layoutRichText, list:()=>[...renderers.keys()], clear(){layouts.clear();textLayoutIndex.clear();waves.clear();posterEpoch++;posterQueue.length=0;for(const cancel of [...posterJobs])cancel();posters.clear();posterPixels=0;layoutHits=layoutMisses=paintCount=0;},diagnostics:()=>({layoutEntries:layouts.size,layoutLimit:LIMIT,layoutHits,layoutMisses,waveformEntries:waves.size,waveformLimit:256,posterEntries:posters.size,posterLimit:64,posterPixels,posterPixelLimit:MAX_POSTER_PIXELS,posterJobs:posterJobs.size,posterQueue:posterQueue.length,paintCount}) });
 });

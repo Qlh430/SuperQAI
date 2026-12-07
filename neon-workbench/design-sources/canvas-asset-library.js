@@ -135,7 +135,8 @@
     const url = resource?.metadata?.url || resource?.metadata?.localUrl || entry?.preview?.url || (resource?.refType === "output_media" ? resource.refId : "");
     if (!registration || entry.access?.locked || resource?.deletedAt || !["image", "video", "audio"].includes(kind) || !url) return null;
     return { id: registration.id, resourceId: resource.id, kind, url, name: registration.name || resource.title,
-      thumbnailUrl: resource.metadata?.thumbnailUrl || entry.preview?.thumbnailUrl || (entry.preview?.url !== url ? entry.preview?.url : ""),
+      thumbnailUrl: (kind === "video" && (resource.metadata?.posterUrl || resource.metadata?.poster || entry.preview?.posterUrl))
+        || resource.metadata?.thumbnailUrl || entry.preview?.thumbnailUrl || (entry.preview?.url !== url ? entry.preview?.url : ""),
       width: resource.metadata?.width, height: resource.metadata?.height,
       mine: registration.permission === "owner", owner: { displayName: registration.ownerDisplayName },
       categoryName: state.categories.find(item => item.id === registration.categoryId)?.name || "",
@@ -145,7 +146,7 @@
   function mediaPreview(asset) {
     const shell = document.createElement("div");
     shell.className = `canvas-asset-preview is-${asset.kind}`;
-    if (asset.kind === "image") {
+    if (asset.kind === "image" || (asset.kind === "video" && asset.thumbnailUrl && asset.thumbnailUrl !== asset.url)) {
       const image = document.createElement("img");
       image.src = asset.thumbnailUrl || asset.url;
       image.alt = "";
@@ -160,10 +161,10 @@
       video.playsInline = true;
       video.draggable = false;
       shell.append(video);
-      shell.insertAdjacentHTML("beforeend", '<span class="canvas-asset-type-mark"><i data-lucide="play"></i></span>');
     } else {
       shell.insertAdjacentHTML("beforeend", '<span class="canvas-asset-audio-art"><i data-lucide="audio-lines"></i></span>');
     }
+    if (asset.kind === "video") shell.insertAdjacentHTML("beforeend", '<span class="canvas-asset-type-mark"><i data-lucide="play"></i></span>');
     return shell;
   }
 

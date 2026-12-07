@@ -334,7 +334,6 @@
       const visibleRect=this.rules.getViewportCanvasRect(viewport,viewport,0);
       const visibleIds=this.store.query(visibleRect);
       const protectedReasons=this.protection(),visible=new Set(visibleIds.map(String));
-      const interactionIds=root.getCanvasInteractionIds?.()||new Set();
       const parameters={visibleIds,viewport,store:this.store,protectedReasons,selectedIds:state.selectedIds,
         primaryId:state.activeNode?.dataset.id,hoveredId:this.hoveredId,interacting:this.isInteracting()};
       let desired=this.manager.plan(parameters);
@@ -346,9 +345,6 @@
         const matches=this.store.query({...rect,top:rect.top-48,bottom:rect.bottom+48}).map(String).filter(other=>{
           if(other===id||!visible.has(other))return false;
           const next=this.store.get(other);if(!next)return false;
-          // Interaction pixels have their own bounded raster above idle DOM.
-          // They must not promote overlapping idle neighbors into Full.
-          if(interactionIds.has(id)||interactionIds.has(other))return false;
           const higher=Number(next.kind!=='group')-Number(model.kind!=='group')||Number(next.zOrder||0)-Number(model.zOrder||0)||other.localeCompare(id);
           return higher>0&&this.rules.rectsIntersect(rect,this.getBounds(next,this.store.getRect(other)));
         });
@@ -363,6 +359,37 @@
         protectedReasons.set(id,['stacking-safety']);queue.push(id);added=true;
       }
       if(added)desired=this.manager.plan(parameters);
+      // Keep overlapping images in the same raster across zoom thresholds.
+      // Splitting their pixels between Scene and Light makes the visible
+      // overlap depend on the current viewport and the Light budget.
+      const imageBounds = new Map();
+      const getImageBounds = id => {
+        if (imageBounds.has(id)) return imageBounds.get(id);
+        const model = this.store.get(id);
+        const visual = model && root.CanvasNodeVisuals?.project(model);
+        const rect = visual?.source && ['image', 'image-generator'].includes(visual.renderer)
+          ? this.getGeometry(model)?.outerBounds : null;
+        imageBounds.set(id, rect);
+        return rect;
+      };
+      for (const [id, level] of desired) {
+        if (level !== 'light') continue;
+        const imageRect = getImageBounds(id);
+        if (!imageRect) continue;
+        const model = this.store.get(id);
+        const rect = this.getBounds(model, this.store.getRect(id));
+        const overlapArea = { left: Math.min(rect.left, imageRect.left), right: Math.max(rect.right, imageRect.right),
+          top: Math.min(rect.top, imageRect.top - 48), bottom: Math.max(rect.bottom, imageRect.bottom + 48) };
+        const overlapsImage = this.store.query(overlapArea).some(other => {
+          if (other === id) return false;
+          const candidate = getImageBounds(other);
+          return candidate && this.rules.rectsIntersect(imageRect, candidate);
+        });
+        if (overlapsImage) {
+          desired.delete(id);
+          this.manager.levels.set(id, 'canvas-rich');
+        }
+      }
       let pruned;
       do{
         pruned=false;
@@ -497,7 +524,10 @@
             node.dataset.textScrollHeight=String(textLayout.scrollHeight);
             node.dataset.textScrollTop=String(this.textScrolls.get(String(model.id))||0);
           }
-          root.CanvasNodeVisuals.paint(ctx,currentVisual,nextGeometry,{x:-nextBounds.left,y:-nextBounds.top,scale:1},{theme,node:current,textScrollTop:current.kind==='text'?(this.textScrolls.get(String(model.id))||0):0,resolveTexture:root.resolveCanvasSceneTexture,cachedOnly:false});
+          const paintOptions={theme,node:current,textScrollTop:current.kind==='text'?(this.textScrolls.get(String(model.id))||0):0,resolveTexture:root.resolveCanvasSceneTexture,cachedOnly:false};
+          const imageSurface=root.CanvasNodeVisuals.resolveImageSurface?.(currentVisual,nextGeometry,paintOptions);
+          node.dataset.hasBodySurface=String(Boolean(nextGeometry?.bodySurface)&&!imageSurface?.fillsBounds);
+          root.CanvasNodeVisuals.paint(ctx,currentVisual,nextGeometry,{x:-nextBounds.left,y:-nextBounds.top,scale:1},{...paintOptions,imageSurface});
         };
         node.append(canvas);
       }

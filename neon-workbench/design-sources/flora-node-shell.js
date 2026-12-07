@@ -231,44 +231,53 @@
     const raw = size?.value === "custom" ? node.dataset.canvasSize : size?.value || node.dataset.canvasSize || "";
     const selected = String(raw).match(/^(\d+(?:\.\d+)?)\s*[:x]\s*(\d+(?:\.\d+)?)$/i);
     const image = node.querySelector('.flora-node-result-area .canvas-node-result:not([hidden]) img');
-    const source = image?.getAttribute("src") || "";
-    const ready = image?.complete && image.naturalWidth > 0 && image.naturalHeight > 0;
-    const signature = `${raw}|${source}|${ready ? `${image.naturalWidth}x${image.naturalHeight}` : "pending"}`;
+    const source = image?.getAttribute("data-original-src") || image?.getAttribute("src") || "";
+    const managed = image?.hasAttribute("data-canvas-original-src");
+    const painted = image?.complete && image.naturalWidth > 0 && image.naturalHeight > 0
+      && (!managed || ["thumbnail", "original"].includes(image.dataset.imageQuality));
+    const pixelWidth = image && (Number(node.dataset.resultPixelWidth) || (painted ? Number(image.dataset.originalWidth) || image.naturalWidth : 0));
+    const pixelHeight = image && (Number(node.dataset.resultPixelHeight) || (painted ? Number(image.dataset.originalHeight) || image.naturalHeight : 0));
+    const ready = pixelWidth > 0 && pixelHeight > 0;
+    const intrinsic = ready ? `${pixelWidth}x${pixelHeight}` : "pending";
+    const signature = `${raw}|${source}|${intrinsic}`;
     const state = imagePreviewStates.get(node) || {};
     if (image && state.image !== image) {
-      state.image?.removeEventListener("load", state.loaded);
+      state.listeners?.abort();
+      state.listeners = new AbortController();
       state.image = image;
       state.loaded = () => syncImagePreviewDimensions(node);
-      image.addEventListener("load", state.loaded);
+      for (const event of ["load", "canvas-image-decoded", "canvas-image-original-ready"]) {
+        image.addEventListener(event, state.loaded, { signal: state.listeners.signal });
+      }
     }
     imagePreviewStates.set(node, state);
+    // Hydrating a saved image or changing its display quality leaves the
+    // existing world geometry in place until the current result can be measured.
+    if (!preferSelection && source && !ready && Number(node.dataset.width) > 0 && Number(node.dataset.height) > 0) return;
     const same = state.signature === signature;
     const selectionChanged = state.raw !== raw;
     // Once a media surface has an established board geometry, a representation
     // or hover refresh must not recalibrate it from a late decode. A changed
     // source or an explicit size choice still reopens calibration.
-    if (!preferSelection && state.geometryLocked && state.source === source && !selectionChanged) return;
+    if (!preferSelection && same && state.geometryLocked) return;
     if (!preferSelection && same && node.style.getPropertyValue("--flora-node-height") === `${FLORA_NODE_WIDTH / state.ratio}px`) return;
-    const newResult = source !== state.source || state.intrinsic !== (ready ? `${image.naturalWidth}x${image.naturalHeight}` : "pending");
+    const newResult = source !== state.source || state.intrinsic !== intrinsic;
     state.signature = signature;
     state.raw = raw;
     state.source = source;
-    state.intrinsic = ready ? `${image.naturalWidth}x${image.naturalHeight}` : "pending";
+    state.intrinsic = intrinsic;
     // Explicit choices shape the next generation immediately. A new result or
     // decoded history image calibrates the surface to the actual pixels.
     const ratio = same && !preferSelection ? state.ratio : selected && (preferSelection || selectionChanged && !newResult || !ready)
       ? Number(selected[1]) / Number(selected[2])
-      : ready ? image.naturalWidth / image.naturalHeight
+      : ready ? pixelWidth / pixelHeight
         : selected ? Number(selected[1]) / Number(selected[2]) : null;
     if (!(ratio > 0 && Number.isFinite(ratio))) return;
     state.ratio = ratio;
     const angleResult = node.dataset.floraAngleResult === "true";
     const width = angleResult ? Number(node.dataset.width) || FLORA_NODE_WIDTH
       : node.dataset.mediaSizeMode === "manual" && Number(node.dataset.width) > 0 ? Number(node.dataset.width) : FLORA_NODE_WIDTH;
-    // 裁剪切片和整组缩放保存了手动宽高，恢复或异步解码不能按默认比例改写高度。
-    const height = angleResult && Number(node.dataset.height) > 0
-      ? Number(node.dataset.height)
-      : width / ratio;
+    const height = width / ratio;
     node.dataset.floraImagePreview = "true";
     const changed = Number(node.dataset.width) !== width || Math.abs(Number(node.dataset.height) - height) > .001
       || node.style.getPropertyValue("--flora-node-height") !== `${height}px`;
@@ -284,7 +293,7 @@
     node.dataset.width = String(width);
     node.dataset.height = String(height);
     node.dataset.renderedWidth = String(width);
-    node.dataset.renderedHeight = String(height + (angleResult ? 0 : 48));
+    node.dataset.renderedHeight = String(height + 48);
     node.dataset.floraSize = `${width}x${height}`;
     node.dataset.floraBodySize = node.dataset.floraSize;
     node.style.setProperty("--flora-node-width", `${width}px`);
@@ -1156,7 +1165,7 @@
     });
     // 图片工具跟随「当前有没有图」：生成节点看结果，素材图片节点看素材本身。
     const imageTools = shell.querySelectorAll(
-      '[data-flora-action="upscale"], [data-flora-action="cutout"], [data-flora-action="crop"], [data-flora-action="outpaint"], [data-flora-action="angle"], [data-flora-action="redraw"]',
+      '[data-flora-action="quality"], [data-flora-action="cutout"], [data-flora-action="crop"], [data-flora-action="outpaint"], [data-flora-action="angle"], [data-flora-action="redraw"]',
     );
     if (imageTools.length) {
       const materialImage = kind === "upload";
@@ -1383,11 +1392,9 @@
     if (remove) remove.title = hasSource ? "删除素材节点" : "删除节点";
   }
 
-  // 素材图片节点与图片生成节点共用的一组图片工具，点击后统一走 flora-media-action。
-  // 每个动作都是「图标 + 中文短标签」：文字说清做什么，图标只做辅助，
-  // 并且两两可分辨（超清用 sparkles，不再和「预览」的全屏箭头撞脸）。
+  // 图片画质入口将放大和高清归为一组，其他图片工具保留原顺序。
   const IMAGE_TOOL_SPECS = Object.freeze([
-    ["upscale", "超清", "智能超清放大", "sparkles"],
+    ["quality", "画质", "图片画质处理", "sparkles"],
     // 抠图用套索（lasso），和紧邻的「裁剪」区分开：剪刀读起来是「剪」，不是抠主体。
     ["cutout", "抠图", "AI 抠图", "lasso"],
     ["crop", "裁剪", "裁剪图片", "crop"],
@@ -1402,9 +1409,22 @@
       let button = toolbar.querySelector(`[data-flora-action="${action}"]`);
       if (!button) {
         button = createAction(label, action, title, iconName);
+        if (action === "quality") {
+          const chevron = document.createElement("i");
+          chevron.className = "flora-image-quality-chevron";
+          chevron.dataset.lucide = "chevron-down";
+          button.append(chevron);
+          button.setAttribute("aria-haspopup", "menu");
+          button.setAttribute("aria-expanded", "false");
+          scheduleActionIconRefresh();
+        }
         toolbar.append(button);
         button.addEventListener("click", (event) => {
           event.stopPropagation();
+          if (action === "quality") {
+            void root.CanvasFeatureRegistry?.openTool?.("quality", { node, button: event.currentTarget });
+            return;
+          }
           dispatchMediaAction(node, kind, action, event.currentTarget);
         });
       }
@@ -1690,7 +1710,7 @@
       node.removeEventListener("change", previewChanged);
       node.removeEventListener("input", previewChanged);
       const state = imagePreviewStates.get(node);
-      state?.image?.removeEventListener("load", state.loaded);
+      state?.listeners?.abort();
       imagePreviewStates.delete(node);
     };
     const observer = new MutationObserver((records) => {
@@ -1805,6 +1825,8 @@
   "use strict";
 
   const preferenceKey = "ai-os.canvas-image-viewer.info";
+  const zoomSteps = [.01, .025, .05, .1, .125, .16, .2, .25, .32, .4, .5, .64, .8, 1, 1.25, 1.5, 1.6, 2, 2.5, 3.2, 4, 5, 6.4, 8];
+  const originalPixelBudget = 32 * 1024 * 1024;
   let showInfo = true;
   try { showInfo = root.localStorage.getItem(preferenceKey) !== "hidden"; } catch { /* Session state is still available. */ }
   let currentDialog;
@@ -1846,24 +1868,24 @@
       if (response.ok) {
         const { asset } = await response.json();
         const url = asset?.kind === "image" && originalUrl(asset.url);
-        if (asset?.id === item.assetId && url) return url;
+        if (asset?.id === item.assetId && url) return { url, asset };
       } else if (response.status !== 404) {
         throw new Error(response.status === 401 || response.status === 403
           ? "没有权限读取原图。" : "无法查询原图资源，请重试。");
       }
     }
     // Older results identify the original through the stored result URL.
-    return originalUrl(item.savedUrl) || originalUrl(item.src);
+    return { url: originalUrl(item.savedUrl) || originalUrl(item.src) };
   }
 
-  function open({ node, source, history, resolveAsset, download, modelName }) {
+  function open({ node, source, current, history, resolveAsset, download, modelName }) {
     currentDialog?.close();
     const items = (history.generationHistory || []).filter(item => item.kind === "image" && (item.assetId || item.savedUrl || item.src));
     const sourceMatches = item => (item.assetId && item.assetId === node.dataset.assetId)
       || [item.src, item.savedUrl].some(url => url && imageUrl(url) === imageUrl(source));
     const activeIndex = items.findIndex(item => item.id === history.currentGenerationId && (!source || sourceMatches(item)));
     const initialIndex = activeIndex < 0 ? items.findIndex(sourceMatches) : activeIndex;
-    const fallback = { src: source, savedUrl: source, name: node.dataset.imageName, assetId: node.dataset.assetId };
+    const fallback = current || { src: source, savedUrl: source, name: node.dataset.imageName, assetId: node.dataset.assetId };
     const trigger = document.activeElement;
     const dialog = document.createElement("dialog");
     dialog.className = "canvas-image-viewer";
@@ -1883,7 +1905,7 @@
         <div class="canvas-image-viewer-actions">
           <button type="button" data-viewer="fit" aria-label="适应窗口" title="适应窗口"><i data-lucide="scan"></i></button>
           <button type="button" data-viewer="out" aria-label="缩小" title="缩小"><i data-lucide="minus"></i></button>
-          <button type="button" data-viewer="actual" aria-label="以 100% 查看" title="以 100% 查看">100%</button>
+          <button type="button" data-viewer="actual" aria-label="缩放比例 100%；点击恢复适应窗口" title="点击恢复适应窗口">100%</button>
           <button type="button" data-viewer="in" aria-label="放大" title="放大"><i data-lucide="plus"></i></button>
           <span class="canvas-image-viewer-divider"></span>
           <button type="button" data-viewer="download" aria-label="下载图片" title="下载图片"><i data-lucide="download"></i></button>
@@ -1893,8 +1915,8 @@
       </header>
       <div class="canvas-image-viewer-body">
         <nav class="canvas-image-viewer-history" aria-label="节点历史图片">
-          <div class="canvas-image-viewer-history-heading">历史 <span></span></div>
-          <div class="canvas-image-viewer-thumbnails"></div>
+          <button type="button" class="canvas-image-viewer-history-heading" aria-label="收起历史图片" aria-expanded="true" aria-controls="canvas-image-viewer-thumbnails">历史 <span></span></button>
+          <div id="canvas-image-viewer-thumbnails" class="canvas-image-viewer-thumbnails"></div>
         </nav>
         <div class="canvas-image-viewer-stage">
           <div class="canvas-image-viewer-status" role="status"></div>
@@ -1906,6 +1928,7 @@
     const button = key => dialog.querySelector(`[data-viewer="${key}"]`);
     const position = dialog.querySelector(".canvas-image-viewer-position");
     const rail = dialog.querySelector(".canvas-image-viewer-history");
+    const historyToggle = rail.querySelector("button");
     const thumbs = rail.querySelector(".canvas-image-viewer-thumbnails");
     const stage = dialog.querySelector(".canvas-image-viewer-stage");
     const status = stage.querySelector(".canvas-image-viewer-status");
@@ -1926,11 +1949,9 @@
       card.append(image);
       card.addEventListener("click", () => { void select(index); });
       thumbs.append(card);
-      const url = item.src || item.savedUrl;
-      if (url) {
-        if (!originalUrl(url) || !root.imageResources?.observe) image.src = url;
-        else root.imageResources.observe(image, url, { maxQuality: "thumbnail" });
-      }
+      const url = item.thumbnailUrl || item.src || item.savedUrl;
+      if (url && (!originalUrl(url) || item.thumbnailUrl === url)) image.src = url;
+      else if (url) root.imageResources?.observe?.(image, url, { maxQuality: "thumbnail", allowOriginalFallback: false });
       return card;
     });
     let index = initialIndex;
@@ -1939,13 +1960,29 @@
     let image;
     let metadata;
     let currentUrl = "";
-    let scale = 1, x = 0, y = 0, fitted = false, drag;
+    let relativeZoom = 1, x = 0, y = 0, fitted = true, drag;
+    let fitPixelScale = 0;
+    let dpiQuery;
+    const originals = new Map();
+
+    function rememberOriginal(address, entry) {
+      originals.delete(address);
+      originals.set(address, entry);
+      let pixels = [...originals.values()].reduce((total, cached) => total + cached.pixels, 0);
+      while (originals.size > 1 && (originals.size > 3 || pixels > originalPixelBudget)) {
+        const [oldest, cached] = originals.entries().next().value;
+        cached.image.removeAttribute("src");
+        originals.delete(oldest);
+        pixels -= cached.pixels;
+      }
+    }
 
     function renderDetails() {
       const dimensions = image ? `${image.naturalWidth} × ${image.naturalHeight}` : "";
       const taskId = active.generationTaskId
         || /^(imgjob_[\w-]+|comfy:[\w-]+):\d+$/.exec(active.id || "")?.[1];
-      const date = active.createdAt ? new Date(active.createdAt) : null;
+      const timestamp = active.createdAt || metadata?.createdAt;
+      const date = timestamp ? new Date(timestamp) : null;
       const size = fileSize(metadata?.bytes);
       const format = fileFormat(metadata?.mime, currentUrl);
       details.replaceChildren();
@@ -1953,7 +1990,7 @@
         ["尺寸", dimensions], ["文件大小", size], ["格式", format],
         ["图片 ID", active.id || active.assetId || metadata?.assetId], ["Job ID", taskId],
         ["模型", active.model && modelName(active.model)],
-        ["生成时间", date && Number.isFinite(date.getTime()) ? date.toLocaleString("zh-CN", { hour12: false }) : ""],
+        [current ? "上传时间" : "生成时间", date && Number.isFinite(date.getTime()) ? date.toLocaleString("zh-CN", { hour12: false }) : ""],
       ]) {
         if (!value) continue;
         const row = document.createElement("div");
@@ -1976,53 +2013,92 @@
       const accept = extra => {
         if (selection !== request || request.controller.signal.aborted) return;
         metadata = { ...metadata, ...extra };
+        const cached = originals.get(address);
+        if (cached) cached.metadata = metadata;
         renderDetails();
       };
       try {
         const signal = AbortSignal.any([request.controller.signal, AbortSignal.timeout(4000)]);
         // The authorized output endpoint allows GET with byte ranges, not HEAD.
-        const response = await root.fetch(url, parsed.pathname.startsWith("/output/")
-          ? { headers: { Range: "bytes=0-0" }, signal }
-          : { method: "HEAD", signal });
-        const total = response.status === 206
-          ? response.headers.get("content-range")?.match(/\/(\d+)$/)?.[1]
-          : response.headers.get("content-length");
-        if (response.ok) accept({
-          bytes: Number(total),
-          mime: response.headers.get("content-type")?.split(";")[0],
-        });
-        void response.body?.cancel().catch(() => {});
+        if (!metadata?.bytes) {
+          const response = await root.fetch(url, parsed.pathname.startsWith("/output/")
+            ? { headers: { Range: "bytes=0-0" }, signal }
+            : { method: "HEAD", signal });
+          const total = response.status === 206
+            ? response.headers.get("content-range")?.match(/\/(\d+)$/)?.[1]
+            : response.headers.get("content-length");
+          if (response.ok) accept({
+            bytes: Number(total),
+            mime: response.headers.get("content-type")?.split(";")[0],
+          });
+          void response.body?.cancel().catch(() => {});
+        }
       } catch { /* Dimensions and the recorded fields remain usable. */ }
       try {
-        if (request.controller.signal.aborted) return;
+        if (request.controller.signal.aborted || metadata?.assetId || !resolveAsset) return;
         const asset = await resolveAsset(url);
         if (asset?.kind === "image" || asset?.mimeType?.startsWith("image/")) {
-          accept({ assetId: asset.id, mime: metadata?.mime || asset.mimeType });
+          accept({ assetId: asset.id, mime: metadata?.mime || asset.mimeType, createdAt: asset.createdAt });
         }
       } catch { /* Older or unavailable asset registrations are optional. */ }
     }
 
+    function measureStage() {
+      const rect = stage.getBoundingClientRect();
+      const style = root.getComputedStyle(stage);
+      const width = parseFloat(style.width) || stage.clientWidth;
+      const height = parseFloat(style.height) || stage.clientHeight;
+      const appScale = rect.width && width ? rect.width / width : 1;
+      const deviceScale = appScale * (root.devicePixelRatio || 1) * (root.visualViewport?.scale || 1);
+      // The information panel floats above the stage. Reserve its space only when fitting.
+      const fitWidth = panel.hidden ? width : Math.max(1, Math.min(width, (panel.getBoundingClientRect().left - rect.left) / appScale - 12));
+      const fitScale = Math.min(fitWidth / image.naturalWidth, height / image.naturalHeight);
+      return { rect, width, height, appScale, deviceScale, fitWidth, fitScale };
+    }
     function draw() {
-      if (!image) return;
-      if (fitted) scale = Math.min(stage.clientWidth / image.naturalWidth, stage.clientHeight / image.naturalHeight);
-      const maxX = Math.max(0, (image.naturalWidth * scale - stage.clientWidth) / 2);
-      const maxY = Math.max(0, (image.naturalHeight * scale - stage.clientHeight) / 2);
-      x = Math.min(maxX, Math.max(-maxX, x));
-      y = Math.min(maxY, Math.max(-maxY, y));
-      stage.classList.toggle("is-pannable", maxX > 0 || maxY > 0);
+      if (!image || !stage.clientWidth || !stage.clientHeight) return;
+      const { width, height, deviceScale, fitWidth, fitScale } = measureStage();
+      if (fitted) {
+        relativeZoom = 1;
+        fitPixelScale = fitScale * deviceScale;
+      }
+      const scale = fitPixelScale * relativeZoom / deviceScale;
+      image.dataset.viewerFitScale = String(fitPixelScale / deviceScale);
+      const maxX = Math.max(0, (image.naturalWidth * scale - width) / 2);
+      const maxY = Math.max(0, (image.naturalHeight * scale - height) / 2);
+      if (fitted) {
+        x = Math.min(0, fitWidth - (width + image.naturalWidth * scale) / 2);
+        y = 0;
+      } else {
+        x = Math.min(maxX, Math.max(-maxX, x));
+        y = Math.min(maxY, Math.max(-maxY, y));
+      }
+      stage.classList.toggle("is-pannable", !fitted && (maxX > 0 || maxY > 0));
       image.style.transform = `translate(-50%, -50%) translate(${x}px, ${y}px) scale(${scale})`;
-      button("actual").textContent = `${Math.round(scale * 100)}%`;
+      const percent = Math.round(relativeZoom * 100);
+      button("actual").textContent = `${percent}%`;
+      button("actual").setAttribute("aria-label", `缩放比例 ${percent}%；点击恢复适应窗口`);
     }
     function zoom(next, point) {
       if (!image) return;
-      const minimum = Math.min(1, stage.clientWidth / image.naturalWidth, stage.clientHeight / image.naturalHeight);
+      if (fitted) {
+        const { fitScale, deviceScale } = measureStage();
+        fitPixelScale = fitScale * deviceScale;
+      }
+      const minimum = .01;
       const target = Math.max(minimum, Math.min(8, next));
-      const ratio = target / scale;
+      const ratio = target / relativeZoom;
       x = point ? point.x - (point.x - x) * ratio : x * ratio;
       y = point ? point.y - (point.y - y) * ratio : y * ratio;
       fitted = false;
-      scale = target;
+      relativeZoom = target;
       draw();
+    }
+    function stepZoom(direction) {
+      const next = direction > 0
+        ? zoomSteps.find(value => value > relativeZoom + .00001) ?? 8
+        : zoomSteps.findLast(value => value < relativeZoom - .00001) ?? .01;
+      zoom(next);
     }
     function fit() {
       fitted = true;
@@ -2030,13 +2106,13 @@
       draw();
     }
 
-    function commitSelection(next, url, loaded) {
+    function commitSelection(next, url, loaded, info = null) {
       index = next;
       active = items[next] || fallback;
       currentUrl = url;
       image?.remove();
       image = loaded;
-      metadata = null;
+      metadata = info;
       position.textContent = next < 0 ? "当前图片" : `${next + 1} / ${items.length}`;
       cards.forEach((card, i) => {
         if (i === next) card.setAttribute("aria-current", "true");
@@ -2055,6 +2131,9 @@
     async function select(next) {
       if (selection?.index === next && (selection.pending || image)) return;
       selection?.controller.abort();
+      fitted = true;
+      relativeZoom = 1;
+      x = y = 0;
       const request = { index: next, controller: new AbortController(), pending: true };
       const item = items[next] || fallback;
       selection = request;
@@ -2066,19 +2145,34 @@
       zoomButtons.forEach(control => { control.disabled = true; });
       button("download").disabled = true;
       try {
-        const url = await resolveOriginal(item, request.controller.signal);
+        const { signal } = request.controller;
+        const { url, asset } = await resolveOriginal(item, signal);
         if (selection !== request || request.controller.signal.aborted) return;
         if (!url) throw new Error("原图资源缺失。");
-        const loaded = new Image();
-        loaded.className = "canvas-image-viewer-image";
-        loaded.alt = item.name || "图片原图";
-        loaded.draggable = false;
-        loaded.src = url;
-        await loaded.decode();
-        if (selection !== request || request.controller.signal.aborted) return;
-        loaded.width = loaded.naturalWidth;
-        loaded.height = loaded.naturalHeight;
-        commitSelection(next, url, loaded);
+        const address = imageUrl(url);
+        let cached = originals.get(address);
+        if (!cached) {
+          const loaded = new Image();
+          loaded.className = "canvas-image-viewer-image";
+          loaded.draggable = false;
+          const abort = () => loaded.removeAttribute("src");
+          signal.addEventListener("abort", abort, { once: true });
+          try {
+            loaded.src = url;
+            await loaded.decode();
+          } finally {
+            signal.removeEventListener("abort", abort);
+          }
+          if (selection !== request || signal.aborted) return;
+          loaded.width = loaded.naturalWidth;
+          loaded.height = loaded.naturalHeight;
+          cached = { image: loaded, pixels: loaded.naturalWidth * loaded.naturalHeight };
+        }
+        cached.image.alt = item.name || "图片原图";
+        const info = asset ? { assetId: asset.id, mime: asset.mimeType, createdAt: asset.createdAt, ...cached.metadata } : cached.metadata;
+        commitSelection(next, url, cached.image, info);
+        cached.metadata = info;
+        rememberOriginal(address, cached);
         status.hidden = true;
         void loadMetadata(url, request);
       } catch (error) {
@@ -2106,6 +2200,7 @@
       panel.id = "canvas-image-viewer-details";
       toggle.setAttribute("aria-controls", panel.id);
       if (showInfo && selection && !selection.pending) void loadMetadata(currentUrl, selection);
+      if (fitted) draw();
     }
     function step(direction) {
       if (items.length < 2) return;
@@ -2116,17 +2211,27 @@
     button("previous").addEventListener("click", () => step(-1));
     button("next").addEventListener("click", () => step(1));
     button("fit").addEventListener("click", fit);
-    button("out").addEventListener("click", () => zoom(scale / 1.25));
-    button("in").addEventListener("click", () => zoom(scale * 1.25));
-    button("actual").addEventListener("click", () => { x = y = 0; zoom(1); });
+    button("out").addEventListener("click", () => stepZoom(-1));
+    button("in").addEventListener("click", () => stepZoom(1));
+    button("actual").addEventListener("click", fit);
     button("close").addEventListener("click", () => dialog.close());
     button("download").addEventListener("click", event => {
-      void download(currentUrl, active.name, metadata?.mime, event.currentTarget);
+      const control = event.currentTarget;
+      void Promise.resolve(download(currentUrl, active.name, metadata?.mime, control)).finally(() => {
+        control.disabled = !image || Boolean(selection?.pending);
+      });
     });
     button("info").addEventListener("click", () => {
       showInfo = !showInfo;
       try { root.localStorage.setItem(preferenceKey, showInfo ? "shown" : "hidden"); } catch { /* Session state is enough. */ }
       renderPanel();
+    });
+    historyToggle.addEventListener("click", () => {
+      thumbs.hidden = !thumbs.hidden;
+      rail.classList.toggle("is-collapsed", thumbs.hidden);
+      historyToggle.setAttribute("aria-expanded", String(!thumbs.hidden));
+      historyToggle.setAttribute("aria-label", thumbs.hidden ? "展开历史图片" : "收起历史图片");
+      draw();
     });
     dialog.addEventListener("keydown", event => {
       if (!["Escape", "ArrowLeft", "ArrowRight"].includes(event.key)) return;
@@ -2138,23 +2243,24 @@
     stage.addEventListener("wheel", event => {
       if (!image || !event.deltaY) return;
       event.preventDefault();
-      const rect = stage.getBoundingClientRect();
-      zoom(scale * (event.deltaY < 0 ? 1.15 : 1 / 1.15), {
-        x: event.clientX - rect.left - rect.width / 2, y: event.clientY - rect.top - rect.height / 2,
+      const { rect, appScale } = measureStage();
+      zoom(relativeZoom * (event.deltaY < 0 ? 1.15 : 1 / 1.15), {
+        x: (event.clientX - rect.left - rect.width / 2) / appScale,
+        y: (event.clientY - rect.top - rect.height / 2) / appScale,
       });
     }, { passive: false });
-    stage.addEventListener("dblclick", () => { if (fitted) zoom(Math.max(scale * 2, 1)); else fit(); });
+    stage.addEventListener("dblclick", () => { if (fitted) zoom(Math.max(relativeZoom * 2, 1)); else fit(); });
     stage.addEventListener("pointerdown", event => {
       if (!stage.classList.contains("is-pannable") || ![0, 1].includes(event.button)) return;
       event.preventDefault();
-      drag = { id: event.pointerId, startX: event.clientX - x, startY: event.clientY - y };
+      drag = { id: event.pointerId, startX: event.clientX, startY: event.clientY, x, y, appScale: measureStage().appScale };
       stage.setPointerCapture(event.pointerId);
       stage.classList.add("is-dragging");
     });
     stage.addEventListener("pointermove", event => {
       if (drag?.id !== event.pointerId) return;
-      x = event.clientX - drag.startX;
-      y = event.clientY - drag.startY;
+      x = drag.x + (event.clientX - drag.startX) / drag.appScale;
+      y = drag.y + (event.clientY - drag.startY) / drag.appScale;
       draw();
     });
     stage.addEventListener("lostpointercapture", () => {
@@ -2162,10 +2268,21 @@
       stage.classList.remove("is-dragging");
     });
     const resize = new ResizeObserver(draw);
+    function watchDpi() {
+      dpiQuery?.removeEventListener("change", watchDpi);
+      dpiQuery = root.matchMedia(`(resolution: ${root.devicePixelRatio || 1}dppx)`);
+      dpiQuery.addEventListener("change", watchDpi);
+      draw();
+    }
     dialog.addEventListener("close", () => {
       selection?.controller.abort();
       resize.disconnect();
+      dpiQuery?.removeEventListener("change", watchDpi);
+      root.removeEventListener("ai-os-preferences-applied", draw);
+      root.visualViewport?.removeEventListener("resize", draw);
       root.imageResources?.disconnect?.(thumbs);
+      for (const cached of originals.values()) cached.image.removeAttribute("src");
+      originals.clear();
       dialog.remove();
       if (currentDialog !== dialog) return;
       currentDialog = null;
@@ -2175,7 +2292,11 @@
     (document.fullscreenElement || document.body).append(dialog);
     renderPanel();
     dialog.showModal();
-    resize.observe(stage);
+    resize.observe(stage, { box: "device-pixel-content-box" });
+    resize.observe(panel);
+    watchDpi();
+    root.addEventListener("ai-os-preferences-applied", draw);
+    root.visualViewport?.addEventListener("resize", draw);
     dialog.focus();
     root.lucide?.createIcons?.({ root: dialog });
     void select(initialIndex);

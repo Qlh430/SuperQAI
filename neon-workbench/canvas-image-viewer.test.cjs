@@ -9,7 +9,7 @@ const { installFixedStageRouting } = require("./test-fixtures/fixed-stage-routin
 async function run() {
   const browser = await chromium.launch({ channel: "chrome", headless: true });
   try {
-    const page = await browser.newPage({ viewport: { width: 1440, height: 960 }, acceptDownloads: true });
+    const page = await browser.newPage({ viewport: { width: 1440, height: 960 }, deviceScaleFactor: 2, acceptDownloads: true });
     const errors = [];
     const evidence = process.env.AI_OS_VIEWER_EVIDENCE;
     const capture = name => evidence && page.screenshot({ path: path.join(evidence, name + ".png") });
@@ -130,26 +130,47 @@ async function run() {
     const details = viewer.getByRole("complementary", { name: "图片信息", exact: true });
     const rail = viewer.getByRole("navigation", { name: "节点历史图片", exact: true });
     const thumb = index => rail.getByRole("button", { name: `查看第${index}张历史图片`, exact: true });
+    const thumbnailButtons = rail.getByRole("button", { name: /^查看第\d+张历史图片$/ });
     const close = () => viewer.getByRole("button", { name: "关闭预览", exact: true }).click();
     const info = viewer.getByRole("button", { name: /^(显示|隐藏)图片信息$/ });
-    const zoomValue = viewer.getByRole("button", { name: "以 100% 查看" });
+    const zoomValue = viewer.locator('[data-viewer="actual"]');
+    const fitButton = viewer.locator('[data-viewer="fit"]');
     const stage = viewer.locator(".canvas-image-viewer-stage");
     const waitMetadata = text => details.getByText(text, { exact: true }).waitFor({ timeout: 2500 });
     await viewer.waitFor({ timeout: 2500 });
-    assert.equal(await rail.getByRole("button").count(), 18);
+    assert.equal(await thumbnailButtons.count(), 18);
     await waitMetadata("imgjob_qa4");
     assert.equal(await thumb(4).getAttribute("aria-current"), "true");
     await image.waitFor();
-    assert.equal(await zoomValue.innerText(), "100%", "初次打开为原像素比例");
     await waitMetadata("4096 × 3072");
     assert.match(await image.getAttribute("src"), /qa-viewer-original\.png$/);
-    assert.equal((await image.boundingBox()).width, 4096);
-    await viewer.getByRole("button", { name: "适应窗口" }).click();
     const fittedPicture = await image.boundingBox();
     const viewport = await stage.boundingBox();
-    assert.ok(fittedPicture.width <= viewport.width + 1 && fittedPicture.height <= viewport.height + 1);
+    assert.ok(fittedPicture.width <= viewport.width + 1 && fittedPicture.height <= viewport.height + 1, "首次打开自动适应窗口");
+    assert.equal(await zoomValue.innerText(), "100%", "首次完整适应窗口以100%为基准");
+    const fitTransform = await image.getAttribute("style");
+    const assertRelativeSize = async factor => {
+      const current = await image.boundingBox();
+      assert.ok(Math.abs(current.width - fittedPicture.width * factor) < 1.1);
+      assert.ok(Math.abs(current.height - fittedPicture.height * factor) < 1.1);
+    };
     await zoomValue.click();
     assert.equal(await zoomValue.innerText(), "100%");
+    assert.equal(await image.getAttribute("style"), fitTransform, "点击100%按钮恢复完整适应窗口比例");
+    for (let step = 0; step < 6; step += 1) await viewer.getByRole("button", { name: "缩小", exact: true }).click();
+    assert.equal(await zoomValue.innerText(), "25%");
+    await assertRelativeSize(.25);
+    for (let step = 0; step < 3; step += 1) await viewer.getByRole("button", { name: "放大", exact: true }).click();
+    assert.equal(await zoomValue.innerText(), "50%");
+    await assertRelativeSize(.5);
+    await fitButton.click();
+    assert.equal(await zoomValue.innerText(), "100%");
+    await assertRelativeSize(1);
+    for (let step = 0; step < 4; step += 1) await viewer.getByRole("button", { name: "放大", exact: true }).click();
+    assert.equal(await zoomValue.innerText(), "200%");
+    await assertRelativeSize(2);
+    await fitButton.click();
+    assert.equal(await image.getAttribute("style"), fitTransform, "复位恢复原适应窗口尺寸");
     await viewer.getByRole("button", { name: "放大", exact: true }).click();
     const geometry = () => stage.evaluate(el => {
       const picture = el.querySelector(".canvas-image-viewer-image");
@@ -171,6 +192,8 @@ async function run() {
     await waitMetadata("gpt-image-2");
     await waitMetadata("1245 × 860");
     assert.match(await image.getAttribute("src"), /qa-viewer-5/);
+    assert.equal(await zoomValue.innerText(), "100%", "切换历史图片后以新图尺寸完整适应窗口");
+    const alternateFit = await image.boundingBox();
     const downloaded = page.waitForEvent("download");
     await viewer.getByRole("button", { name: "下载图片", exact: true }).click();
     assert.match((await downloaded).suggestedFilename(), /qa-viewer-5|图片|素材/);
@@ -183,6 +206,7 @@ async function run() {
     assert.equal(await details.isVisible(), false);
     await info.click();
     await waitMetadata("imgjob_qa4");
+    assert.equal(await zoomValue.innerText(), "100%", "重新打开预览后重设为适应窗口100%");
 
     const scroll = rail.locator(".canvas-image-viewer-thumbnails");
     await thumb(18).scrollIntoViewIfNeeded();
@@ -197,14 +221,22 @@ async function run() {
     await waitMetadata("1253 × 860");
     await page.waitForTimeout(300);
     assert.match(await image.getAttribute("src"), /qa-viewer-13/);
-    await viewer.getByRole("button", { name: "以 100% 查看", exact: true }).click();
+    assert.equal(await zoomValue.innerText(), "100%");
+    const historyFitPicture = await image.boundingBox();
     await viewer.getByRole("button", { name: "放大", exact: true }).click();
+    assert.equal(await zoomValue.innerText(), "125%");
+    for (let step = 0; step < 3; step += 1) await viewer.getByRole("button", { name: "放大", exact: true }).click();
+    assert.equal(await zoomValue.innerText(), "200%");
+    const enlargedHistory = await image.boundingBox();
+    assert.ok(Math.abs(enlargedHistory.width - historyFitPicture.width * 2) < 1.1);
     const initial = await image.getAttribute("style");
     const box = await stage.boundingBox();
     await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
     await page.mouse.wheel(0, -120);
-    await page.waitForFunction(style =>
-      document.querySelector(".canvas-image-viewer-image")?.getAttribute("style") !== style, initial);
+    await page.waitForFunction(() => document.querySelector('[data-viewer="actual"]').textContent === "230%");
+    assert.notEqual(await image.getAttribute("style"), initial);
+    const scrolledHistory = await image.boundingBox();
+    assert.ok(Math.abs(scrolledHistory.width - historyFitPicture.width * 2.3) < 1.1);
     const zoomed = await image.getAttribute("style");
     await page.mouse.down();
     await page.mouse.move(box.x + box.width / 2 + 48, box.y + box.height / 2 + 35, { steps: 4 });
@@ -219,7 +251,10 @@ async function run() {
     await page.keyboard.press("ArrowRight");
     await waitMetadata("imgjob_qa14");
     assert.equal(await details.getByText("gpt-image-2", { exact: true }).count(), 0);
-    assert.equal(await zoomValue.innerText(), "115%", "历史切换保留手动缩放倍率");
+    assert.equal(await zoomValue.innerText(), "100%", "切换历史图片后恢复完整适应窗口100%");
+    const arrowHistory = await image.boundingBox();
+    const availableStage = await stage.boundingBox();
+    assert.ok(arrowHistory.width <= availableStage.width + 1 && arrowHistory.height <= availableStage.height + 1);
     await thumb(15).click();
     await stage.getByText(/原图.*(?:缺失|无法)/).waitFor();
     assert.equal(await image.count(), 0);
@@ -234,7 +269,7 @@ async function run() {
     assert.deepEqual(after.generationHistory, original.generationHistory);
 
     await open("peer");
-    assert.equal(await rail.getByRole("button").count(), 2);
+    assert.equal(await thumbnailButtons.count(), 2);
     await waitMetadata("imgjob_qa91");
     await close();
     await open("plain");
@@ -242,7 +277,7 @@ async function run() {
     await waitMetadata("1339 × 860");
     await close();
     await open("unmatched");
-    assert.equal(await rail.getByRole("button").count(), 2);
+    assert.equal(await thumbnailButtons.count(), 2);
     await waitMetadata("1329 × 860");
     assert.equal(await rail.locator('[aria-current="true"]').count(), 0);
     await close();
@@ -255,7 +290,7 @@ async function run() {
     await mount();
     await open("main");
     await waitMetadata("imgjob_qa4");
-    assert.equal(await rail.getByRole("button").count(), 18);
+    assert.equal(await thumbnailButtons.count(), 18);
     await page.setViewportSize({ width: 390, height: 844 });
     assert.ok(await stage.evaluate(el => el.clientWidth) > 100);
     const toolbar = viewer.locator(".canvas-image-viewer-toolbar");
@@ -268,7 +303,7 @@ async function run() {
     await page.waitForFunction(() => !window.qaViewerNodes.peer.isConnected);
     assert.equal(await page.evaluate(() => window.qaViewerNodes.main.isConnected), true);
     assert.deepEqual(errors, []);
-    console.log("canvas image viewer: 4096×3072 original, 100% default, stable overlay at zoom and pan, byte-identical download, history and missing-original cases passed");
+    console.log("canvas image viewer: fits on open, physical 100% at DPR 2, stable manual zoom and pan, byte-identical download, history and missing-original cases passed");
   } finally {
     await browser.close();
   }

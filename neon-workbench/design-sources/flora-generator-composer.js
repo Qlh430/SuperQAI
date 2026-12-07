@@ -625,7 +625,8 @@
             icon.dataset.lucide = ({ image: "image", text: "text", llm: "text", audio: "audio-lines", video: "video" })[item.type] || "file";
             icon.style.gridArea = "1 / 1";
             preview.append(icon);
-            if (item.previewUrl || (item.type === "image" && item.url)) {
+            if (item.type === "video" && external?.videoCover) external.videoCover(preview, item);
+            else if (item.previewUrl || (item.type === "image" && item.url)) {
               const image = document.createElement("img");
               image.alt = "";
               image.decoding = "async";

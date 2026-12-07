@@ -43,13 +43,16 @@ export const canvasPromptReferencePositions = "canvas-prompt-reference-positions
 export const canvasAgentReferenceChip = "canvas-agent-reference-chip"
 export const canvasInlineOutpaint = "canvas-inline-outpaint"
 export const canvasNodeClipboard = "canvas-node-clipboard"
+export const canvasImageInteraction = "canvas-image-interaction"
 export const canvasQwenOutpaintBackend = "canvas-qwen-outpaint-backend"
+export const canvasKandinskySrBackend = "canvas-kandinsky-sr-backend"
 export const stageOnlyComponents = [...stageOnlyPresetComponents, canvasImageViewer, canvasImageHistorySync, canvasReferenceSync, canvasImageParameters, h3CommerceSubmission, canvasFileImportValidation, canvasInlineOutpaint, naturalPhotoFidelity, naturalPhotoOutput, naturalPhotoBriefStatus, imagePromptMentions, agentPromptMentions, livePromptMentionPreviews, agentWorkflowRecovery, canvasWireVideoPrompt, canvasSelectionPromptCursor, canvasPhotoReferenceFeedback, canvasAgentPoster, canvasAgentCreativeBatch, canvasAgentCreativeBatchLayout, canvasAgentUpscale, canvasAgentCutout, canvasAgentOrganize, canvasAgentAudio, canvasTextResize, canvasAgentImageThumbnails, canvasAgentComposerInteraction, browserUuidCompatibility]
 const modules = Object.create(null)
 stageOnlyComponents.push(canvasReferencePickerPerformance)
 stageOnlyComponents.push(canvasPromptReferencePositions)
 stageOnlyComponents.push(canvasAgentReferenceChip)
 stageOnlyComponents.push(canvasNodeClipboard)
+stageOnlyComponents.push(canvasImageInteraction)
 stageOnlyComponents.push("canvas-text-renderer-source")
 const modulePairs = names => names.map(name => [`design-sources/${name}`, name])
 const previewInventory = JSON.parse(fs.readFileSync(new URL("./design-sources/visual-preset-release.json", import.meta.url), "utf8"))
@@ -222,7 +225,7 @@ modules[canvasPromptReferencePositions] = [
 modules[canvasAgentReferenceChip] = [
   ["../host-sources/app/canvas-agent-ui.js", "canvas-agent-ui.js"],
   ["../host-sources/app/canvas-agent.css", "canvas-agent.css"],
-  ...modulePairs(["flora-generator-composer.js", "flora-node-shell.css"]),
+  ...modulePairs(["flora-generator-composer.js", "flora-node-shell.css", "canvas-asset-library.js"]),
 ]
 modules[canvasImageParameters] = [
   ["design-sources/script-before-save-bridge.js", "script.js"],
@@ -462,6 +465,7 @@ hostInputs.add("../host-sources/app/server-components/manifest.js")
 hostInputs.add("../host-sources/app/server-config.js")
 hostInputs.add("../host-sources/app/server.js")
 hostInputs.add("../host-sources/app/workflows/qwen2.1-turbo-outpaint.json")
+hostInputs.add("../host-sources/app/workflows/kandinsky-sr-2.0.json")
 for (const [input] of modules["media-naming"]) if (input.startsWith("../host-sources/app/")) hostInputs.add(input)
 for (const [input] of modules["release-host-sync"]) {
   if (input.startsWith("../host-sources/app/")) hostInputs.add(input)
@@ -512,10 +516,22 @@ modules[canvasInlineOutpaint] = [
   ["design-sources/flora-node-shell.css", "flora-node-shell.css"],
 ]
 modules[canvasNodeClipboard] = [["design-sources/script-before-save-bridge.js", "script.js"]]
+modules[canvasImageInteraction] = [
+  ...modules[canvasNodeClipboard],
+  ...modulePairs(["flora-node-shell.js", "canvas-representation-host.js", "canvas-node-visuals.js",
+    "canvas-scene-layer.js", "canvas-feature-registry.js", "canvas-features/tool-upscale.js", "flora-node-shell.css"]),
+  ["../host-sources/app/image-resource-manager.js", "image-resource-manager.js"],
+]
 modules[canvasQwenOutpaintBackend] = [
   ...modulePairs(["comfy-workflow-task-service.js", "media-generation-http-api.js"]),
   ["../host-sources/app/server-config.js", "server-config.js"],
   ["../host-sources/app/workflows/qwen2.1-turbo-outpaint.json", "workflows/qwen2.1-turbo-outpaint.json"],
+]
+modules[canvasKandinskySrBackend] = [
+  ...modulePairs(["comfy-workflow-task-service.js", "media-generation-http-api.js"]),
+  ["../host-sources/app/server-components/composition.js", "server-components/composition.js"],
+  ["../host-sources/app/server-components/manifest.js", "server-components/manifest.js"],
+  ["../host-sources/app/workflows/kandinsky-sr-2.0.json", "workflows/kandinsky-sr-2.0.json"],
 ]
 modules["tool-upscale"].push(...modulePairs(["canvas-feature-registry.js"]))
 modules[canvasAgentUpscale] = [
@@ -1082,7 +1098,7 @@ export async function deployComponents({ source, runtime, names, build = true, t
       checkedPath(runtime, "canvas-feature-registry.js", { required: true })
     } catch (error) { throw new Error(`缺少已安装的画布共享核心，请先通过 deploy.mjs 执行一次完整部署：${error.message}`, { cause: error }) }
   }
-  const metadataFiles = components.length === 1 && ["release-host-sync", "skill-wizard-backend", "h3-commerce-package-backend", canvasQwenOutpaintBackend].includes(components[0])
+  const metadataFiles = components.length === 1 && ["release-host-sync", "skill-wizard-backend", "h3-commerce-package-backend", canvasQwenOutpaintBackend, canvasKandinskySrBackend].includes(components[0])
     ? []
     : ["index.html", "module-manifest.js", ...(components.some(name => ["naming", "media-naming", "workbench-frontend", "brand-display", browserUuidCompatibility].includes(name)) ? ["neon-workbench.html"] : [])]
   for (const file of metadataFiles) unsharedTarget(checkedPath(runtime, file, { required: true, label: "运行时入口文件" }))
@@ -1604,6 +1620,7 @@ export async function deployComponents({ source, runtime, names, build = true, t
   const backend = new Set(["background-removal-service.js", "comfyui-client.js", "minimax-h3-workflow.js", "minimax-h3-task-service.js", "provider-protocol-engine.js", "provider-http-api.js", "ace-step-task-service.cjs", "asset-library-service.js", "resource-http-api.js", "curated-asset-service.js", "server-components/composition.js", "workflows/ace-step-music.json", "provider-protocol-engine.js", "chat-http-api.js", "canvas-feature-registry.js", "canvas-agent-capabilities.js", "canvas-agent-tool-adapters.js", "canvas-agent-runtime.js", "canvas-agent-conversation.js", "canvas-agent-skill-contract.js", "canvas-agent-http-api.js", "skill-registry.js", "skills/canvas-agent-core/SKILL.md", "core/canvas-node-registry.js", "desktop/startup.html"])
   backend.add("comfy-workflow-task-service.js")
   backend.add("media-generation-http-api.js")
+  if (components.includes(canvasKandinskySrBackend)) backend.add("workflows/kandinsky-sr-2.0.json")
   for (const name of components.filter(name => name.endsWith('-backend'))) {
     for (const file of componentTargets([name])) backend.add(file)
   }

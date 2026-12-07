@@ -427,7 +427,7 @@
    必须自己把点击收回来。否则点浮层等于点在后面的节点上，
    「点面板以外收起」的逻辑会立刻把面板关掉，看起来像点哪都消失。
    工具菜单、替换面板与参数面板是同一类浮层，一起处理。 */
-#canvasEditorScreen :is(.flora-node-tool-panel, .flora-node-tools-menu, .flora-node-replace-panel) {
+#canvasEditorScreen :is(.flora-node-tool-panel, .flora-node-tools-menu, .flora-node-replace-panel, .flora-image-quality-menu) {
   pointer-events: auto;
 }
 
@@ -437,7 +437,7 @@
 }
 
 /* 下方由图片工具接管时，普通生成操作区让位；关闭工具后自动恢复。 */
-#canvasEditorScreen .canvas-node:is([data-inline-tool="crop"], [data-inline-tool="outpaint"], [data-flora-tool-panel="upscale"]) .flora-generator-composer {
+#canvasEditorScreen .canvas-node:is([data-inline-tool="crop"], [data-inline-tool="outpaint"], [data-flora-tool-panel="upscale"], [data-flora-tool-panel="kandinsky-sr"]) .flora-generator-composer {
   display: none !important;
 }
 
@@ -1410,6 +1410,68 @@
   padding: 0 10px;
   border-radius: 8px;
   white-space: nowrap;
+}
+
+#canvasEditorScreen .flora-node-toolbar .flora-node-action[data-flora-action="quality"] {
+  gap: 4px;
+}
+
+#canvasEditorScreen .flora-image-quality-chevron {
+  width: 12px;
+  height: 12px;
+  flex: 0 0 12px;
+  transition: transform 120ms ease;
+}
+
+#canvasEditorScreen .flora-node-toolbar .flora-node-action[data-flora-action="quality"][aria-expanded="true"]
+  .flora-image-quality-chevron {
+  transform: rotate(180deg);
+}
+
+#canvasEditorScreen .flora-image-quality-menu {
+  position: absolute;
+  z-index: 80;
+  left: 0;
+  bottom: calc(100% + 8px);
+  display: grid;
+  width: 144px;
+  padding: 5px;
+  gap: 2px;
+  border: 1px solid var(--canvas-neon-border, #2a2a2a);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--canvas-neon-card, #1a1a1a) 96%, transparent);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, .36);
+  backdrop-filter: blur(16px) saturate(135%);
+}
+
+#canvasEditorScreen .flora-image-quality-item {
+  display: flex;
+  min-width: 0;
+  height: 36px;
+  align-items: center;
+  gap: 9px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--canvas-neon-muted, #888);
+  font: 600 12px/1 var(--neon-font-sans, Inter, "PingFang SC", "Microsoft YaHei", sans-serif);
+  text-align: left;
+  cursor: pointer;
+}
+
+#canvasEditorScreen .flora-image-quality-item svg {
+  width: 15px;
+  height: 15px;
+  flex: 0 0 15px;
+  stroke-width: 1.8;
+}
+
+#canvasEditorScreen .flora-image-quality-item:hover,
+#canvasEditorScreen .flora-image-quality-item:focus-visible {
+  outline: 0;
+  background: color-mix(in srgb, var(--canvas-neon-primary, #00ff41) 12%, transparent);
+  color: var(--canvas-neon-text, #fff);
 }
 
 /* 按钮的命中范围与实际可见按钮一致，不用透明伪元素向外扩展。 */
@@ -5951,6 +6013,24 @@ body > .canvas-angle-dialog.is-over-canvas-workbench {
   object-fit: contain !important;
 }
 
+/* A decoded image owns the visible surface in Full as it does in Scene.
+   Keep the placeholder card until the image or its temporary preview is ready. */
+#neonEngineSurface #canvasEditorScreen #canvasPlane
+  .canvas-node:is([data-flora-image-preview="true"], [data-flora-angle-result="true"]):has(
+    .canvas-node-result:not([hidden]) img:is([data-image-paint-quality="thumbnail"], [data-image-paint-quality="original"], [data-image-paint-quality="preview"])
+  ) > .flora-node-shell > .flora-node-card {
+  border: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+
+#neonEngineSurface #canvasEditorScreen #canvasPlane
+  .canvas-node:is([data-flora-image-preview="true"], [data-flora-angle-result="true"]):is(.is-selected, .selected, .is-connecting):has(
+    .canvas-node-result:not([hidden]) img:is([data-image-paint-quality="thumbnail"], [data-image-paint-quality="original"], [data-image-paint-quality="preview"])
+  ) > .flora-node-shell > .flora-node-card {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--canvas-neon-primary) 68%, transparent) !important;
+}
+
 /* A Qwen angle result uses the source image's media rectangle as its body.
    Keep Flora's shared 48px title/tag band above that exact media geometry. */
 #neonEngineSurface #canvasEditorScreen #canvasPlane .canvas-node[data-flora-angle-result="true"] {
@@ -7160,16 +7240,21 @@ body > .canvas-angle-dialog.is-over-canvas-workbench {
   background: var(--canvas-neon-card, #111418);
 }
 
-.canvas-image-viewer-history-heading {
+.canvas-image-viewer button.canvas-image-viewer-history-heading {
   display: flex;
   justify-content: space-between;
   align-items: baseline;
+  min-height: 0;
+  border: 0;
   padding: 11px 10px 7px;
   color: var(--canvas-neon-muted, #a0a4ad);
   font-size: 11px;
 }
 
 .canvas-image-viewer-history-heading span { font-variant-numeric: tabular-nums; }
+.canvas-image-viewer-history.is-collapsed { width: 36px; }
+.canvas-image-viewer-history.is-collapsed .canvas-image-viewer-history-heading { justify-content: center; padding-inline: 0; }
+.canvas-image-viewer-history.is-collapsed .canvas-image-viewer-history-heading span { display: none; }
 .canvas-image-viewer-thumbnails {
   display: flex;
   flex-direction: column;
@@ -7267,7 +7352,7 @@ body > .canvas-angle-dialog.is-over-canvas-workbench {
   .canvas-image-viewer-toolbar button[data-viewer="actual"] { min-width: 42px; }
   .canvas-image-viewer-divider { display: none; }
   .canvas-image-viewer-history { width: 53px; }
-  .canvas-image-viewer-history-heading { padding-inline: 5px; }
+  .canvas-image-viewer button.canvas-image-viewer-history-heading { padding-inline: 5px; }
   .canvas-image-viewer-thumbnails { padding-inline: 4px; }
   .canvas-image-viewer-stage { margin-inline: 5px; }
   .canvas-image-viewer-info { width: clamp(102px, 32vw, 144px); inset-inline-end: 5px; padding: 7px; font-size: 11px; }

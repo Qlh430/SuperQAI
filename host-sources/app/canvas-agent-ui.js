@@ -29,6 +29,10 @@
   const photoAnalysisRequests = new Map();
   const wizardIntakeRequests = new Map();
   const wizardIntakeDocuments = new Map();
+  const canvasAgentVideoCovers = new Map();
+  const canvasAgentVideoCoverTasks = new WeakMap();
+  let canvasAgentVideoCoverObserver;
+  let canvasAgentVideoCoverQueue = Promise.resolve();
   const CREATIVE_PRODUCT_BATCH_SKILL_ID = "commercial-product-photography-10";
   const CREATIVE_PRODUCT_BATCH_WORKFLOW_ID = "creative-product-photography-10";
   const AGENT_MATERIAL_ROLES = Object.freeze({
@@ -5383,8 +5387,8 @@
     }
     for (const [index, reference] of references.entries()) {
       const key = String(reference.key);
-      const signature = JSON.stringify([reference.key, reference.type, reference.name, reference.previewUrl, reference.url,
-        reference.position, reference.origin, reference.icon]);
+      const signature = JSON.stringify([reference.key, reference.type, reference.name, reference.previewUrl, reference.posterUrl,
+        reference.thumbnailUrl, reference.url, reference.position, reference.origin, reference.icon]);
       let chip = existing.get(key);
       if (chip?.dataset.referenceSignature !== signature) {
         const replacement = createCanvasAgentContextChip(reference);
@@ -5507,18 +5511,11 @@
     } else if (reference.type === "video") {
       const preview = document.createElement("button");
       preview.type = "button";
-      preview.dataset.agentContextPreview = reference.nodeId;
+      preview.dataset.agentContextPreview = reference.nodeId || "";
       preview.setAttribute("aria-label", `查看视频 ${name}`);
       preview.className = "canvas-agent-context-video";
-      const poster = reference.previewUrl || reference.posterUrl;
       preview.append(createCanvasAgentContextPlaceholder("video"));
-      if (poster) {
-        const image = document.createElement("img");
-        image.alt = "";
-        image.src = poster;
-        image.addEventListener("error", () => preview.classList.add("is-preview-error"), { once: true });
-        preview.append(image);
-      }
+      renderCanvasAgentVideoCover(preview, reference);
       const play = document.createElement("span");
       play.className = "canvas-agent-context-play";
       play.setAttribute("aria-hidden", "true");
@@ -5921,10 +5918,143 @@
 
   function applyCanvasAgentReferencePreview(container, type, ref) {
     const composer = window.FloraGeneratorComposer;
-    if (type === "image" && ref?.url && !ref.previewUrl && window.imageResources) {
+    if (type === "video") {
+      composer.setPromptReferencePreview(container, type, null);
+      if (ref) renderCanvasAgentVideoCover(container, ref);
+    } else if (type === "image" && ref?.url && !ref.previewUrl && window.imageResources) {
       composer.setPromptReferencePreview(container, type, null);
       window.imageResources.observe(container.querySelector("img"), ref.url, { allowOriginalFallback: false });
     } else composer.setPromptReferencePreview(container, type, ref);
+  }
+
+  function canvasAgentVideoCoverUrl(value, protocols) {
+    try {
+      const url = new URL(value, location.href);
+      return value && protocols.includes(url.protocol) && !url.username && !url.password ? url : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function extractCanvasAgentVideoCover(source, file) {
+    const video = document.createElement("video");
+    const frame = document.createElement("canvas");
+    const objectUrl = file ? URL.createObjectURL(file) : "";
+    const deadline = AbortSignal.timeout(10000);
+    const mediaEvents = new AbortController();
+    const signal = AbortSignal.any([deadline, mediaEvents.signal]);
+    const waitFor = (event, start) => new Promise((resolve, reject) => {
+      signal.throwIfAborted();
+      const listeners = new AbortController();
+      const finish = error => {
+        listeners.abort();
+        if (error) reject(error);
+        else resolve();
+      };
+      video.addEventListener(event, () => finish(), { signal: listeners.signal });
+      video.addEventListener("error", () => finish(new Error("无法解码视频")), { signal: listeners.signal });
+      signal.addEventListener("abort", () => finish(signal.reason), { signal: listeners.signal });
+      try { start(); } catch (error) { finish(error); }
+    });
+    try {
+      video.muted = true;
+      video.playsInline = true;
+      video.preload = "auto";
+      if (!objectUrl && source.protocol !== "blob:" && source.origin !== location.origin) video.crossOrigin = "anonymous";
+      await waitFor("loadedmetadata", () => { video.src = objectUrl || source.href; });
+      if (!video.videoWidth || !video.videoHeight || !Number.isFinite(video.duration) || video.duration <= 0) return "";
+      const scale = Math.min(1, 144 / Math.max(video.videoWidth, video.videoHeight));
+      frame.width = Math.max(1, Math.round(video.videoWidth * scale));
+      frame.height = Math.max(1, Math.round(video.videoHeight * scale));
+      const context = frame.getContext("2d", { willReadFrequently: true });
+      if (!context) return "";
+      const end = Math.max(0.001, video.duration - Math.min(0.05, video.duration / 4));
+      const samples = [Math.min(0.4, video.duration * 0.15), video.duration * 0.32, video.duration * 0.55,
+        video.duration * 0.8, 1.4].map(time => Math.min(time, end));
+      let fallback = "";
+      for (const time of new Set(samples)) {
+        await waitFor("seeked", () => { video.currentTime = time; });
+        context.drawImage(video, 0, 0, frame.width, frame.height);
+        const { data } = context.getImageData(0, 0, frame.width, frame.height);
+        let visible = 0;
+        for (let index = 0; index < data.length; index += 16) {
+          if (Math.max(data[index], data[index + 1], data[index + 2]) > 32) visible += 1;
+        }
+        if (visible >= Math.ceil(data.length / 320)) return frame.toDataURL("image/webp", 0.82);
+        if (visible && !fallback) fallback = frame.toDataURL("image/webp", 0.82);
+      }
+      return fallback;
+    } catch {
+      return "";
+    } finally {
+      mediaEvents.abort();
+      video.removeAttribute("src");
+      video.load();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      frame.width = frame.height = 0;
+    }
+  }
+
+  function requestCanvasAgentVideoCover(reference, file) {
+    const source = canvasAgentVideoCoverUrl(reference.url, ["http:", "https:", "blob:"]);
+    if (!source) return Promise.resolve("");
+    const key = JSON.stringify([reference.assetId || reference.key || reference.id, source.href]);
+    const previous = canvasAgentVideoCovers.get(key);
+    if (previous && !(file && previous.complete && !previous.cover)) {
+      canvasAgentVideoCovers.delete(key);
+      canvasAgentVideoCovers.set(key, previous);
+      return previous.promise;
+    }
+    const entry = { complete: false, cover: "" };
+    entry.promise = canvasAgentVideoCoverQueue.then(() => extractCanvasAgentVideoCover(source, file)).then(cover => {
+      entry.cover = cover;
+      entry.complete = true;
+      for (const [id, cached] of canvasAgentVideoCovers) {
+        if (canvasAgentVideoCovers.size <= 96) break;
+        if (cached.complete && id !== key) canvasAgentVideoCovers.delete(id);
+      }
+      return cover;
+    });
+    canvasAgentVideoCoverQueue = entry.promise.catch(() => {});
+    canvasAgentVideoCovers.set(key, entry);
+    return entry.promise;
+  }
+
+  function renderCanvasAgentVideoCover(container, reference) {
+    const image = document.createElement("img");
+    image.className = "canvas-agent-video-cover";
+    image.alt = "";
+    image.decoding = "async";
+    image.draggable = false;
+    const poster = reference.previewUrl || reference.posterUrl || reference.thumbnailUrl || reference.poster;
+    const existing = poster !== reference.url
+      && (/^data:image\//i.test(poster || "") || canvasAgentVideoCoverUrl(poster, ["http:", "https:", "blob:"]))
+      ? poster : "";
+    container.classList.add("has-agent-video-cover");
+    container.append(image);
+    const generate = async () => {
+      const cover = await requestCanvasAgentVideoCover(reference);
+      if (cover && image.isConnected) image.src = cover;
+    };
+    image.addEventListener("load", () => image.classList.add("is-loaded"));
+    image.addEventListener("error", () => {
+      image.classList.remove("is-loaded");
+      if (existing && image.getAttribute("src") === existing) void generate();
+    });
+    if (!canvasAgentVideoCoverObserver) {
+      canvasAgentVideoCoverObserver = new IntersectionObserver(entries => {
+        for (const { target, isIntersecting } of entries) {
+          if (!isIntersecting && target.isConnected) continue;
+          canvasAgentVideoCoverObserver.unobserve(target);
+          if (target.isConnected) canvasAgentVideoCoverTasks.get(target)?.();
+        }
+      });
+    }
+    canvasAgentVideoCoverTasks.set(image, () => {
+      if (existing) image.src = existing;
+      else void generate();
+    });
+    canvasAgentVideoCoverObserver.observe(image);
   }
 
   function measureCanvasAgentCaret(input, offset) {
@@ -5956,6 +6086,7 @@
       })),
       has: item => Boolean(item.added && item.label && new RegExp(`${item.label}(?!\\d)`, "u").test(input.value)),
       accept: item => ["image", "video", "audio", "text"].includes(item.type),
+      videoCover: renderCanvasAgentVideoCover,
       restoreSelection: () => input.focus({ preventScroll: true }),
       onClose: () => { state.mentionRange = null; },
       upload() {
@@ -6037,7 +6168,7 @@
       const legacy = positioned ? null : (materials ||= getCanvasAgentOrderedMaterials())
         .find(item => item.nodeId === state.materialMentions.get(alias));
       const preview = ref || legacy;
-      const signature = JSON.stringify([preview?.key, preview?.previewUrl, preview?.url]);
+      const signature = JSON.stringify([preview?.key, preview?.previewUrl, preview?.posterUrl, preview?.thumbnailUrl, preview?.url]);
       let chip = existing.get(match.offset);
       if (!chip || chip.dataset.agentReferenceLabel !== match.text) {
         if (!replaced) selection = canvasAgentPromptSelection(input);
@@ -6314,13 +6445,17 @@
 
   async function handleCanvasAgentPaste(event) {
     if (!event.clipboardData) return;
-    const files = Array.from(event.clipboardData?.items || [])
-      .filter(item => item.kind === "file" && isCanvasAgentAttachmentType(item.type))
-      .map((item) => item.getAsFile())
-      .filter(Boolean);
+    const files = window.CanvasFileImport.files(event.clipboardData)
+      .filter(file => isCanvasAgentAttachmentType(file.type) || window.CanvasFileImport.kind(file) === "video");
     if (!files.length) {
       const input = event.target.closest("#canvasAgentPrompt");
       if (input) {
+        const video = !usesFixedCanvasAgentMaterials() && readCanvasAgentClipboardVideo(event.clipboardData);
+        if (video) {
+          event.preventDefault();
+          await attachCanvasAgentClipboardVideo(video);
+          return;
+        }
         pasteCanvasAgentClipboardReferences(event, input);
         if (!event.defaultPrevented) {
           event.preventDefault();
@@ -6331,6 +6466,44 @@
     }
     event.preventDefault();
     await attachCanvasAgentFiles(files);
+  }
+
+  function readCanvasAgentClipboardVideo(clipboard) {
+    const fragment = document.createElement("template");
+    fragment.innerHTML = clipboard.getData("text/html");
+    const element = fragment.content.querySelector("video");
+    const embedded = element?.getAttribute("src") || element?.querySelector("source[src]")?.getAttribute("src");
+    const uri = clipboard.getData("text/uri-list").split(/\r?\n/).find(line => line && !line.startsWith("#"));
+    const value = (embedded || uri || clipboard.getData("text/plain")).trim();
+    if (!/^(https?:\/\/|blob:)[^\s]+$/i.test(value)) return null;
+    const url = canvasAgentVideoCoverUrl(value, ["https:", "http:", "blob:"]);
+    if (!url || (url.protocol === "blob:" && (!embedded || url.origin !== location.origin))) return null;
+    const name = url.pathname.split("/").at(-1) || "在线视频";
+    if (!embedded && window.CanvasFileImport.kind({ name }) !== "video") return null;
+    const poster = canvasAgentVideoCoverUrl(element?.getAttribute("poster"), ["https:", "http:"]);
+    return { url, name, poster };
+  }
+
+  async function attachCanvasAgentClipboardVideo({ url, name, poster }) {
+    if (url.protocol === "blob:") {
+      const board = state.activeBoardId, conversation = state.conversation?.conversationId;
+      try {
+        const response = await fetch(url);
+        const file = await response.blob();
+        if (!response.ok || !file.type.startsWith("video/")) throw new Error("没有可读取的视频文件");
+        if (board === state.activeBoardId && conversation === state.conversation?.conversationId) {
+          await attachCanvasAgentFiles([new File([file], "剪贴板视频", { type: file.type })]);
+        }
+      } catch {
+        if (board === state.activeBoardId && conversation === state.conversation?.conversationId) {
+          setCanvasAgentStatus("无法读取剪贴板视频，请重新复制或上传本地视频。", "warn");
+        }
+      }
+      return;
+    }
+    attachCanvasAgentMaterial({ id: `video-url:${url.href}`, type: "video", name, url: url.href, previewUrl: poster?.href });
+    renderCanvasAgentContext();
+    saveCanvasAgentComposerDraft();
   }
 
   function isCanvasAgentAttachmentType(type) {
@@ -6366,6 +6539,9 @@
         }
         if (!stillCurrent()) return;
         const attached = attachCanvasAgentMaterial(reference);
+        if (type === "video" && !attached.previewUrl && !attached.posterUrl && !attached.thumbnailUrl) {
+          void requestCanvasAgentVideoCover(attached, file);
+        }
         if (range && files.length === 1 && input.value === prompt) insertCanvasAgentMaterialLabel(input, attached, range);
         count += 1;
       } catch (error) {

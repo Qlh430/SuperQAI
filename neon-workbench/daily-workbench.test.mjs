@@ -56,7 +56,7 @@ test('frontend group updates JS, CSS and bridge; invalidates both entry points; 
 
 test('canvas image viewer updates its Stage entry without deploying unrelated host changes', async t => {
   const { dailyComponents } = await import('./daily-workbench.mjs')
-  const { releaseComponents } = await import('./component-deploy.mjs')
+  const { componentInputs, releaseComponents } = await import('./component-deploy.mjs')
   const f = fixture(t)
   const start = 'function openCanvasImageOriginalPreview(node, image) {'
   const end = '\n\nfunction deleteCanvasImageSelection() { /* existing delete */ }\n'
@@ -67,6 +67,11 @@ test('canvas image viewer updates its Stage entry without deploying unrelated ho
   f.write(f.source, 'design-sources/script-before-save-bridge.js', '// pending source\n' + entry + end)
   for (const file of ['flora-node-shell.js', 'flora-node-shell.css']) f.write(f.source, 'design-sources/' + file, '// viewer ' + file)
   const names = dailyComponents('canvas-image-viewer')
+  for (const input of componentInputs(names)) {
+    if (!fs.existsSync(path.join(f.source, input))) f.write(f.source, input, '')
+  }
+  f.write(f.source, 'canvas-script-build.cjs',
+    'exports.inputs = ["design-sources/script-before-save-bridge.js", "design-sources/canvas-script-production.js", "design-sources/canvas-asset-entry.js"]\n')
   assert.ok(!releaseComponents.includes('canvas-image-viewer'))
   assert.throws(() => dailyComponents('canvas-image-viewer,workbench-frontend'), /白名单/)
   const result = await deployComponents({ ...f.args, names })
