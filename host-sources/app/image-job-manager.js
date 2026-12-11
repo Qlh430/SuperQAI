@@ -93,7 +93,7 @@ function createImageJobManager({ filePath, timeoutMs, execute, mediaBridge, reco
       if (status >= 200 && status < 300) {
         const completed = hasVerifiedLocalImages(body);
         if (completed) {
-          transition(job, "completed", { result: body, code: "", error: "" });
+          transition(job, "completed", { result: body, code: "", error: "", ...imageFailureDetails() });
         } else if (sanitizeRemoteTask(job.remoteTask) && !hasRecoverableRemoteImages(body)) {
           markTaskPending(job, "任务已提交，正在等待生成结果。");
         } else if (!hasImagePayload(body)) {
@@ -107,13 +107,19 @@ function createImageJobManager({ filePath, timeoutMs, execute, mediaBridge, reco
             result: body,
             code: "image_sync_failed",
             error: String(body.sync_error || "图片已由接口生成，但原图尚未保存到本机。"),
+            stage: "image-save",
           });
         }
       } else {
+        if (job.remoteTask && !isTerminalTaskFailure(body)) {
+          markTaskPending(job, getErrorMessage(body, "任务已提交，暂时无法取得结果。"), true, imageFailureDetails(body));
+          return publicJob(job);
+        }
         transition(job, "failed", {
           result: null,
           code: String(body.code || "image_job_failed"),
           error: getErrorMessage(body, `图片生成失败 (${status})`),
+          ...imageFailureDetails(body),
         });
       }
       return publicJob(job);
@@ -127,12 +133,13 @@ function createImageJobManager({ filePath, timeoutMs, execute, mediaBridge, reco
         return publicJob(job);
       }
       if (job.remoteTask && !isTerminalTaskFailure(error)) {
-        markTaskPending(job, error?.message);
+        markTaskPending(job, error?.message, true, imageFailureDetails(error));
         return publicJob(job);
       }
       const ambiguous = isAmbiguousSubmissionError(error);
       transition(job, ambiguous ? "unknown" : "failed", {
         result: null,
+        ...imageFailureDetails(error),
         code: ambiguous
           ? "image_job_result_unknown"
           : isTerminalTaskFailure(error)
@@ -187,11 +194,11 @@ function createImageJobManager({ filePath, timeoutMs, execute, mediaBridge, reco
           return publicJob(job);
         }
         if (!hasVerifiedLocalImages(body)) throw new Error(getErrorMessage(body, "图片原图仍未同步到本机。"));
-        transition(job, "completed", { result: body, error: "", code: "" });
+        transition(job, "completed", { result: body, error: "", code: "", ...imageFailureDetails() });
       } catch (error) {
         if (taskRecovery && !(job.state === "syncing" && job.result)) {
-          if (isTerminalTaskFailure(error)) transition(job, "failed", { error: error.message, code: "image_task_failed" });
-          else markTaskPending(job, error?.message);
+          if (isTerminalTaskFailure(error)) transition(job, "failed", { error: error.message, code: "image_task_failed", ...imageFailureDetails(error) });
+          else markTaskPending(job, error?.message, true, imageFailureDetails(error));
         } else transition(job, "sync_failed", {
           code: "image_sync_failed",
           error: String(error?.message || error || "图片原图同步失败。"),
@@ -262,8 +269,9 @@ function createImageJobManager({ filePath, timeoutMs, execute, mediaBridge, reco
     if (shouldPersist) persist();
   }
 
-  function markTaskPending(job, message = "", shouldPersist = true) {
+  function markTaskPending(job, message = "", shouldPersist = true, details = {}) {
     transition(job, "task_pending", {
+      ...details,
       code: "image_task_pending",
       error: message || "任务已提交，暂时无法取得结果；可继续查询，系统不会重复提交。",
     }, shouldPersist);
@@ -305,6 +313,7 @@ function publicJob(job) {
     result: sanitizePublicResult(job.result),
     error: String(job.error || ""),
     code: String(job.code || ""),
+    ...imageFailureDetails(job),
     canResume: taskRecovery,
   };
 }
@@ -364,6 +373,16 @@ function getErrorMessage(body, fallback) {
   return String(body?.error?.message || body?.error || body?.message || fallback);
 }
 
+function imageFailureDetails(error = {}) {
+  const id = String(error.requestId || "").trim();
+  const stage = String(error.stage || "").trim();
+  return {
+    httpStatus: Number(error.httpStatus || error.upstreamStatus || error.status || 0),
+    requestId: /^[A-Za-z0-9_-]{1,160}$/.test(id) ? id : "",
+    stage: /^[A-Za-z0-9_-]{1,40}$/.test(stage) ? stage : "",
+  };
+}
+
 function isAmbiguousSubmissionError(error) {
   if (error?.submissionState === "not_submitted") return false;
   if (["unknown", "submitted"].includes(error?.submissionState) || error?.code === "UPSTREAM_TASK_PENDING") return true;
@@ -381,8 +400,11 @@ function isTerminalTaskFailure(error) {
 const RESUMABLE_PROTOCOLS = ["apimart", "image-relay", "cli:jimeng"];
 
 function sanitizeRemoteTask(value) {
-  if (!value || !RESUMABLE_PROTOCOLS.includes(value.protocol) || !value.taskId || !value.providerId || !value.modelId) return null;
-  return Object.fromEntries(["protocol", "taskId", "providerId", "modelId", "baseUrl"].map(key => [key, String(value[key] || "")]));
+  if (!value || (!RESUMABLE_PROTOCOLS.includes(value.protocol) && !/^apimart:[a-f0-9]{20}$/.test(value.protocol))
+    || !value.taskId || !value.providerId || !value.modelId) return null;
+  const identity = Object.fromEntries(["protocol", "taskId", "providerId", "modelId", "baseUrl"].map(key => [key, String(value[key] || "")]));
+  if (["image.generate", "image.edit"].includes(value.intent)) identity.intent = value.intent;
+  return identity;
 }
 
 module.exports = {

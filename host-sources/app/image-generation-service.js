@@ -123,10 +123,13 @@ function createImageGenerationService({
   }
 
   async function execute(payload = {}, options = {}) {
+    let stage = "prepare-input";
     try {
       const signal = options.signal || null;
       const refs = (payload.reference_images || []).filter((ref) => ref && ref.url);
-      const requirements = routing.getProviderTaskRequirements({ referenceImages: refs });
+      const requirements = options.resumeTask?.intent === "image.edit"
+        ? { intent: "image.edit" }
+        : routing.getProviderTaskRequirements({ referenceImages: refs });
       const requestedModel = String(payload.modelId || payload.model_id || payload.model || "").trim();
       const targetCatalog = getPublicProviderModelCatalog(requirements.intent);
       const generationCatalog = requirements.intent === "image.edit"
@@ -142,7 +145,7 @@ function createImageGenerationService({
       const presentationModel = String(catalogModel?.id || preferredModelId || targetCatalog.defaultModel || "").trim();
 
       let outputParameters = {};
-      if (presentationModel && !isMidjourneyImageModel(presentationModel)) {
+      if (!options.resumeTask && presentationModel && !isMidjourneyImageModel(presentationModel)) {
         const compatibility = validateImageOutputRequest(
           presentationModel,
           payload.size || "auto",
@@ -196,6 +199,7 @@ function createImageGenerationService({
           mask = `data:${file.blob.type || "image/png"};base64,${bytes.toString("base64")}`;
         }
       }
+      stage = "provider-submit";
       const result = await executeMedia({
         ...payload,
         ...outputParameters,
@@ -244,6 +248,9 @@ function createImageGenerationService({
         body: {
           error: `图片生成失败：${String(error?.safeMessage || error?.message || "模型服务不可用。")}`,
           code: String(error?.code || "UPSTREAM_UNAVAILABLE"),
+          stage: error?.stage || stage,
+          httpStatus: Number(error?.upstreamStatus || error?.status || 0),
+          requestId: String(error?.requestId || ""),
           attempts: Array.isArray(error?.attempts) ? error.attempts : [],
         },
       };

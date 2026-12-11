@@ -230,6 +230,8 @@ async function responseJson(response) {
     throw Object.assign(new Error(message), {
       code: errorCodeForStatus(response.ok ? serviceCode || 400 : response.status),
       status: response.ok ? serviceCode || 400 : response.status,
+      requestId: response.headers?.get?.("x-request-id") || response.headers?.get?.("request-id")
+        || data?.request_id || data?.error?.request_id || "",
       retryable: [408, 429].includes(response.ok ? serviceCode : response.status) || (response.ok ? serviceCode : response.status) >= 500,
     });
   }
@@ -251,6 +253,7 @@ async function postJson(fetch, url, provider, body, options = {}) {
       },
     }));
   } catch (error) {
+    error.stage ||= "provider-submit";
     // Only a proven connection failure is safe to submit again. A lost response
     // may represent a charged request, including on an unpinned provider route.
     if (!error.fallbackAllowed && (!error.status || error.status < 400) && error.submissionState !== "not_submitted") error.submissionState = "unknown";
@@ -260,7 +263,7 @@ async function postJson(fetch, url, provider, body, options = {}) {
 }
 
 async function getJson(fetch, url, provider, options = {}) {
-  return responseJson(await fetch(url, {
+  try { return await responseJson(await fetch(url, {
     headers: { accept: "application/json", ...headersFor(provider) },
     signal: options.signal,
     outbound: {
@@ -269,7 +272,10 @@ async function getJson(fetch, url, provider, options = {}) {
       purpose: options.purpose || "task-result",
       providerId: String(provider?.id || ""),
     },
-  }));
+  })); } catch (error) {
+    error.stage ||= "provider-query";
+    throw error;
+  }
 }
 
 function collectMediaUrls(value, output = []) {
@@ -366,7 +372,7 @@ function defaultWait(delayMs, signal) {
 }
 
 function createMediaProtocolAdapters({ wait = defaultWait, maxPolls = 150, executeComfyVideo, jimengCliService } = {}) {
-  async function submittedTask(provider, model, protocol, options, submit, readTaskId = taskIdFrom) {
+  async function submittedTask(provider, model, protocol, options, submit, readTaskId = taskIdFrom, intent = "") {
     const resume = options.resumeTask;
     if (resume) {
       const sameModel = resume.modelId === modelId(model)
@@ -380,7 +386,7 @@ function createMediaProtocolAdapters({ wait = defaultWait, maxPolls = 150, execu
     const result = await submit();
     const taskId = readTaskId(result);
     if (taskId) {
-      try { await options.onTaskSubmitted?.({ protocol, providerId: provider.id, modelId: modelId(model), baseUrl: providerBaseUrl(provider), taskId }); }
+      try { await options.onTaskSubmitted?.({ protocol, providerId: provider.id, modelId: modelId(model), baseUrl: providerBaseUrl(provider), taskId, ...(intent ? { intent } : {}) }); }
       catch (error) { throw submittedTaskError(error); }
     }
     return result;
@@ -411,7 +417,7 @@ function createMediaProtocolAdapters({ wait = defaultWait, maxPolls = 150, execu
         const submitted = await submittedTask(provider, model, protocolKey, options, () => postJson(
           fetch, joinProtocolUrl(providerBaseUrl(provider), mapping.path), provider,
           buildMappedImageRequest(mapping, configuredModel, requestInput, params), options,
-        ), readTaskId);
+        ), readTaskId, intent);
         const parseResult = value => {
           const selected = selectMappedPath(value, mapping.response.result);
           const normalized = uniqueMediaData(Array.isArray(selected) ? selected : selected ? [selected] : []);
@@ -484,7 +490,7 @@ function createMediaProtocolAdapters({ wait = defaultWait, maxPolls = 150, execu
           ...(images.length ? { image_urls: images } : {}),
         },
         options,
-      ));
+      ), taskIdFrom, intent);
       const taskId = taskIdFrom(submitted);
       const direct = uniqueMediaData(submitted);
       if (direct.length) return { data: direct, ...(taskId ? { task_id: taskId } : {}) };

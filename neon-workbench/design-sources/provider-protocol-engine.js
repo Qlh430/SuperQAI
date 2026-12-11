@@ -152,7 +152,11 @@ function normalizeError(error, provider, model, options = {}) {
     safeMessage: error?.submissionState === "not_submitted"
       ? `未能连接${serviceLabel}，请求尚未提交；请检查 API 地址和网络线路后重试。（${String(error?.stage || "connect")}）`
       : detail || "上游服务不可用。",
-  }), ["not_submitted", "unknown", "submitted"].includes(error?.submissionState) ? { submissionState: error.submissionState } : {});
+  }), {
+    upstreamStatus: Number(error?.upstreamStatus || error?.status || 0),
+    requestId: String(error?.requestId || ""),
+    ...(["not_submitted", "unknown", "submitted"].includes(error?.submissionState) ? { submissionState: error.submissionState } : {}),
+  });
 }
 
 function modelIdOf(model) {

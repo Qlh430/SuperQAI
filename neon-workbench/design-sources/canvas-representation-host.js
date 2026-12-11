@@ -543,7 +543,8 @@
     level(id){return this.store.getMountedLevel(String(id))||this.manager.levels.get(String(id))||'canvas';}
     scenePage(refresh=false){
       if(!this.enabled())return this.store.scenePage;
-      if(!refresh&&this.localScene)return this.localScene;
+      if(!refresh&&this.localScene&&this.localSceneServerPage===this.store.scenePage)return this.localScene;
+      this.localSceneServerPage=this.store.scenePage;
       const viewport=this.getViewport(), rect=this.rules.getViewportCanvasRect(viewport,viewport,640);
       this.sceneQueryCount++;
       const server=this.store.scenePage?.mode==='scene'?this.store.scenePage:null;
@@ -566,7 +567,8 @@
           groupColor:visual.groupColor,nodeColor:visual.nodeColor,nodeLabelId:model.nodeLabelId||'',
           representation:this.manager.levels.get(String(id))||'canvas-rich'});
       });
-      this.localScene={...server,mode:'scene',visualNodes:[...rows.values()],texturedNodeIds:[...rows.keys()].slice(0,256),localRepresentation:true};
+      const texturedIds=new Set([...server?.texturedNodeIds||[],...candidates]);
+      this.localScene={...server,mode:'scene',visualNodes:[...rows.values()],texturedNodeIds:[...texturedIds].slice(0,256),localRepresentation:true};
       return this.localScene;
     }
     async runTask(node,operation){

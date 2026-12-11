@@ -234,7 +234,7 @@
         ? resolveTexture(node.previewSource, node, { cachedOnly: !textured }) : null;
       const ready = texture && typeof texture.then !== "function" && (texture.complete === undefined || texture.complete);
       const envelope = geometryRules.getNodeRect(node);
-      const geometry = node.visualGeometry || resolveNodeVisualGeometry?.(node.id) || null;
+      const geometry = node.visualGeometry || resolveNodeVisualGeometry?.(node) || null;
       const rect = geometry?.outerBounds || resolveNodeBounds?.(node) || (imageNode ? geometryRules.getImageContentRect(envelope, {
         width: texture?.naturalWidth ?? texture?.width, height: texture?.naturalHeight ?? texture?.height,
       }) : envelope);

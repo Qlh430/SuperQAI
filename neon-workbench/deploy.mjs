@@ -200,7 +200,7 @@ if (process.argv.includes("--sync-desktop-frontend")) {
   const baseline = await development(resolve(source, ".."))
   if (componentOption.length) {
     const names = [...new Set(componentOption[0].slice("--components=".length).split(","))]
-    if (names.some(name => ![canvasPromptReferencePositions, canvasAgentReferenceChip, canvasInlineOutpaint, canvasNodeClipboard, canvasImageInteraction, "canvas-image-parameters", "canvas-file-import-validation", "generator-empty-placeholder"].includes(name))) throw new Error("桌面定向同步必须使用已支持的前端组件。")
+    if (names.some(name => ![canvasPromptReferencePositions, canvasAgentReferenceChip, canvasInlineOutpaint, canvasNodeClipboard, canvasImageInteraction, "canvas-image-parameters", "canvas-file-import-validation", "generator-empty-placeholder", "canvas-viewport-resilience", "canvas-image-job-repeat"].includes(name))) throw new Error("桌面定向同步必须使用已支持的前端组件。")
     const targets = new Set(componentTargets(names))
     const permittedStandby = new Set(["index.html", "module-manifest.js"])
     if (names.includes(canvasInlineOutpaint) && baseline.active.startsWith("dev-preview-") && !baseline.processError) {

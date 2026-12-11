@@ -205,6 +205,12 @@ modules["minimax-h3-quality-backend"] = modulePairs(["minimax-h3-workflow.js"])
 modules["canvas-feature-core"] = modulePairs(["canvas-feature-registry.js"])
 modules["canvas-node-catalog"] = [["../host-sources/app/canvas-node-catalog.js", "canvas-node-catalog.js"]]
 modules["canvas-light-visual"] = modulePairs(["canvas-representation-host.js"])
+modules["canvas-image-job-repeat"] = [["design-sources/script-before-save-bridge.js", "script.js"]]
+modules["canvas-viewport-resilience"] = [
+  ["design-sources/script-before-save-bridge.js", "script.js"],
+  ...modulePairs(["canvas-virtualizer.js", "canvas-representation-host.js", "canvas-scene-layer.js"]),
+  ...["canvas-viewport-data-source.js", "canvas-paged-store.js"].map(file => [`../host-sources/app/${file}`, file]),
+]
 modules["canvas-text-scroll"] = modulePairs(["canvas-representation-host.js", "canvas-node-visuals.js"])
 modules["canvas-fullscreen-original-preview"] = [["design-sources/script-before-save-bridge.js", "script.js"]]
 modules[canvasImageHistory] = [
@@ -433,6 +439,8 @@ modules["skill-wizard-backend"] = [
 ]
 // Only fixed owner inputs may cross the workbench source root.
 const hostInputs = new Set(["../host-sources/app/canvas-note-node-renderer.js", "../host-sources/app/core/canvas-node-registry.js", "../host-sources/app/canvas-node-catalog.js", "../host-sources/app/styles.css", "../host-sources/app/canvas-agent-capabilities.js", "../host-sources/app/canvas-agent-tool-adapters.js", "../host-sources/app/canvas-agent-core.js", "../host-sources/app/module-manifest.js"])
+hostInputs.add("../host-sources/app/canvas-viewport-data-source.js")
+hostInputs.add("../host-sources/app/canvas-paged-store.js")
 hostInputs.add("../host-sources/app/canvas-generator-node-renderer.js")
 hostInputs.add("../host-sources/app/image-resolution-rules.js")
 hostInputs.add("../host-sources/app/image-resource-manager.js")
@@ -564,7 +572,7 @@ modules[providerProtocolExecutionBackend] = [
   ...modules[canvasImageParameters].filter(([, target]) => target !== "image-resolution-rules.js"),
   ...modulePairs(["provider-protocol-engine.js", "provider-protocol-registry.js", "provider-model-rules.js", "media-protocol-adapters.js"]),
   ...["image-resolution-rules.js", "image-model-rules.js", "image-model-catalog.js", "provider-catalog-service.js", "provider-catalog-http-api.js",
-    "image-generation-service.js", "protocol-contracts.js", "protocol-center.js", "protocol-center-ui.js", "system-settings-ui.js",
+    "image-generation-service.js", "image-job-manager.js", "media-provider-bridge.js", "provider-executor.js", "protocol-contracts.js", "protocol-center.js", "protocol-center-ui.js", "system-settings-ui.js",
   ].map(name => [`../host-sources/app/${name}`, name]),
   ["../host-sources/app/provider-store.js", "provider-store.js"],
   ["../host-sources/app/server-components/composition.js", "server-components/composition.js"],

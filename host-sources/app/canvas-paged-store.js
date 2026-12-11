@@ -282,6 +282,10 @@
       if (Number.isFinite(pageBoardRevision)) {
         this.boardRevision = pageBoardRevision;
       }
+      // Scene and connection pages are replaced, so older bounds no longer
+      // certify that the corresponding geometry and edges are resident.
+      this.loadedRects.length = 0;
+      this.viewportScale = Number(page.viewportScale) || null;
       if (page.mode === "lod") {
         this.scenePage = null;
         this.lodPage = cloneSerializable(page);
@@ -348,7 +352,8 @@
       if (this.loadedRects.length > 16) this.loadedRects.shift();
     }
 
-    isViewportComplete(rect) {
+    isViewportComplete(rect, scale) {
+      if (this.viewportScale && scale && (scale >= this.viewportScale * 2 || this.viewportScale >= scale * 2)) return false;
       return this.loadedRects.some((loaded) => containsRect(loaded, rect));
     }
 
@@ -507,6 +512,7 @@
       this.pendingOperations.clear();
       this.accessOrder.clear();
       this.loadedRects = [];
+      this.viewportScale = null;
       this.estimatedBytes = 0;
       this.activeGeneration = null;
       this.boardRevision = 0;

@@ -567,6 +567,7 @@ const canvasMediaScheduler = new window.CanvasMediaScheduler({
 });
 let canvasSceneLayer = null;
 let canvasSceneRenderFrame = 0;
+let canvasAppliedViewportGeneration = "";
 let canvasNodeStackClock = 0;
 let canvasSceneInteractionSequence = 0;
 let canvasViewportScrollGuardCancel = null;
@@ -626,7 +627,7 @@ const canvasVirtualizer = new window.CanvasVirtualizer({
   getRepresentationPlan: (context) => canvasRepresentation?.plan(context) ?? null,
   getProtectedIds: () => canvasRepresentation?.legacyProtectedIds() ?? [],
   requestData: ({ mountRect, viewport }) => {
-    if (canvasState.isRestoring || !canvasState.activeBoardPersisted) return;
+    if (canvasState.isRestoring || canvasDetailTimer || !canvasState.activeBoardPersisted) return;
     requestCanvasViewportPage({ ...mountRect, scale: viewport.scale }).catch(() => {});
   },
   afterFlush: (detail) => {
@@ -1259,16 +1260,22 @@ function resolveCanvasSceneTexture(source, node, { cachedOnly = false } = {}) {
     entry.fallbackTaskKey = canvasMediaScheduler.enqueue({
       nodeId: `scene:${key}`, quality: "original", priority: 75,
       run(signal) {
-        return new Promise((resolve) => {
+        return new Promise((resolve, reject) => {
           const image = new Image();
           image.decoding = "async";
           let settled = false;
-          const finish = (ready) => {
+          const finish = (ready, canceled = false) => {
             if (settled) return;
             settled = true;
-            entry.fallbackTaskKey = "";
             signal.removeEventListener("abort", abort);
             image.onload = image.onerror = null;
+            if (canceled) {
+              image.removeAttribute("src");
+              // The scheduler requeues originals paused by a gesture.
+              reject(Object.assign(new Error("Scene image paused"), { name: "AbortError" }));
+              return;
+            }
+            entry.fallbackTaskKey = "";
             if (canvasSceneTextureCache.get(key) === entry) {
               if (ready) {
                 entry.state = "ready";
@@ -1286,7 +1293,7 @@ function resolveCanvasSceneTexture(source, node, { cachedOnly = false } = {}) {
             }
             resolve();
           };
-          const abort = () => finish(false);
+          const abort = () => finish(false, true);
           signal.addEventListener("abort", abort, { once: true });
           if (signal.aborted) { abort(); return; }
           image.onload = async () => {
@@ -1411,11 +1418,15 @@ function renderCanvasSceneLayer() {
     } else releaseCanvasInteractionLayer();
   }
   syncCanvasConnectionLayers();
-  canvasVirtualStore.mountedElements().forEach(node => node.paintLightVisual?.());
+  canvasVirtualStore.mountedElements().forEach(node => {
+    canvasVirtualizer.tryNodeOperation(node.dataset.id, "paint", () => {
+      node.paintLightVisual?.();
+      return true;
+    });
+  });
   for (const [source, entry] of canvasSceneTextureCache) {
     if (canvasSceneOriginalDemand.has(source)) continue;
     canvasMediaScheduler.cancelKey(entry.originalTaskKey);
-    canvasMediaScheduler.cancelKey(entry.fallbackTaskKey);
     if (entry.quality === "original") {
       entry.image = entry.thumbnail;
       entry.quality = "thumbnail";
@@ -1515,7 +1526,10 @@ async function requestCanvasViewportPage(viewport) {
     && document.querySelector("#infiniteCanvas")?.classList.contains("has-scene-layer"),
   );
   const page = await canvasViewportDataSource.request(viewport);
-  if (page?.mode) {
+  if (page?.stale && !canvasState.isRestoring) canvasVirtualizer.schedule();
+  if (page?.mode && page.generation === canvasPagedStore.activeGeneration
+    && page.generation !== canvasAppliedViewportGeneration) {
+    canvasAppliedViewportGeneration = page.generation;
     rememberCanvasViewportBaseline(page);
     canvasVirtualBoard = {
       id: canvasState.activeBoardId,
@@ -1524,13 +1538,10 @@ async function requestCanvasViewportPage(viewport) {
     };
     const numericIds = (page.nodes || []).map((node) => Number(node.id)).filter(Number.isFinite);
     if (numericIds.length) canvasState.nextNode = Math.max(canvasState.nextNode, Math.max(...numericIds) + 1);
-    // Keep a fast gesture on the existing padded bitmap. Replacing the whole
-    // scene as soon as a paged response arrives causes a visible mid-drag hitch.
-    if (canvasDetailTimer && page.mode === "scene") return page;
-    if (replacingVisibleScene && page.mode === "detail") {
-      // A scene page deliberately has no mounted DOM nodes. Mount the detail
-      // page before removing that scene so the browser never paints an empty
-      // frame between the two renderers.
+    if (canvasDetailTimer) return page;
+    if (!canvasRepresentation?.enabled() && replacingVisibleScene && page.mode === "detail") {
+      // The fallback view has no resident scene projection. Mount its detail
+      // page before clearing the previous bitmap.
       canvasVirtualizer.flushNow();
     } else {
       canvasVirtualizer.schedule();
@@ -6837,8 +6848,14 @@ function syncCanvasImageDependencyStatus(node) {
     }
     return;
   }
-  if (node.dataset.imageDependencyState === "running") setCanvasNodeStatus(node, "上次图片任务状态待确认，完成重试前不会向下游提供旧图");
-  else if (node.dataset.imageDependencyState === "failed") setCanvasNodeStatus(node, "图片生成失败，已保留旧图；下游等待成功重试");
+  if (node.dataset.imageDependencyState === "running") {
+    if (!status?.textContent) setCanvasNodeStatus(node, "上次图片任务状态待确认，完成重试前不会向下游提供旧图");
+  }
+  else if (node.dataset.imageDependencyState === "failed") {
+    if (!status?.textContent || /^(?:编辑中|正在|已提交|图片生成中)/.test(status.textContent)) {
+      setCanvasNodeStatus(node, "图片生成失败，已保留旧图；下游等待成功重试");
+    }
+  }
   else if (pending) setCanvasNodeStatus(node, "等待上游图片生成成功");
   else if (status?.textContent.startsWith("等待上游图片")) setCanvasNodeStatus(node, "待执行");
 }
@@ -17833,6 +17850,8 @@ function syncCanvasImageJobProgress(node, job) {
         message: job.error || "图片生成失败。",
         code: job.code,
         httpStatus: job.httpStatus,
+        stage: job.stage,
+        requestId: job.requestId,
       });
       setCanvasNodeStatus(node, `失败：${safeError.error}`);
     } else if (job.state === "unknown") {
@@ -17982,7 +18001,8 @@ async function createCanvasImageJob(requestBody, node, guard, snapshot, localPho
 
 async function waitForCanvasImageJob(jobId, node, options = {}) {
   const guard = options.guard || null;
-  let deadlineAt = Number(options.deadlineAt || 0);
+  let deadlineAt = Number(options.deadlineAt || 0) || Date.now() + 60_000;
+  let hasDeadline = Boolean(options.deadlineAt);
   let consecutiveNetworkErrors = 0;
   while (jobId) {
     guard?.assertActive();
@@ -18008,11 +18028,18 @@ async function waitForCanvasImageJob(jobId, node, options = {}) {
     if (!response.ok || !data?.job) {
       const error = new Error(data.error?.message || data.message || data.error || `${response.status} ${response.statusText}`);
       error.code = response.status === 404 ? "image_job_not_found" : "image_job_status_failed";
+      error.httpStatus = response.status;
       throw error;
     }
     const job = data.job;
-    if (!deadlineAt && job.deadlineAt) deadlineAt = Date.parse(job.deadlineAt) || 0;
+    if (!hasDeadline && job.deadlineAt) {
+      deadlineAt = Date.parse(job.deadlineAt) || deadlineAt;
+      hasDeadline = true;
+    }
     assertCanvasImageJobScope(job, node, guard);
+    if (job.id !== jobId || (node.dataset.imageJobId && node.dataset.imageJobId !== jobId)) {
+      throw Object.assign(new Error("生图任务已被替换，已忽略旧任务状态。"), { code: "scope_mismatch" });
+    }
     syncCanvasImageJobProgress(node, job);
     if (!CANVAS_IMAGE_JOB_ACTIVE_STATES.has(job.state)) return job;
     await waitForCanvasImageJobPoll();
@@ -18025,6 +18052,8 @@ function createCanvasImageJobTerminalError(job) {
   error.code = String(job?.code || (job?.state === "unknown" ? "image_job_result_unknown" : "image_job_failed"));
   error.imageJobState = String(job?.state || "unknown");
   error.httpStatus = Number(job?.httpStatus || 0);
+  error.requestId = job?.requestId || "";
+  error.stage = job?.stage || "";
   return error;
 }
 
@@ -18079,8 +18108,7 @@ async function resumeCanvasImageNodeJob(node) {
   if (!jobId) return null;
   const wasActive = CANVAS_IMAGE_JOB_ACTIVE_STATES.has(node.dataset.imageJobState);
   const shouldReconcileCompleted = node.dataset.imageJobState === "completed"
-    && (!node.dataset.imageDependencyState || node.dataset.imageDependencyState === "completed"
-      || node.dataset.imageJobCommittedId !== jobId);
+    && node.dataset.imageJobCommittedId !== jobId;
   const shouldReconcilePending = ["sync_failed", "task_pending"].includes(node.dataset.imageJobState);
   if (!wasActive && !shouldReconcileCompleted && !shouldReconcilePending) return null;
   if (wasActive) setCanvasImageNodeGenerationState(node, true);
@@ -18098,12 +18126,12 @@ async function resumeCanvasImageNodeJob(node) {
     throw createCanvasImageJobTerminalError(job);
   } catch (error) {
     if (String(error?.code || "") === "scope_mismatch") return null;
-    const safeError = getSafeCanvasImageGenerationError(error);
+    const safeError = retainCanvasImageJobForRecovery(node, jobId, error) || getSafeCanvasImageGenerationError(error);
     if (["image_sync_failed", "image_task_pending"].includes(safeError.code)) return safeError;
     setCanvasNodeStatus(node, `失败：${safeError.error}`);
     return safeError;
   } finally {
-    if (!CANVAS_IMAGE_JOB_ACTIVE_STATES.has(node?.dataset?.imageJobState)) {
+    if (node.dataset.imageJobId === jobId && !CANVAS_IMAGE_JOB_ACTIVE_STATES.has(node.dataset.imageJobState)) {
       setCanvasImageNodeGenerationState(node, false);
       syncCanvasNodeResolutionState(node);
     }
@@ -18123,8 +18151,56 @@ function blockNaturalPhotoEngine(node) {
   return { ok: false, code: "photo_fidelity_engine", error };
 }
 
+const canvasImageSubmissions = new WeakSet();
+
+function retainCanvasImageJobForRecovery(node, jobId, error) {
+  if (!jobId || jobId !== node.dataset.imageJobId || !CANVAS_IMAGE_JOB_ACTIVE_STATES.has(node.dataset.imageJobState)) return null;
+  const detail = sanitizeCanvasImageGenerationErrorDetail(error.message);
+  node.dataset.imageJobState = "task_pending";
+  setCanvasImageNodeGenerationState(node, false);
+  renderCanvasImageRecoveryAction(node, jobId);
+  const message = `暂时无法查询图片任务 ${jobId}。可继续查询原任务。${detail ? `（${detail}）` : ""}`;
+  setCanvasNodeStatus(node, message);
+  syncCanvasImageDependencyModel(node);
+  scheduleCanvasSave();
+  return { ok: false, code: "image_task_pending", error: message };
+}
+
 async function runCanvasImageEdit(node, options) {
-  if (!node?.dataset.photoFidelity) return runCanvasImageEditRequest(node, options);
+  if (!node?.dataset.photoFidelity) {
+    if (node?.dataset.canvasEngine === "comfyui") return runCanvasImageEditRequest(node, options);
+    if (canvasImageSubmissions.has(node) || CANVAS_IMAGE_JOB_ACTIVE_STATES.has(node.dataset.imageJobState)) {
+      return { ok: false, code: "image_task_pending", error: "图片任务正在处理，请勿重复提交。" };
+    }
+    canvasImageSubmissions.add(node);
+    try {
+      if (["task_pending", "sync_failed"].includes(node.dataset.imageJobState) && node.dataset.imageJobId) {
+        const jobId = node.dataset.imageJobId;
+        const previousState = node.dataset.imageJobState;
+        try { return await recoverCanvasImageJob(jobId, node); }
+        catch (error) {
+          if (node.dataset.imageJobId !== jobId || error.code === "scope_mismatch") throw error;
+          node.dataset.imageJobState = previousState;
+          setCanvasImageNodeGenerationState(node, false);
+          renderCanvasImageRecoveryAction(node, jobId);
+          syncCanvasNodeResolutionState(node);
+          throw error;
+        }
+      }
+      if (node.dataset.imageJobState === "unknown") {
+        const error = "上一次图片任务的受理状态待确认，请先核对任务记录。";
+        setCanvasNodeStatus(node, error);
+        return { ok: false, code: "image_job_result_unknown", error };
+      }
+      return await runCanvasImageEditRequest(node, options);
+    } catch (error) {
+      if (options?.guard) throw error;
+      if (error.code !== "scope_mismatch") setCanvasNodeStatus(node, `失败：${getSafeCanvasImageGenerationError(error).error}`);
+      return getSafeCanvasImageGenerationError(error);
+    } finally {
+      canvasImageSubmissions.delete(node);
+    }
+  }
   if (node.dataset.photoSubmissionInFlight === "true"
     || CANVAS_IMAGE_JOB_ACTIVE_STATES.has(node.dataset.imageJobState)
     || ["task_pending", "sync_failed"].includes(node.dataset.imageJobState)) {
@@ -18319,6 +18395,7 @@ async function runCanvasImageEditRequest(node, options) {
       guard?.assertActive();
       attemptedModelIds.add(activeModel);
       let returnedImage = null;
+      let submittedJobId = "";
       try {
         const requestBody = {
           ...(!automaticSelection ? { model: activeModel } : {}),
@@ -18343,6 +18420,7 @@ async function runCanvasImageEditRequest(node, options) {
           midjourneyParameters: requestBody.params ? window.FloraMidjourneySettings?.read(node) || requestBody.params : undefined,
         });
         const createdJob = await createCanvasImageJob(requestBody, node, guard, snapshot, localPhotoLock);
+        submittedJobId = createdJob.id;
         const completedJob = await waitForCanvasImageJob(createdJob.id, node, {
           guard,
           deadlineAt: Date.parse(createdJob.deadlineAt) || 0,
@@ -18352,6 +18430,13 @@ async function runCanvasImageEditRequest(node, options) {
         return commitCanvasImageJobResult(node, completedJob, prompt, fallback, guard);
       } catch (error) {
         if (["scope_expired", "scope_mismatch"].includes(String(error?.code || ""))) throw error;
+        const recoverable = retainCanvasImageJobForRecovery(node, submittedJobId, error);
+        if (recoverable) return recoverable;
+        if (!submittedJobId && error.code === "image_job_result_unknown") {
+          node.dataset.imageJobState = "unknown";
+          delete node.dataset.imageJobId;
+          delete node.dataset.imageJobSnapshot;
+        }
         const safeError = returnedImage
           ? { ok: false, code: "gallery_update_failed", error: "图片已经生成，但暂时没有写入图集。", image: returnedImage }
           : getSafeCanvasImageGenerationError(error);
@@ -18361,7 +18446,9 @@ async function runCanvasImageEditRequest(node, options) {
           scheduleCanvasSave();
         }
         if (["image_sync_failed", "image_task_pending"].includes(safeError.code)) return safeError;
-        if (autoFailover && !automaticSelection && !returnedImage && (isCanvasImageFailoverError(safeError) || safeError.code === "generation_timeout")) {
+        if (autoFailover && !automaticSelection && !returnedImage
+          && error.imageJobState !== "unknown" && error.code !== "image_job_result_unknown"
+          && isCanvasImageFailoverError(safeError)) {
           markCanvasImageCandidateFailure(activeModel, safeError.code);
           const nextCandidate = await resolveCanvasImageFailoverCandidate({
             currentModel: activeModel,
@@ -18375,11 +18462,6 @@ async function runCanvasImageEditRequest(node, options) {
             const previousModel = activeModel;
             activeModel = nextCandidate.id;
             fallback ||= { from: previousModel, to: activeModel, reason: safeError.code };
-            if (safeError.code === "generation_timeout") {
-              safeError.error = `${safeError.error}；已为该节点切换到健康的备用接口，继续任务时将使用备用接口。`;
-              setCanvasNodeStatus(node, `失败：${safeError.error}`);
-              return { ...safeError, fallback };
-            }
             setCanvasNodeStatus(node, "当前接口无法受理，已自动切换备用接口继续生成...");
             continue;
           }
@@ -18396,7 +18478,8 @@ async function runCanvasImageEditRequest(node, options) {
       if (guard) queueMicrotask(() => resumeCanvasImageNodeJob(node));
     } else {
       setCanvasImageNodeGenerationState(node, false);
-      if (node.dataset.imageDependencyState === "running") setCanvasImageDependencyState(node, "failed");
+      if (node.dataset.imageDependencyState === "running"
+        && !["task_pending", "sync_failed"].includes(node.dataset.imageJobState)) setCanvasImageDependencyState(node, "failed");
       if (runButton) syncCanvasNodeResolutionState(node);
     }
     refreshCanvasDownstreamNodes(node.dataset.id);
@@ -21921,8 +22004,8 @@ async function flushCanvasOperations(options = {}) {
     applyCanvasOperationAcknowledgements(batch, sent.data);
     if (canvasPagedStore.scenePage && batch.some(op => op.type.startsWith("node."))) {
       canvasViewportDataSource.lastFulfilled = null;
-      const { mountRect, viewport } = canvasVirtualizer.getRects();
-      requestCanvasViewportPage({ ...mountRect, scale: viewport.scale }).catch(error => setCanvasStatus(error.message));
+      canvasPagedStore.loadedRects.length = 0;
+      canvasVirtualizer.schedule();
     }
     canvasState.hasUnsavedChanges = canvasPagedStore.getPendingOperations().length > 0;
     if (canvasState.hasUnsavedChanges) {
@@ -22805,7 +22888,9 @@ function getSafeCanvasImageGenerationError(error, fallbackCode = "generation_fai
   const errorCode = String(error?.code || "");
   const httpStatus = Number(error?.httpStatus || error?.status || 0);
   const detail = sanitizeCanvasImageGenerationErrorDetail(error?.message || error);
-  const withDetail = (message) => detail ? `${message}（${detail}）` : message;
+  const requestId = /^[A-Za-z0-9_-]{1,160}$/.test(error?.requestId || "") ? error.requestId : "";
+  const diagnostic = [detail, requestId && !detail.includes(requestId) ? `Request ID: ${requestId}` : ""].filter(Boolean).join(" · ");
+  const withDetail = (message) => diagnostic ? `${message}（${diagnostic}）` : message;
   if (["upstream_image_pending", "upstream_image_changed"].includes(errorCode)) {
     return { ok: false, code: errorCode, error: sanitizeCanvasImageGenerationErrorDetail(error.message),
       ...(error.pending_reference_node_ids ? { pending_reference_node_ids: error.pending_reference_node_ids } : {}) };
@@ -22831,6 +22916,9 @@ function getSafeCanvasImageGenerationError(error, fallbackCode = "generation_fai
       error: "图片已生成，但下载原图未完成。可点击“恢复原图”继续下载，无需重新生成。",
     };
   }
+  if (["image_job_not_found", "image_job_status_failed"].includes(errorCode)) {
+    return { ok: false, code: errorCode, error: withDetail("图片任务状态查询失败，可继续查询原任务") };
+  }
   if (
     ["IMAGE_SIZE_NOT_SUPPORTED", "INVALID_IMAGE_SIZE", "invalid_size", "unsupported_resolution"].includes(errorCode)
     || httpStatus === 400 && /size|ratio|resolution|parameter|参数|比例|尺寸/.test(text)
@@ -22850,6 +22938,7 @@ function getSafeCanvasImageGenerationError(error, fallbackCode = "generation_fai
   if (httpStatus === 429 || /\b429\b|rate.?limit|too many requests|请求过于频繁/.test(text)) {
     return { ok: false, code: "image_api_rate_limited", error: withDetail("服务请求频率受限，请稍后重试。") };
   }
+  if (httpStatus >= 500) return { ok: false, code: fallbackCode, error: withDetail(`图片服务返回 HTTP ${httpStatus}`) };
   if ([401, 403].includes(httpStatus) || /401|403|unauthorized|forbidden|auth|api.?key/.test(text)) {
     return { ok: false, code: "image_api_auth_failed", error: withDetail("生图接口认证失败，请检查 API 密钥及权限。") };
   }
@@ -31617,17 +31706,29 @@ async function recoverCanvasImageJob(jobId, node) {
   if (!response.ok && response.status !== 202) throw new Error(data.error || "恢复原图失败。");
   if (!data.job) throw new Error("服务端没有返回图片任务状态。");
   assertCanvasImageJobScope(data.job, node, null);
+  if (data.job.id !== jobId || node.dataset.imageJobId !== jobId) {
+    throw Object.assign(new Error("恢复的是旧图片任务，已忽略结果。"), { code: "scope_mismatch" });
+  }
   syncCanvasImageJobProgress(node, data.job);
-  if (data.job.state === "completed") {
+  const job = CANVAS_IMAGE_JOB_ACTIVE_STATES.has(data.job.state)
+    ? await waitForCanvasImageJob(jobId, node, { deadlineAt: Date.parse(data.job.deadlineAt) || 0 })
+    : data.job;
+  if (job.state === "completed") {
     return commitCanvasImageJobResult(
       node,
-      data.job,
+      job,
       "",
       null,
       null,
     );
   }
-  return data.job;
+  if (job.state === "failed" || job.state === "unknown") {
+    setCanvasImageDependencyState(node, "failed");
+    syncCanvasNodeResolutionState(node);
+    return getSafeCanvasImageGenerationError(createCanvasImageJobTerminalError(job));
+  }
+  syncCanvasNodeResolutionState(node);
+  return job;
 }
 
 function cancelCanvasRasterRefresh() {

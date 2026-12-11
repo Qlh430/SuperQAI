@@ -92,7 +92,7 @@ function createMediaProviderBridge({ executor, adapters = {} } = {}) {
       && !String(input.prompt ?? "").trim();
     const prompt = blend ? "" : normalizePrompt(input.prompt);
     const inputImages = normalizeInputImages(input);
-    if (intent === "image.edit" && !inputImages.length) {
+    if (intent === "image.edit" && !inputImages.length && !input.options?.resumeTask) {
       throw invalidInput("Image editing requires at least one input image.");
     }
     const canonicalInput = {

@@ -47,6 +47,8 @@ function safeExecutionError(error, candidate, attempts, emitted = false) {
   wrapped.safeMessage = failure.safeMessage;
   wrapped.attempts = [...attempts, failure];
   if (error?.stage) wrapped.stage = String(error.stage);
+  if (error?.upstreamStatus) wrapped.upstreamStatus = Number(error.upstreamStatus);
+  if (error?.requestId) wrapped.requestId = String(error.requestId);
   if (["not_submitted", "unknown", "submitted"].includes(error?.submissionState)) wrapped.submissionState = error.submissionState;
   if (emitted) wrapped.emitted = true;
   return wrapped;
@@ -179,7 +181,7 @@ function createProviderExecutor({ resolver, engine, onAttemptResult = null } = {
             reportAttempt(candidate, request, startedAt, true);
             return { ...result, selection: selectionSummary(candidate), attempts };
           } catch (error) {
-            if (!reasoningRetried && reasoningReplayFailure(error)) {
+            if (!String(request.intent || "").startsWith("image.") && !reasoningRetried && reasoningReplayFailure(error)) {
               reasoningRetried = true;
               attemptInput = flattenToolHistory(attemptInput);
               continue;

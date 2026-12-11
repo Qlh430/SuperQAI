@@ -18,6 +18,7 @@
       getRepresentationPlan = null,
       getProtectedIds = null,
       afterFlush = () => {},
+      onNodeError = ({ id, operation, error }) => console.error(`Canvas node ${id} ${operation} failed`, error),
       requestFrame = (callback) => requestAnimationFrame(callback),
       cancelFrame = (id) => cancelAnimationFrame(id),
       now = () => performance.now(),
@@ -35,6 +36,9 @@
       this.getRepresentationPlan = typeof getRepresentationPlan === "function" ? getRepresentationPlan : null;
       this.getProtectedIds = typeof getProtectedIds === "function" ? getProtectedIds : () => [];
       this.afterFlush = afterFlush;
+      this.onNodeError = onNodeError;
+      this.nodeFailures = new Map();
+      this.failedOperations = 0;
       this.requestFrame = requestFrame;
       this.cancelFrame = cancelFrame;
       this.now = now;
@@ -78,6 +82,7 @@
 
     schedule() {
       this.generation += 1;
+      this.nodeFailures.clear();
       if (this.frame) return;
       this.frame = this.requestFrame(() => {
         this.frame = 0;
@@ -95,6 +100,7 @@
 
     flushNow({ ignoreBudget = true } = {}) {
       this.generation += 1;
+      this.nodeFailures.clear();
       if (this.frame) {
         this.cancelFrame(this.frame);
         this.frame = 0;
@@ -120,7 +126,7 @@
       }
       const startedAt = this.now();
       const { viewport, mountRect, retainRect } = this.getRects();
-      const needsData = this.store.isViewportComplete?.(mountRect) === false;
+      const needsData = this.store.isViewportComplete?.(mountRect, viewport.scale) === false;
       if (needsData && this.requestData && this.requestedDataGeneration !== generation) {
         this.requestedDataGeneration = generation;
         try {
@@ -150,22 +156,19 @@
       this.store.mountedIds().forEach((id) => {
         if (desired.has(id)) return;
         if (managed || sceneMode) {
-          this.unmountId(id);
-          unmountedCount += 1;
+          if (this.tryNodeOperation(id, "unmount", () => this.unmountId(id))) unmountedCount += 1;
           return;
         }
         const rect = this.store.getRect(id);
         if (isClusteredOverview && rect && this.rules.rectsIntersect(rect, mountRect)) {
-          this.unmountId(id);
-          unmountedCount += 1;
+          if (this.tryNodeOperation(id, "unmount", () => this.unmountId(id))) unmountedCount += 1;
           return;
         }
         if (rect && this.rules.rectsIntersect(rect, retainRect)) {
           desired.set(id, this.store.getMountedLevel(id) || "full");
           return;
         }
-        this.unmountId(id);
-        unmountedCount += 1;
+        if (this.tryNodeOperation(id, "unmount", () => this.unmountId(id))) unmountedCount += 1;
       });
 
       const center = {
@@ -176,6 +179,8 @@
       desired.forEach((level, id) => {
         const mounted = this.store.getMounted(id);
         if (mounted && this.store.getMountedLevel(id) === level) return;
+        const operation = mounted ? (this.replaceAdapter ? "replace" : "unmount") : "mount";
+        if (this.hasNodeFailure(id, operation)) return;
         const rect = this.store.getRect(id);
         const distance = rect
           ? ((rect.left + rect.right) / 2 - center.x) ** 2 + ((rect.top + rect.bottom) / 2 - center.y) ** 2
@@ -198,15 +203,15 @@
         const item = missing[cursor];
         let element = null;
         if (item.current && this.replaceAdapter) {
-          element = this.replaceAdapter(item.id, item.current, item.fromLevel, item.level);
+          element = this.tryNodeOperation(item.id, "replace", () =>
+            this.replaceAdapter(item.id, item.current, item.fromLevel, item.level));
           if (element) replacedCount += 1;
           else failedReplacementCount += 1;
         } else {
-          if (item.current) {
-            this.unmountId(item.id);
-            unmountedCount += 1;
+          if (!item.current || this.tryNodeOperation(item.id, "unmount", () => this.unmountId(item.id))) {
+            if (item.current) unmountedCount += 1;
+            element = this.tryNodeOperation(item.id, "mount", () => this.mountAdapter(item.id, item.level));
           }
-          element = this.mountAdapter(item.id, item.level);
         }
         if (element) {
           this.store.setMounted(item.id, element, item.level);
@@ -237,6 +242,30 @@
       };
       this.afterFlush(detail);
       return detail;
+    }
+
+    hasNodeFailure(id, operation) {
+      const revision = this.store.getRevision?.(id) ?? 0;
+      return this.nodeFailures.get(`${operation}:${id}`) === revision;
+    }
+
+    tryNodeOperation(id, operation, run) {
+      if (this.hasNodeFailure(id, operation)) return null;
+      try {
+        const result = run();
+        if (result || operation === "unmount") return result;
+        throw new Error("适配器未返回节点");
+      } catch (error) {
+        this.recordNodeFailure(id, operation, error);
+        return null;
+      }
+    }
+
+    recordNodeFailure(id, operation, error) {
+      if (this.hasNodeFailure(id, operation)) return;
+      this.nodeFailures.set(`${operation}:${id}`, this.store.getRevision?.(id) ?? 0);
+      this.failedOperations += 1;
+      this.onNodeError({ id: String(id), operation, error, generation: this.generation });
     }
 
     unmountId(id) {
@@ -286,9 +315,10 @@
 
     reset() {
       this.generation += 1;
+      this.nodeFailures.clear();
       if (this.frame) this.cancelFrame(this.frame);
       this.frame = 0;
-      this.store.mountedIds().forEach((id) => this.unmountId(id));
+      this.store.mountedIds().forEach((id) => this.tryNodeOperation(id, "unmount", () => this.unmountId(id)));
       this.pinnedIds.clear();
       this.requestedDataGeneration = -1;
       this.store.clearMounted();
