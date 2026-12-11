@@ -18,7 +18,7 @@
 
   function normalizeCatalog(data = {}) {
     const legacy = Array.isArray(data.protocols) ? data.protocols : [];
-    const normalize = (entries, scope) => entries.filter(item => item && item.id && item.id !== "apimart").map(item => ({
+    const normalize = (entries, scope) => entries.filter(item => item && item.id && (scope === "model" || item.id !== "apimart")).map(item => ({
       ...item, scope, builtin: item.builtin !== false, runtimeProtocol: item.runtimeProtocol || item.id,
       modelLabel: item.modelLabel || item.label || item.id,
       displayGroup: item.displayGroup || (item.builtin === false ? "自定义" : "其他"),
@@ -35,8 +35,8 @@
   }
 
   function protocolOptions(catalog, selected, scope) {
-    const normalizedSelected = selected === "apimart"
-      ? (scope === "platform" ? "openai" : "openai-images")
+    const normalizedSelected = selected === "apimart" && scope === "platform"
+      ? "openai"
       : selected;
     const entries = [...listFor(catalog, scope)];
     if (normalizedSelected && !entries.some(item => item.id === normalizedSelected)) entries.unshift({ id: normalizedSelected, label: `${normalizedSelected}（当前配置，目录中不可用）` });
@@ -125,7 +125,7 @@
       return `<form class="settings-protocol-form" data-protocol-form>
         <header><p>${draft.editing ? "EDIT PROTOCOL" : "CUSTOM PROTOCOL"}</p><h3>${draft.editing ? "编辑" : "新建"}${scopeLabel(state.scope)}</h3><span>${state.scope === "platform" ? "平台协议只管理连接、鉴权、请求头和模型目录。" : "模型协议定义请求路径、响应解析与模型能力。"}</span></header>
         <div class="settings-provider-fields"><label><span>协议 ID</span><input name="id" value="${escapeHtml(draft.id)}" pattern="[a-z][a-z0-9._-]{1,63}" minlength="2" maxlength="64" placeholder="例如 team-openai" ${draft.editing ? "readonly" : ""} required /></label><label><span>显示名称</span><input name="label" value="${escapeHtml(draft.label)}" maxlength="120" required /></label><label class="wide"><span>说明</span><textarea name="summary" rows="3" maxlength="500">${escapeHtml(draft.summary)}</textarea></label><label class="wide"><span>继承运行协议</span><select name="runtimeProtocol" data-protocol-runtime ${locked ? "disabled" : ""}>${runtimes.map(item => `<option value="${escapeHtml(item.id)}" ${item.id === draft.runtimeProtocol ? "selected" : ""}>${escapeHtml(presentationLabel(item, state.scope))}</option>`).join("")}</select></label>${state.scope === "platform" ? `<label class="wide"><span>DX OS 平台协议 JSON</span><textarea name="protocolJson" data-protocol-json rows="14" spellcheck="false">${escapeHtml(declarative)}</textarea><small>声明平台连接、鉴权、请求头和模型目录；保存前会校验 JSON 与安全路径。</small></label>` : ""}</div>
-        ${state.scope === "model" ? `<fieldset class="settings-protocol-capabilities"><legend>允许的模型能力</legend><div class="settings-capability-list">${catalog.capabilities.map(item => `<label class="settings-capability-chip"><input type="checkbox" data-protocol-capability="${escapeHtml(item.id)}" ${draft.capabilities.includes(item.id) ? "checked" : ""} ${locked || !runtime?.capabilities.includes(item.id) ? "disabled" : ""} /><span>${escapeHtml(item.label)}</span></label>`).join("")}</div><p>${locked ? "此协议已被引用，可修改名称和说明；能力与运行协议需先解除引用。" : "至少保留一种能力，可限定为运行协议支持能力的子集。"}</p></fieldset>` : ""}
+        ${state.scope === "model" ? `<fieldset class="settings-protocol-capabilities"><legend>允许的模型能力</legend><div class="settings-capability-list">${catalog.capabilities.map(item => `<label class="settings-capability-chip"><input type="checkbox" data-protocol-capability="${escapeHtml(item.id)}" ${draft.capabilities.includes(item.id) ? "checked" : ""} ${locked || !runtime?.capabilities.includes(item.id) ? "disabled" : ""} /><span>${escapeHtml(item.label)}</span></label>`).join("")}</div><p>${locked ? "此协议已被引用，可修改名称和说明；能力与运行协议需先解除引用。" : "至少保留一种能力，可限定为运行协议支持能力的子集。"}</p></fieldset>${runtime?.adapterId === "apimart" ? `<label class="wide"><span>安全的模型请求与响应映射 JSON</span><textarea name="executionJson" data-protocol-execution rows="20" spellcheck="false">${escapeHtml(executionJsonFor(draft))}</textarea><small>仅声明字段来源与目标、类型、枚举、任务状态和结果路径。路径使用安全 JSON 选择器。不会执行脚本。</small></label>` : ""}` : ""}
         ${state.error ? `<p class="settings-protocol-error" role="alert">${escapeHtml(state.error)}</p>` : ""}
         <footer><button type="button" class="settings-secondary-button" data-protocol-cancel ${state.saving ? "disabled" : ""}>取消</button><button type="submit" class="settings-primary-button" ${state.saving ? "disabled" : ""}>${state.saving ? "保存中…" : "保存协议"}</button></footer>
       </form>`;
@@ -150,6 +150,59 @@
           models: runtime?.models?.path ? { method: "GET", path: runtime.models.path, response: { data: "$.data", id: "$.id", name: "$.name" } } : { method: "GET", path: "/v1/models", response: { data: "$.data", id: "$.id", name: "$.name" } },
         };
       return JSON.stringify(value, null, 2);
+    }
+
+    function executionJsonFor(draft) {
+      return JSON.stringify(draft?.execution || {
+        version: 1,
+        operations: {
+          "image.generate": {
+            method: "POST",
+            path: "/v1/images/generations",
+            request: [
+              { from: "model.id", to: "model", type: "string" },
+              { from: "input.prompt", to: "prompt", type: "string", required: true },
+              { from: "params.size", to: "size", type: "string" },
+              { from: "params.resolution", to: "resolution", type: "string", enum: { "1k": "1K", "2k": "2K", "4k": "4K" } },
+              { from: "input.images", to: "image_urls", type: "string-array" },
+              { from: "params.n", to: "n", type: "integer", default: 1 },
+            ],
+            response: {
+              taskId: "$.data[0].task_id", poll: { method: "GET", path: "/v1/tasks/{taskId}" },
+              status: "$.data.status", completed: ["completed"], failed: ["failed"],
+              result: "$.data.result.images[*].url",
+            },
+          },
+          "image.edit": {
+            method: "POST",
+            path: "/v1/images/generations",
+            request: [
+              { from: "model.id", to: "model", type: "string" },
+              { from: "input.prompt", to: "prompt", type: "string", required: true },
+              { from: "params.size", to: "size", type: "string" },
+              { from: "params.resolution", to: "resolution", type: "string", enum: { "1k": "1K", "2k": "2K", "4k": "4K" } },
+              { from: "input.images", to: "image_urls", type: "string-array", required: true },
+              { from: "params.n", to: "n", type: "integer", default: 1 },
+            ],
+            response: {
+              taskId: "$.data[0].task_id", poll: { method: "GET", path: "/v1/tasks/{taskId}" },
+              status: "$.data.status", completed: ["completed"], failed: ["failed"],
+              result: "$.data.result.images[*].url",
+            },
+          },
+        },
+      }, null, 2);
+    }
+
+    function parseExecutionJson(form) {
+      const field = form.elements.executionJson;
+      if (!field) return {};
+      const text = String(field.value || "").trim();
+      if (!text) return {};
+      let value;
+      try { value = JSON.parse(text); } catch (error) { throw new Error(`模型执行映射 JSON 无效：${error.message}`); }
+      if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("模型执行映射 JSON 必须是对象。");
+      return value;
     }
 
     function parseDeclarativeJson(form) {
@@ -203,7 +256,7 @@
     function readDraft() {
       const form = root.querySelector("[data-protocol-form]");
       if (!form) return state.draft;
-      return { ...state.draft, id: form.elements.id.value.trim(), label: form.elements.label.value.trim(), summary: form.elements.summary.value.trim(), runtimeProtocol: form.elements.runtimeProtocol.value, capabilities: state.scope === "model" ? [...form.querySelectorAll("[data-protocol-capability]:checked")].map(input => input.dataset.protocolCapability) : [], ...(state.scope === "platform" && form.elements.protocolJson ? { protocolJson: form.elements.protocolJson.value } : {}) };
+      return { ...state.draft, id: form.elements.id.value.trim(), label: form.elements.label.value.trim(), summary: form.elements.summary.value.trim(), runtimeProtocol: form.elements.runtimeProtocol.value, capabilities: state.scope === "model" ? [...form.querySelectorAll("[data-protocol-capability]:checked")].map(input => input.dataset.protocolCapability) : [], ...(state.scope === "platform" && form.elements.protocolJson ? { protocolJson: form.elements.protocolJson.value } : {}), ...(state.scope === "model" && form.elements.executionJson ? { execution: parseExecutionJson(form) } : {}) };
     }
 
     async function refresh() {
@@ -265,8 +318,10 @@
         state.saving = true; state.error = ""; render();
         try {
           const { id, label, summary, scope, runtimeProtocol, capabilities } = state.draft;
-          const declarative = parseDeclarativeJson(root.querySelector("[data-protocol-form]"));
-          const data = await request("/api/protocols/custom", { method: "POST", body: { id, label, summary, scope, runtimeProtocol, ...(scope === "model" ? { capabilities } : {}), ...(scope === "platform" ? declarative : {}) } });
+          const form = root.querySelector("[data-protocol-form]");
+          const declarative = parseDeclarativeJson(form);
+          const execution = scope === "model" ? parseExecutionJson(form) : {};
+          const data = await request("/api/protocols/custom", { method: "POST", body: { id, label, summary, scope, runtimeProtocol, ...(scope === "model" ? { capabilities, ...(Object.keys(execution).length ? { execution } : {}) } : {}), ...(scope === "platform" ? declarative : {}) } });
           state.selectedId = data.protocol?.id || id;
           await refresh(); state.draft = null; notify("协议已保存，可在 API 设置中选择");
         } catch (error) { state.error = error.message; }

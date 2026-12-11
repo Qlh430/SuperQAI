@@ -148,6 +148,8 @@ const SERVER_COMPONENT_MANIFEST = Object.freeze([
       "/api/upscale",
       "/api/upscale2",
       "/api/kandinsky-sr",
+      "/api/klein-relight",
+      "/api/kandinsky-video-sr",
       "/api/videos",
       "/api/outpaint",
       "/api/runninghub-outpaint",

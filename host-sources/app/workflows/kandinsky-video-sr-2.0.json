@@ -1,0 +1,73 @@
+{
+  "21": {
+    "inputs": {
+      "file": "minimax_h3_1796350369215_1b82a67f_00001_.mp4",
+      "video-preview": ""
+    },
+    "class_type": "LoadVideo",
+    "_meta": {
+      "title": "加载视频",
+      "cnr_id": "comfy-core",
+      "ver": "0.43.2"
+    }
+  },
+  "22": {
+    "inputs": {
+      "dit": "kandinsky-sr\\kandinsky6_vsr_2.0_distilled2steps_bf16.safetensors",
+      "kvae": "kandinsky-sr\\kandinsky_kvae_3d_2.0_t4s16_bf16.safetensors",
+      "upscaler_x2": "kandinsky-sr\\kandinsky6_sr_latent_upscaler_x2_bf16.safetensors",
+      "upscaler_x4": "kandinsky-sr\\kandinsky6_sr_latent_upscaler_x4_bf16.safetensors",
+      "second_gpu": "none"
+    },
+    "class_type": "KandinskyVideoSRLoader",
+    "_meta": {
+      "title": "VSR 2.0｜视频模型、KVAE与两种放大器",
+      "cnr_id": "kandinsky-sr-native",
+      "ver": "a5ab693585df5d53686057f3edf5aae8bcbe66a1"
+    }
+  },
+  "23": {
+    "inputs": {
+      "scale": "2x",
+      "seed": 42,
+      "overlap": 0.2,
+      "encoder": "auto",
+      "fps": 24,
+      "kernels": "fast",
+      "window_frames": 361,
+      "stitch": "pixels",
+      "models": [
+        "22",
+        0
+      ],
+      "video": [
+        "21",
+        0
+      ]
+    },
+    "class_type": "KandinskyVideoSRUpscale",
+    "_meta": {
+      "title": "视频放大控制｜倍率、窗口与拼接方式",
+      "cnr_id": "kandinsky-sr-native",
+      "ver": "a5ab693585df5d53686057f3edf5aae8bcbe66a1"
+    }
+  },
+  "24": {
+    "inputs": {
+      "filename_prefix": "video/KandinskySR",
+      "format": "auto",
+      "format.codec": "auto",
+      "codec": "auto",
+      "video": [
+        "23",
+        0
+      ]
+    },
+    "class_type": "SaveVideo",
+    "_meta": {
+      "title": "视频结果｜保留源音频",
+      "cnr_id": "comfy-core",
+      "ver": "0.43.2"
+    }
+  }
+}

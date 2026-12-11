@@ -32,7 +32,12 @@ function operationFor(definition, intent) {
   };
   if (!capabilitiesFor(definition).includes(intent)) return null;
   const adapter = definition?.adapterId;
-  if (adapter === "apimart") return { method: "POST", path: definition?.id === "midjourney" ? "/v1/midjourney/generations" : "/v1/images/generations", mode: "task-or-result", parameters: [] };
+  if (adapter === "apimart") return {
+    method: "POST",
+    path: definition?.id === "midjourney" ? "/v1/midjourney/generations" : "/v1/images/generations",
+    mode: "task-or-result",
+    parameters: definition?.id === "apimart" ? ["model", "prompt", "size", "resolution", "image_urls", "n"] : [],
+  };
   if (adapter === "image-relay") return { method: "POST", path: "/v1/api/generate", mode: "task-or-result", parameters: [] };
   if (adapter === "comfyui") return { method: "POST", path: "已配置的本机工作流", mode: "workflow", parameters: [] };
   if (adapter === "jimeng-cli") return { method: "CLI", path: "本机 dreamina CLI", mode: "local-cli", parameters: [] };

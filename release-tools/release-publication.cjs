@@ -104,7 +104,7 @@ function githubRelease({ root, directory, scratch, version, commit, previousVers
         { cwd: root, stdio: "inherit", windowsHide: true, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } });
         if (remoteCommit() !== commit) throw new Error("远端版本标签尚未指向锁定提交");
       }
-      gh(["release","create",tag,"--repo",repository,"--draft","--verify-tag","--title","BenDo "+tag,
+      gh(["release","create",tag,"--repo",repository,"--draft","--verify-tag","--title","BenDo V"+version,
         "--notes-file",within(directory,"RELEASE_NOTES_ZH.md")]);
     },
     upload(file) {

@@ -3,7 +3,23 @@
 // Pure image-model rules shared by the settings catalog, the canvas catalog
 // and the provider catalog. This module owns no settings readers or I/O.
 
-const RESOLUTION_ORDER = Object.freeze(["512", "1", "2", "4"]);
+const RESOLUTION_ORDER = Object.freeze(["512", "1", "2", "4", "8"]);
+const APIMART_IMAGE_PARAMETERS = Object.freeze({
+  "gemini-nano-banana-3": {
+    mode: "ratio-resolution",
+    ratios: ["auto", "1:1", "3:2", "2:3", "4:3", "3:4", "16:9", "9:16", "4:5", "5:4", "21:9", "1:4", "4:1", "1:8", "8:1"],
+    resolutions: ["1", "2", "4", "8"],
+    defaultSize: "auto",
+    defaultResolution: "1",
+  },
+});
+
+function imageParametersForModel(model = {}) {
+  const host = String(model.providerHost || "").toLowerCase();
+  const id = String(model.modelId || model.id || "").toLowerCase();
+  const apimart = host === "apimart.ai" || host.endsWith(".apimart.ai");
+  return model.imageParameters || (apimart ? APIMART_IMAGE_PARAMETERS[id] : undefined);
+}
 const JIMENG_FAMILIES = Object.freeze(["jimeng-3", "jimeng-5", "jimeng-5-pro"]);
 
 function createImageModelRules({ midjourneyImageModelAlias = "midjourney" } = {}) {
@@ -151,4 +167,4 @@ function createImageModelRules({ midjourneyImageModelAlias = "midjourney" } = {}
   });
 }
 
-module.exports = { createImageModelRules, RESOLUTION_ORDER };
+module.exports = { createImageModelRules, RESOLUTION_ORDER, imageParametersForModel };

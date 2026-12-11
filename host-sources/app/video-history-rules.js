@@ -25,6 +25,8 @@
       duration: Number.isFinite(parsedDuration) && parsedDuration >= 0 ? parsedDuration : 0,
       promptSummary: String(value.promptSummary || ""),
       createdAt: String(value.createdAt || ""),
+      ...(typeof value.assetId === "string" && value.assetId ? { assetId: value.assetId } : {}),
+      ...(value.toolMetadata?.workflowVersion === "kandinsky-video-sr-2.0" ? { toolMetadata: value.toolMetadata } : {}),
     };
   }
 

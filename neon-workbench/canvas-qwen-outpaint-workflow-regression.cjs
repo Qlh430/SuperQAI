@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { Readable } = require('node:stream');
 const { buildService } = require('./qwen-image21-service-regression.cjs');
 
 async function main() {
@@ -86,6 +87,7 @@ async function main() {
   assert.deepEqual(workflow['359'].inputs.mask, ['339', 1]);
   assert.deepEqual(workflow['336'], template['336'], '保留裁剪恢复和羽化');
   assert.equal(workflow['337'].inputs['值'], 2048);
+  assert.equal(workflow['338'].inputs['最大输出长边'], Math.max(expectedGeometry.outputWidth, expectedGeometry.outputHeight));
   assert.equal(workflow['354'].inputs.unet_name, 'qwen_image_2.1_turbo_int8_convrot.safetensors');
   assert.equal(workflow['346'].inputs.lora_name, 'Qwen-功能2.1/Qwen2.1_扩图_GH_3750.safetensors');
   assert.equal(workflow['346'].inputs.strength_model, 0.7);
@@ -120,19 +122,45 @@ async function main() {
     outputWidth: 5121,
     padding: { ...geometry.padding, right: 2277 },
   };
+  const larger = buildService({
+    workflowOverrides: { outpaint: workflowFile }, objectInfo,
+    getImageReferenceDimensions: () => ({ width: oversizedGeometry.outputWidth, height: oversizedGeometry.outputHeight }),
+  });
+  await larger.service.runTask('qa-large', {
+    workflowType: 'outpaint', image: pngHeader(oversizedGeometry.outputWidth, oversizedGeometry.outputHeight), geometry: oversizedGeometry,
+  });
+  assert.equal(larger.submitted[0]['338'].inputs['最大输出长边'], 5121);
+
+  const constrainedInfo = structuredClone(objectInfo);
+  constrainedInfo.EmptyImage.input.required = { width: ['INT', { max: 5100 }] };
   const oversized = buildService({
     workflowOverrides: { outpaint: workflowFile },
-    objectInfo,
+    objectInfo: constrainedInfo,
     getImageReferenceDimensions: () => ({ width: oversizedGeometry.outputWidth, height: oversizedGeometry.outputHeight }),
   });
   await assert.rejects(
     oversized.service.runTask('qa-oversized', {
       workflowType: 'outpaint', image: pngHeader(oversizedGeometry.outputWidth, oversizedGeometry.outputHeight), geometry: oversizedGeometry,
     }),
-    /超过工作流 5120px 长边上限/,
+    /当前 ComfyUI 节点无法处理/,
   );
   assert.deepEqual(oversized.uploadedNames, [], '超长图在上传前被拦截');
   assert.deepEqual(oversized.submitted, [], '超长图在工作流提交前被拦截');
+  const binaryId = '82a6047f-9a28-46da-a172-352731a32a0b';
+  const metadata = Buffer.from(JSON.stringify({ geometry, prompt: '补充提示' }));
+  const header = Buffer.alloc(4);
+  header.writeUInt32BE(metadata.length);
+  const binaryPng = Buffer.from(pngHeader(geometry.outputWidth, geometry.outputHeight).split(',').at(-1), 'base64');
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const request = Readable.from([header, metadata, binaryPng]);
+    request.method = 'POST';
+    request.headers = { 'content-type': 'application/octet-stream', 'x-bendo-outpaint-id': binaryId };
+    request.auth = { user: { id: 'qa-owner' } };
+    await fixture.service.handleUpscale(request, {}, 'outpaint');
+    assert.deepEqual(capabilityResponse, { status: 202, body: { task_id: binaryId } });
+  }
+  assert.equal(fixture.submitted.length, 2, '相同请求 ID 只提交一次');
+  assert.deepEqual(fixture.uploadedInputs.at(-1), binaryPng);
   const wrongSize = buildService({
     workflowOverrides: { outpaint: workflowFile }, objectInfo,
     getImageReferenceDimensions: () => ({ width: 200, height: 200 }),

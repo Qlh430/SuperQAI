@@ -105,8 +105,9 @@ function createImageModelCatalog({
       family,
       providerProtocol: String(catalogModel?.providerProtocol || ""),
       providerHost: String(catalogModel?.providerHost || ""),
+      imageParameters: catalogModel?.imageParameters,
       ratio: String(size || "auto").trim().toLowerCase(),
-      resolution: String(resolution || "auto").trim().toLowerCase(),
+      resolution: String(resolution || (catalogModel?.imageParameters ? "" : "auto")).trim().toLowerCase(),
       configuredResolutions,
     });
   }
@@ -115,6 +116,15 @@ function createImageModelCatalog({
   // empty list makes the client fall back to its single 1K default. The shared
   // rules module derives the ladder the saved platform and family accept.
   const catalogImageResolutions = imageModelRules.catalogImageResolutions;
+
+  function catalogImagePlatform(model) {
+    const protocol = String(model?.providerProtocol || "").trim().toLowerCase();
+    const modelProtocol = String(model?.modelProtocol || "").trim().toLowerCase();
+    const host = String(model?.providerHost || "").trim().toLowerCase();
+    return ["apimart", "image-relay"].includes(protocol) || ["apimart", "image-relay"].includes(modelProtocol)
+      || host === "api.apimart.ai" || host.endsWith(".apimart.ai") || host === "apib.ai"
+      ? "openai" : normalizeImagePlatform(model?.platform, model?.modelId || model?.id || "");
+  }
 
   function getDefaultImageResolutionsForModel(modelId, modelConfig = null) {
     if (modelConfig) return imageModelRules.defaultImageResolutionsForModel(modelId, modelConfig);
@@ -199,6 +209,7 @@ function createImageModelCatalog({
     getConfiguredImageResolutions,
     validateImageOutputRequest,
     catalogImageResolutions,
+    catalogImagePlatform,
     getDefaultImageResolutionsForModel,
     getCustomModelEntries,
     getSystemImageModelLabel,

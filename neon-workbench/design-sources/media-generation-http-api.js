@@ -35,6 +35,8 @@ function createMediaGenerationHttpApi({
     ["/api/upscale", "ttp"],
     ["/api/upscale2", "seedvr2"],
     ["/api/kandinsky-sr", "kandinsky-sr"],
+    ["/api/klein-relight", "klein-relight"],
+    ["/api/kandinsky-video-sr", "kandinsky-video-sr"],
     ["/api/shoe-swap", "shoe-swap"],
     ["/api/outpaint", "outpaint"],
     ["/api/runninghub-outpaint", "runninghub-outpaint"],
@@ -82,7 +84,7 @@ function createMediaGenerationHttpApi({
       return true;
     }
 
-    if ((req.method === "POST" || req.method === "GET" && ["/api/upscale2", "/api/kandinsky-sr", "/api/outpaint"].includes(pathname))
+    if ((req.method === "POST" || req.method === "GET" && ["/api/upscale2", "/api/kandinsky-sr", "/api/klein-relight", "/api/kandinsky-video-sr", "/api/outpaint"].includes(pathname))
       && upscaleRoutes.has(pathname)) {
       await handleUpscale(req, res, upscaleRoutes.get(pathname));
       return true;

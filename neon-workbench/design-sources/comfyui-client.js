@@ -1,6 +1,8 @@
 "use strict";
 
 const path = require("node:path");
+const { Readable, Transform } = require("node:stream");
+const { pipeline } = require("node:stream/promises");
 
 const DEFAULT_PROMPT_TIMEOUT_MS = 60_000;
 const DEFAULT_POLL_TIMEOUT_MS = 30_000;
@@ -148,7 +150,7 @@ function createComfyUiClient({
     return {};
   }
 
-  async function waitForHistory(comfyUrl, promptId, onStatus = () => {}) {
+  async function waitForHistory(comfyUrl, promptId, onStatus = () => {}, { reportProgress = true } = {}) {
     const baseUrl = normalizeUrl(comfyUrl);
     let consecutiveReadFailures = 0;
     for (let index = 0; index < maxPolls; index += 1) {
@@ -193,10 +195,10 @@ function createComfyUiClient({
       if (index % 3 === 0) {
         const queueStatus = await getQueueStatus(baseUrl, promptId);
         onStatus({
-          progress,
+          ...(reportProgress ? { progress } : {}),
           message: queueStatus.message || "ComfyUI 正在处理，可能需要几分钟到十几分钟...",
         });
-      } else {
+      } else if (reportProgress) {
         onStatus({ progress });
       }
 
@@ -292,8 +294,39 @@ function createComfyUiClient({
     return urls;
   }
 
-  async function saveHistoryVideos(comfyUrl, history, prefix, preferredOutputIds = []) {
+  async function saveHistoryVideos(comfyUrl, history, prefix, preferredOutputIds = [], options = {}) {
     const candidates = collectVideoOutputs(history, preferredOutputIds);
+    if (options.stream) {
+      if (candidates.length !== 1) return [];
+      const entry = candidates[0];
+      const filename = `${prefix}${crypto.randomBytes(4).toString("hex")}.mp4`;
+      const destination = path.join(outputDir, filename);
+      const temporary = `${destination}.part`;
+      const signal = AbortSignal.timeout(downloadTimeoutMs);
+      let header = Buffer.alloc(0);
+      let bytes = 0;
+      try {
+        const response = await fetchImpl(viewUrl(comfyUrl, entry), { signal });
+        if (!response.ok || !response.body) throw new Error(`HTTP ${response.status}`);
+        await pipeline(Readable.fromWeb(response.body), new Transform({
+          transform(chunk, _encoding, done) {
+            bytes += chunk.length;
+            if (bytes > options.maxBytes) return done(new Error("视频输出超过宿主媒体大小限制"));
+            if (header.length < 12) header = Buffer.concat([header, chunk.subarray(0, 12 - header.length)]);
+            done(null, chunk);
+          },
+        }), fs.createWriteStream(temporary, { flags: "wx" }), { signal });
+        if (header.length < 12 || !["ftyp", "styp"].includes(header.toString("ascii", 4, 8))) {
+          throw new Error("保存节点未输出有效 MP4");
+        }
+        await options.validate?.(temporary);
+        await fs.promises.rename(temporary, destination);
+        return [`/output/${filename}`];
+      } catch (error) {
+        await fs.promises.rm(temporary, { force: true }).catch(() => {});
+        throw new Error(`保存 ComfyUI 原任务视频失败：${error.message || "连接中断"}。`, { cause: error });
+      }
+    }
     const downloaded = [];
     for (const video of candidates) {
       const label = path.basename(String(video.filename || "视频"));
@@ -324,6 +357,14 @@ function createComfyUiClient({
       if (!urls.includes(url)) urls.push(url);
     }
     return urls;
+  }
+
+  async function readHistoryImageDimensions(comfyUrl, history, nodeId, inspectDimensions) {
+    const image = history?.outputs?.[nodeId]?.images?.[0];
+    if (!image?.filename) return null;
+    const { response, buffer } = await fetchBufferWithTimeout(viewUrl(comfyUrl, image));
+    if (!response.ok) throw new Error("无法读取 ComfyUI 局部采样图的尺寸。");
+    return inspectDimensions(buffer);
   }
 
   async function downloadHistoryAudio(comfyUrl, history, preferredOutputIds = []) {
@@ -362,6 +403,7 @@ function createComfyUiClient({
     waitForHistory,
     saveHistoryImages,
     saveHistoryVideos,
+    readHistoryImageDimensions,
     downloadHistoryAudio,
   });
 }

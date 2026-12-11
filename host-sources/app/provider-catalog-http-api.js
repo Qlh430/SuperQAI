@@ -33,6 +33,8 @@ function createProviderCatalogHttpApi({
       const resolutions = Object.fromEntries(catalog.models.map((model) => [model.id, model.resolutions]));
       const platforms = Object.fromEntries(catalog.models.map((model) => [model.id, model.platform]));
       const families = Object.fromEntries(catalog.models.map((model) => [model.id, model.family]));
+      const modelProtocols = Object.fromEntries(catalog.models.map(model => [model.id, model.modelProtocol || ""]));
+      const modelProtocolRuntimes = Object.fromEntries(catalog.models.map(model => [model.id, model.modelProtocolRuntime || model.modelProtocol || ""]));
       const prices = Object.fromEntries(catalog.models.filter((model) => model.price).map((model) => [model.id, model.price]));
       const candidates = catalog.models.map((model, order) => ({
         id: model.id,
@@ -68,6 +70,8 @@ function createProviderCatalogHttpApi({
         resolutions,
         platforms,
         families,
+        modelProtocols,
+        modelProtocolRuntimes,
         prices,
         candidates,
       });
@@ -97,6 +101,7 @@ function createProviderCatalogHttpApi({
         providerProtocol: model.providerProtocol,
         providerHost: model.providerHost,
         modelProtocol: model.modelProtocol,
+        modelProtocolRuntime: model.modelProtocolRuntime || model.modelProtocol || "",
         model: model.modelId,
         label: model.displayName,
         enabled: true,

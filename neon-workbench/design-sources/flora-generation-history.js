@@ -51,6 +51,9 @@
         && /^(?:imgjob_|comfy:)[\w:-]{1,160}$/.test(value.generationTaskId)) {
       item.generationTaskId = value.generationTaskId;
     }
+    if (value.kind === "image" && value.toolMetadata?.workflowVersion === "klein-adaptive-lighting-relight-v1") {
+      item.toolMetadata = value.toolMetadata;
+    }
     if (value.kind === "text") {
       if (["completed", "incomplete"].includes(value.completionStatus)) item.completionStatus = value.completionStatus;
       for (const key of ["finishReason", "incompleteReason", "warning"]) {

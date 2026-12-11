@@ -141,11 +141,12 @@ function createImageGenerationService({
       const preferredModelId = String(catalogModel?.modelId || requestedModel).trim();
       const presentationModel = String(catalogModel?.id || preferredModelId || targetCatalog.defaultModel || "").trim();
 
+      let outputParameters = {};
       if (presentationModel && !isMidjourneyImageModel(presentationModel)) {
         const compatibility = validateImageOutputRequest(
           presentationModel,
           payload.size || "auto",
-          payload.resolution || (String(payload.size || "auto").toLowerCase() === "auto" ? "auto" : "1k"),
+          payload.resolution || (catalogModel?.imageParameters ? "" : String(payload.size || "auto").toLowerCase() === "auto" ? "auto" : "1k"),
           catalogModel,
         );
         if (!compatibility.supported) {
@@ -158,11 +159,20 @@ function createImageGenerationService({
             },
           };
         }
+        if (catalogModel?.imageParameters) {
+          outputParameters = { size: compatibility.requestedSize };
+          if (compatibility.parameterMode === "ratio-resolution") outputParameters.resolution = `${compatibility.level}K`;
+        }
       }
       const executeMedia = requirements.intent === "image.edit"
         ? mediaProviderBridge.editImage
         : mediaProviderBridge.generateImage;
-      const protocolParams = String(catalogModel?.platform || "").toLowerCase() === "google"
+      const modelProtocol = String(catalogModel?.modelProtocolRuntime || catalogModel?.modelProtocol || "").toLowerCase();
+      const providerHost = String(catalogModel?.providerHost || "").toLowerCase();
+      const apimartImageTransport = catalogModel?.providerProtocol === "openai"
+        && ["gemini", "apimart"].includes(modelProtocol)
+        && (providerHost === "api.apimart.ai" || providerHost.endsWith(".apimart.ai") || providerHost === "apib.ai");
+      const protocolParams = !catalogModel?.imageParameters && (String(catalogModel?.platform || "").toLowerCase() === "google" || apimartImageTransport)
         ? getNanoBananaImageOptions(preferredModelId, payload.size, payload.resolution)
         : {};
       let inputImages = refs;
@@ -188,12 +198,13 @@ function createImageGenerationService({
       }
       const result = await executeMedia({
         ...payload,
+        ...outputParameters,
         prompt: payload.prompt || "",
         inputImages,
         ...(mask ? { mask } : {}),
         providerId: preferredProviderId,
         modelId: preferredModelId,
-        params: { ...(payload.params || {}), ...protocolParams },
+        params: { ...(payload.params || {}), ...protocolParams, ...outputParameters },
         signal,
         options: {
           ...(options.onTaskSubmitted ? { onTaskSubmitted: options.onTaskSubmitted } : {}),

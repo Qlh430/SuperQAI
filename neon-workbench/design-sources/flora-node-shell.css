@@ -437,7 +437,7 @@
 }
 
 /* 下方由图片工具接管时，普通生成操作区让位；关闭工具后自动恢复。 */
-#canvasEditorScreen .canvas-node:is([data-inline-tool="crop"], [data-inline-tool="outpaint"], [data-flora-tool-panel="upscale"], [data-flora-tool-panel="kandinsky-sr"]) .flora-generator-composer {
+#canvasEditorScreen .canvas-node:is([data-inline-tool="crop"], [data-inline-tool="outpaint"], [data-flora-tool-panel="upscale"], [data-flora-tool-panel="kandinsky-sr"], [data-flora-tool-panel="klein-relight"], [data-flora-tool-panel="video-upscale"]) .flora-generator-composer {
   display: none !important;
 }
 

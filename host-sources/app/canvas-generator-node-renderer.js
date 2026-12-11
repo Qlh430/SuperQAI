@@ -199,7 +199,7 @@
     const customSizeField = createCanvasCustomSizeField(node, previousSize);
     const resolution = document.createElement("select");
     resolution.className = "canvas-node-resolution";
-    fillCanvasNodeResolutionSelect(resolution, previousResolution, model.value, size.value);
+    fillCanvasNodeResolutionSelect(resolution, previousResolution, model.value, size.value, previousSize);
     const run = document.createElement("button");
     run.className = "canvas-node-run";
     run.type = "button";
@@ -212,8 +212,9 @@
       node.dataset.canvasPlatform = getImageModelPlatform(model.value) || previousPlatform;
       model.dataset.platform = node.dataset.canvasPlatform;
       fillCanvasNodeSizeSelect(size, node.dataset.canvasSize || previousSize, model.value);
+      model.dataset.imageParameterMode = size.dataset.imageParameterMode || "";
       node.dataset.canvasSize = size.value;
-      fillCanvasNodeResolutionSelect(resolution, node.dataset.canvasResolution || previousResolution, model.value, size.value);
+      fillCanvasNodeResolutionSelect(resolution, node.dataset.canvasResolution || previousResolution, model.value, size.value, size.dataset.originalSize);
       node.dataset.canvasResolution = resolution.value;
       updateCanvasNodeResolutionAvailability(node);
       syncCanvasMidjourneyOptions(node, model.value);
@@ -231,7 +232,9 @@
       node.dataset.canvasSize = size.value;
       syncCanvasCustomSizeField(node);
       const resolutionSize = size.value === "custom" ? node.dataset.canvasSize : size.value;
-      fillCanvasNodeResolutionSelect(resolution, node.dataset.canvasResolution, nextModel, resolutionSize);
+      const previousMode = model.dataset.imageParameterMode;
+      model.dataset.imageParameterMode = size.dataset.imageParameterMode || "";
+      fillCanvasNodeResolutionSelect(resolution, previousMode === "fixed-size" ? "" : node.dataset.canvasResolution, nextModel, resolutionSize, size.dataset.originalSize);
       node.dataset.canvasResolution = resolution.value;
       updateCanvasNodeResolutionAvailability(node);
       syncCanvasMidjourneyOptions(node, nextModel);

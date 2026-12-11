@@ -1,0 +1,486 @@
+{
+  "2": {
+    "inputs": {
+      "samples": [
+        "6",
+        0
+      ],
+      "vae": [
+        "4",
+        0
+      ]
+    },
+    "class_type": "VAEDecode",
+    "_meta": {
+      "title": "VAE解码",
+      "cnr_id": "comfy-core",
+      "ver": "0.8.2"
+    }
+  },
+  "3": {
+    "inputs": {
+      "unet_name": "flux-2-klein-9b.safetensors",
+      "weight_dtype": "default"
+    },
+    "class_type": "UNETLoader",
+    "_meta": {
+      "title": "UNet加载器",
+      "cnr_id": "comfy-core",
+      "ver": "0.8.2"
+    }
+  },
+  "4": {
+    "inputs": {
+      "vae_name": "flux2-vae.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "加载VAE",
+      "cnr_id": "comfy-core",
+      "ver": "0.8.2"
+    }
+  },
+  "5": {
+    "inputs": {
+      "clip_name": "qwen_3_8b.safetensors",
+      "type": "flux2",
+      "device": "default"
+    },
+    "class_type": "CLIPLoader",
+    "_meta": {
+      "title": "加载CLIP",
+      "cnr_id": "comfy-core",
+      "ver": "0.8.2"
+    }
+  },
+  "6": {
+    "inputs": {
+      "seed": 141193419725692,
+      "steps": 4,
+      "cfg": 1,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "denoise": 1,
+      "model": [
+        "16",
+        0
+      ],
+      "positive": [
+        "12",
+        0
+      ],
+      "negative": [
+        "12",
+        1
+      ],
+      "latent_image": [
+        "12",
+        2
+      ]
+    },
+    "class_type": "KSampler",
+    "_meta": {
+      "title": "K采样器",
+      "cnr_id": "comfy-core",
+      "ver": "0.9.2"
+    }
+  },
+  "10": {
+    "inputs": {
+      "rgthree_comparer": {
+        "images": [
+          {
+            "name": "A",
+            "selected": true,
+            "url": "/api/view?filename=rgthree.compare._temp_hjpys_00017_.png&type=temp&subfolder=&rand=0.4141163158105853"
+          },
+          {
+            "name": "B",
+            "selected": true,
+            "url": "/api/view?filename=rgthree.compare._temp_hjpys_00018_.png&type=temp&subfolder=&rand=0.17424845637684439"
+          }
+        ]
+      },
+      "image_a": [
+        "18",
+        0
+      ],
+      "image_b": [
+        "68",
+        0
+      ]
+    },
+    "class_type": "Image Comparer (rgthree)",
+    "_meta": {
+      "title": "Image Comparer (rgthree)",
+      "cnr_id": "rgthree-comfy",
+      "aux_id": "rgthree/rgthree-comfy",
+      "ver": "8ff50e4521881eca1fe26aec9615fc9362474931"
+    }
+  },
+  "12": {
+    "inputs": {
+      "prompt": [
+        "77",
+        0
+      ],
+      "mode": "1_image",
+      "batch_size": 1,
+      "width": [
+        "75",
+        0
+      ],
+      "height": [
+        "75",
+        1
+      ],
+      "clip": [
+        "5",
+        0
+      ],
+      "vae": [
+        "4",
+        0
+      ],
+      "image1": [
+        "66",
+        0
+      ]
+    },
+    "class_type": "PainterFluxImageEdit",
+    "_meta": {
+      "title": "Painter Flux Image Edit",
+      "aux_id": "princepainter/Comfyui-PainterVRAM",
+      "ver": "0890a8010df2f329164ee7a1f219c8f3687978f4"
+    }
+  },
+  "16": {
+    "inputs": {
+      "lora_name": "Klein_4步自适应光照溶图打光_V1.safetensors",
+      "strength_model": 0.7,
+      "model": [
+        "3",
+        0
+      ]
+    },
+    "class_type": "LoraLoaderModelOnly",
+    "_meta": {
+      "title": "LoRA加载器（仅模型）",
+      "cnr_id": "comfy-core",
+      "ver": "0.9.2"
+    }
+  },
+  "18": {
+    "inputs": {
+      "image": "6 (1).jpg"
+    },
+    "class_type": "ImageLoader",
+    "_meta": {
+      "title": "Load Image Advanced",
+      "cnr_id": "cocotools_io",
+      "aux_id": "IuvenisSapiens/ComfyUI_Qwen3-VL-Instruct",
+      "ver": "0.4.2"
+    }
+  },
+  "19": {
+    "inputs": {
+      "filename_prefix": "ComfyUI",
+      "images": [
+        "68",
+        0
+      ]
+    },
+    "class_type": "SaveImage",
+    "_meta": {
+      "title": "保存图像",
+      "cnr_id": "comfy-core",
+      "ver": "0.9.2"
+    }
+  },
+  "50": {
+    "inputs": {
+      "value": "Integrating products with the environment. Remove residual backgrounds, rectangular backing, white edges, borders, and cutout artifacts. Refine product edges and add subtle contact shadows. Preserve the exact product geometry, proportions, position, scale, orientation, perspective, intrinsic colors, materials, textures, logos, text, and all design details. Preserve the original product lighting and scene composition."
+    },
+    "class_type": "PrimitiveStringMultiline",
+    "_meta": {
+      "title": "轻度溶图",
+      "cnr_id": "comfy-core",
+      "ver": "0.9.1"
+    }
+  },
+  "51": {
+    "inputs": {
+      "text_input": [
+        "62",
+        0
+      ],
+      "task": "caption_to_phrase_grounding",
+      "fill_mask": true,
+      "keep_model_loaded": false,
+      "max_new_tokens": 512,
+      "num_beams": 3,
+      "do_sample": false,
+      "output_mask_select": "",
+      "seed": 1,
+      "image": [
+        "18",
+        0
+      ],
+      "florence2_model": [
+        "54",
+        0
+      ]
+    },
+    "class_type": "Florence2Run",
+    "_meta": {
+      "title": "Florence2Run",
+      "cnr_id": "comfyui-florence2",
+      "ver": "9ece3de914214c5f581d725167bc9d0eeb0d1120"
+    }
+  },
+  "54": {
+    "inputs": {
+      "model": "microsoft/Florence-2-base",
+      "precision": "fp16",
+      "convert_to_safetensors": false
+    },
+    "class_type": "DownloadAndLoadFlorence2Model",
+    "_meta": {
+      "title": "DownloadAndLoadFlorence2Model",
+      "cnr_id": "comfyui-florence2",
+      "ver": "9ece3de914214c5f581d725167bc9d0eeb0d1120"
+    }
+  },
+  "55": {
+    "inputs": {
+      "text": "Analyze the image as a partially composited commercial product photograph.\n\nFirst, locate regions showing evidence of artificial compositing, including:\n- Opaque or semi-transparent rectangular backing areas.\n- Residual white, gray, or colored backgrounds.\n- Straight rectangular boundaries that interrupt the existing scene.\n- Abrupt changes in background opacity, texture, or brightness.\n- Cutout edges, halos, unnatural contact shadows, and inconsistent lighting.\n\nThen identify the actual product located within the region with the strongest compositing evidence.\n\nDo not select a product merely because it is large, prominent, centrally positioned, or visually recognizable. Exclude nearby products that already belong naturally to the scene.\n\nTreat connected components of the same product as one complete object. Do not include unrelated surrounding objects.\n\nDescribe the target product using its visible shape, color, material, and distinctive physical features. Do not guess its category when uncertain.\n\nReturn only one short, visually specific English noun phrase suitable for object grounding. Do not describe the residual background itself. If no reliable target can be identified, return UNKNOWN.\n\nDo not output explanations, headings, quotation marks, or additional commentary.",
+      "model": "Qwen3-VL-4B-Instruct",
+      "quantization": "none",
+      "keep_model_loaded": false,
+      "temperature": 0.1,
+      "max_new_tokens": 128,
+      "min_pixels": 200704,
+      "max_pixels": 1003520,
+      "seed": 1067,
+      "attention": "sdpa",
+      "image": [
+        "18",
+        0
+      ]
+    },
+    "class_type": "Qwen3_VQA",
+    "_meta": {
+      "title": "Qwen3 VQA",
+      "aux_id": "IuvenisSapiens/ComfyUI_Qwen3-VL-Instruct",
+      "ver": "70cc35edacfd5979cbe7a15caf56bd2f715bc3b5"
+    }
+  },
+  "58": {
+    "inputs": {
+      "mask": [
+        "51",
+        1
+      ]
+    },
+    "class_type": "AILab_MaskPreview",
+    "_meta": {
+      "title": "遮罩预览 (RMBG) 🎭",
+      "cnr_id": "comfyui-rmbg",
+      "ver": "a66a5e641a54988d80ed6aad18946081c85f309e"
+    }
+  },
+  "59": {
+    "inputs": {
+      "image": [
+        "51",
+        0
+      ]
+    },
+    "class_type": "AILab_ImagePreview",
+    "_meta": {
+      "title": "图像预览 (RMBG) 🖼️",
+      "cnr_id": "comfyui-rmbg",
+      "ver": "a66a5e641a54988d80ed6aad18946081c85f309e"
+    }
+  },
+  "62": {
+    "inputs": {
+      "index": 0,
+      "list": [
+        "55",
+        0
+      ]
+    },
+    "class_type": "ListStringIndex",
+    "_meta": {
+      "title": "List String Index",
+      "cnr_id": "ComfyUI-Conditioning-Rebalance",
+      "aux_id": "nova452/Rebalance-Pack",
+      "ver": "a6adca736d986971f92b0c35a2cd040109589ea6"
+    }
+  },
+  "63": {
+    "inputs": {
+      "source": [
+        "62",
+        0
+      ]
+    },
+    "class_type": "PreviewAny",
+    "_meta": {
+      "title": "预览任意",
+      "cnr_id": "comfy-core",
+      "ver": "0.43.2"
+    }
+  },
+  "64": {
+    "inputs": {
+      "遮罩填充": true,
+      "扩展系数上": 1.3,
+      "扩展系数下": 1.4,
+      "扩展系数左": 1.4,
+      "扩展系数右": 1.4,
+      "输出尺寸": "原像素",
+      "自定义宽": 1024,
+      "自定义高": 1024,
+      "倍数取整": 0,
+      "图像": [
+        "18",
+        0
+      ],
+      "遮罩": [
+        "72",
+        0
+      ]
+    },
+    "class_type": "GH_MaskCropV2",
+    "_meta": {
+      "title": "孤海-遮罩裁剪V2",
+      "aux_id": "goohai/Goohaitools-comfyui",
+      "ver": "83abca47fa10d47a1ffd0c7cb62b7fa2a9dc0ddc"
+    }
+  },
+  "65": {
+    "inputs": {
+      "值": 2048,
+      "output_type": "int",
+      "ghs_dom": "2048"
+    },
+    "class_type": "GoohaiUniversalSlider",
+    "_meta": {
+      "title": "最大采样尺寸（长边）",
+      "aux_id": "goohai/Goohaitools-comfyui",
+      "ver": "83abca47fa10d47a1ffd0c7cb62b7fa2a9dc0ddc"
+    }
+  },
+  "66": {
+    "inputs": {
+      "限制模式": "长边",
+      "最小尺寸": 768,
+      "最大尺寸": [
+        "65",
+        0
+      ],
+      "整除数": 32,
+      "图像": [
+        "64",
+        1
+      ]
+    },
+    "class_type": "图像缩放范围孤海",
+    "_meta": {
+      "title": "图像缩放（范围）孤海",
+      "aux_id": "goohai/Goohaitools-comfyui",
+      "ver": "83abca47fa10d47a1ffd0c7cb62b7fa2a9dc0ddc"
+    }
+  },
+  "68": {
+    "inputs": {
+      "遮罩扩展百分比": 4,
+      "遮罩羽化百分比": 5,
+      "颜色还原强度": 1,
+      "接缝": [
+        "64",
+        0
+      ],
+      "裁剪图像": [
+        "2",
+        0
+      ]
+    },
+    "class_type": "GH_CropRestore",
+    "_meta": {
+      "title": "孤海-裁剪恢复",
+      "aux_id": "goohai/Goohaitools-comfyui",
+      "ver": "83abca47fa10d47a1ffd0c7cb62b7fa2a9dc0ddc"
+    }
+  },
+  "72": {
+    "inputs": {
+      "生长百分比": 25,
+      "模糊百分比": 0,
+      "填充孔洞": false,
+      "圆角模式": false,
+      "遮罩": [
+        "51",
+        1
+      ]
+    },
+    "class_type": "GH_MaskGrowthBlur",
+    "_meta": {
+      "title": "孤海遮罩模糊生长按比例",
+      "aux_id": "goohai/Goohaitools-comfyui",
+      "ver": "3beedd4d4bab28d941a1bdb0113d7800081455a8"
+    }
+  },
+  "74": {
+    "inputs": {
+      "mask": [
+        "72",
+        0
+      ]
+    },
+    "class_type": "AILab_MaskPreview",
+    "_meta": {
+      "title": "遮罩预览 (RMBG) 🎭",
+      "cnr_id": "comfyui-rmbg",
+      "ver": "a66a5e641a54988d80ed6aad18946081c85f309e"
+    }
+  },
+  "75": {
+    "inputs": {
+      "image": [
+        "66",
+        0
+      ]
+    },
+    "class_type": "GetImageSize",
+    "_meta": {
+      "title": "获取图像尺寸",
+      "cnr_id": "comfy-core",
+      "ver": "0.43.0"
+    }
+  },
+  "76": {
+    "inputs": {
+      "value": "Integrating products with the environment. Remove residual backgrounds, rectangular backing, white edges, borders, and cutout artifacts. Match the product lighting and reflections to the scene. Create realistic contact shadows, cast shadows, and ambient occlusion. Only when necessary, allow minimal rigid rotation, uniform scaling, position adjustment, and perspective correction to align the product with the supporting surface. Strictly preserve the product's real structure, proportions, materials, intrinsic colors, textures, logos, text, and all design details. Preserve the original scene geometry and camera viewpoint."
+    },
+    "class_type": "PrimitiveStringMultiline",
+    "_meta": {
+      "title": "重度溶图",
+      "cnr_id": "comfy-core",
+      "ver": "0.9.1"
+    }
+  },
+  "77": {
+    "inputs": {
+      "value": "Integrating products with the environment. Remove residual backgrounds, rectangular backing, white edges, borders, and cutout artifacts. Match the product lighting, highlights, reflections, color temperature, and shadows to the existing scene. Create realistic contact shadows and ambient occlusion. Preserve the exact product geometry, proportions, position, scale, orientation, perspective, materials, intrinsic colors, logos, text, and all design details. Keep the existing scene geometry and composition unchanged."
+    },
+    "class_type": "PrimitiveStringMultiline",
+    "_meta": {
+      "title": "中度溶图",
+      "cnr_id": "comfy-core",
+      "ver": "0.9.1"
+    }
+  }
+}

@@ -4,7 +4,7 @@ const { CAPABILITY_LABELS, capabilitiesFor } = require("./protocol-contracts");
 const SETTINGS_KEY = "custom_protocols";
 function failure(code, message, statusCode = 400) { return Object.assign(new Error(message), { code, statusCode }); }
 const SAFE_HEADER = /^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,96}$/;
-const SAFE_SELECTOR = /^\$(?:\.[A-Za-z_][A-Za-z0-9_-]*)*(?:\[\*\])?$/;
+const SAFE_SELECTOR = /^\$(?:\.[A-Za-z_][A-Za-z0-9_-]*(?:\[(?:\*|0|[1-9]\d{0,3})\])?)*$/;
 
 function normalizeDeclarativePlatform(value) {
   const hasDeclarative = ["schemaVersion", "kind", "executor", "auth", "headers", "models"].some(key => Object.hasOwn(value, key));
@@ -56,7 +56,7 @@ function normalizeDeclarativePlatform(value) {
 }
 function validateCustomProtocol(input, registry) {
   const value = input && typeof input === "object" ? input : {};
-  const allowed = ["id", "label", "summary", "scope", "runtimeProtocol", "capabilities", "schemaVersion", "kind", "executor", "auth", "headers", "models"];
+  const allowed = ["id", "label", "summary", "scope", "runtimeProtocol", "capabilities", "schemaVersion", "kind", "executor", "auth", "headers", "models", "execution"];
   if (Object.keys(value).some(key => !allowed.includes(key))) throw failure("invalid_protocol_field", "协议只支持名称、说明、范围、继承协议和能力配置。");
   const id = String(value.id || "").trim().toLowerCase();
   if (!/^[a-z][a-z0-9._-]{1,63}$/.test(id)) throw failure("invalid_protocol_id", "协议 ID 请使用 2–64 位字母、数字、点、下划线或短横线，以字母开头。");
@@ -76,7 +76,14 @@ function validateCustomProtocol(input, registry) {
     })()
     : [];
   const declarative = value.scope === "platform" ? normalizeDeclarativePlatform(value) : {};
-  return { id, label, summary: String(value.summary || "").trim().slice(0,500), scope:value.scope, runtimeProtocol, ...(value.scope === "model" ? { capabilities } : {}), ...declarative };
+  const execution = value.scope === "model" && value.execution !== undefined
+    ? registry.normalizeModelExecution?.(value.execution, registry.getBuiltin(runtimeProtocol))
+    : undefined;
+  if (value.scope === "model" && value.execution !== undefined && !execution) {
+    throw failure("invalid_protocol_mapping", "此运行协议暂不支持声明式模型执行映射。");
+  }
+  return { id, label, summary: String(value.summary || "").trim().slice(0,500), scope:value.scope, runtimeProtocol,
+    ...(value.scope === "model" ? { capabilities, ...(execution ? { execution } : {}) } : {}), ...declarative };
 }
 function createProtocolCenter({ db, store, registry, resolver, engine } = {}) {
   if (!db?.getSetting || !store?.listPublic || !registry?.describe || !resolver?.listCandidates || !engine?.describeExecution) throw new TypeError("Protocol center requires storage, registry and the active routing/execution engines.");
@@ -95,7 +102,12 @@ function createProtocolCenter({ db, store, registry, resolver, engine } = {}) {
       compatiblePlatformProtocols: scope === "model"
         ? registry.compatiblePlatformsFor?.(item.id) || item.compatiblePlatformProtocols || []
         : [],
-      operations: contract.operations.filter(supportsOperation), usageCount:usageCount(item.id,scope) };
+      operations: item.execution
+        ? Object.entries(item.execution.operations).map(([intent, operation]) => ({
+          intent, method: operation.method, path: operation.path, mode: operation.response?.poll ? "async-task" : "request",
+          parameters: operation.request.map(field => field.from.replace(/^(?:params|input)\./, "")),
+        }))
+        : contract.operations.filter(supportsOperation), usageCount:usageCount(item.id,scope) };
   }
   function list() {
     const providers = store.listPublic();

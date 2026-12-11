@@ -4,6 +4,7 @@ const { createProxyAwareFetch } = require("./outbound-fetch");
 const { createProtocolRegistry, joinProtocolUrl } = require("./provider-protocol-registry");
 const { providerHasHost, geminiImageConfig, serializedImages, usesGenerationImageEdit, normalizeImageResultData } = require("./media-image-contract");
 const { isQuotaRejection } = require("./provider-response-errors");
+const { mappedImageProtocolKey } = require("./media-protocol-adapters");
 
 const DEFAULT_TIMEOUTS = Object.freeze({
   connectTimeoutMs: 20_000,
@@ -750,11 +751,13 @@ function selectJsonPath(value, selector) {
   const parts = String(selector || "").replace(/^\$\.?/, "").split(".").filter(Boolean);
   let values = [value];
   for (const part of parts) {
-    const wildcard = part.endsWith("[*]");
-    const key = wildcard ? part.slice(0, -3) : part;
+    const match = part.match(/^([A-Za-z_][A-Za-z0-9_-]*)(?:\[(\*|0|[1-9]\d{0,3})\])?$/);
+    if (!match) return undefined;
+    const [, key, index] = match;
     values = values.flatMap(item => {
       const next = key ? item?.[key] : item;
-      if (wildcard) return Array.isArray(next) ? next : [];
+      if (index === "*") return Array.isArray(next) ? next : [];
+      if (index !== undefined) return Array.isArray(next) && Number(index) < next.length ? [next[Number(index)]] : [];
       return next === undefined ? [] : [next];
     });
   }
@@ -835,7 +838,7 @@ function createProtocolEngine({ registry = createProtocolRegistry(), fetchImpl, 
     : createProxyAwareFetch({ fetchImpl: fetchImpl || globalThis.fetch });
   const modelOperationsFor = (definition) => definition?.modelOperations || definition?.operations || {};
 
-  function resolve(provider, model) {
+  function resolve(provider, model, intent = "") {
     const modelProtocol = model?.protocol || model?.modelProtocol;
     const configuredProviderProtocol = provider?.protocol || provider?.providerProtocol;
     const providerProtocol = registry.platformProtocolId?.(configuredProviderProtocol) || configuredProviderProtocol;
@@ -848,12 +851,12 @@ function createProtocolEngine({ registry = createProtocolRegistry(), fetchImpl, 
     if (model) registry.assertCompatible?.(normalizedProviderProtocol, normalizedModelProtocol, provider);
     let knownApimartRoute = false;
     try {
-      knownApimartRoute = (
+      knownApimartRoute = String(intent).startsWith("image.") && (
         providerHasHost(provider, "apimart.ai")
         || providerHasHost(provider, "apib.ai")
         || String(provider?.metadata?.legacyPlatformProtocol || "").toLowerCase() === "apimart"
       )
-        && normalizedModelProtocol === "openai-images";
+        && ["gemini", "midjourney", "apimart", "openai-images", "openai"].includes(normalizedModelProtocol);
     } catch {
       knownApimartRoute = false;
     }
@@ -878,17 +881,23 @@ function createProtocolEngine({ registry = createProtocolRegistry(), fetchImpl, 
   }
 
   function describeExecution(provider, model, intent) {
-    const { protocolId, modelProtocol, definition, platformDefinition, adapter } = resolve(provider, model);
+    const { protocolId, modelProtocol, definition, platformDefinition, adapter } = resolve(provider, model, intent);
     const custom = registry.getCustom?.(model?.protocol || model?.modelProtocol);
     const contract = registry.describe?.(protocolId, "model");
+    const mapped = custom?.execution?.operations?.[intent];
     let operation = contract?.operations.find(item => item.intent === intent) || null;
+    if (mapped) operation = {
+      intent, method: mapped.method, path: mapped.path, mode: mapped.response?.poll ? "async-task" : "request",
+      parameters: mapped.request.map(field => field.from.replace(/^(?:params|input)\./, "")),
+    };
     if (operation) {
       operation = { ...operation };
       if (protocolId === "apimart" && (modelProtocol === "midjourney" || /midjourney|^mj(?:[-_]|$)/i.test(modelIdOf(model)))) operation.path = "/v1/midjourney/generations";
       if (protocolId === "openai-images" && intent === "image.edit" && usesGenerationImageEdit(model)) operation.path = "/v1/images/generations";
     }
     const available = contract ? contract.runnable : Boolean(modelOperationsFor(definition)[intent] || adapter);
-    return { runtimeProtocol:protocolId, operation, runnable:Boolean(available && (operation || !contract) && (!custom || custom.capabilities.includes(intent))), reason:available ? "unsupported-operation" : "adapter-unavailable" };
+    const mappedRunnable = !custom || !custom.execution || Boolean(mapped);
+    return { runtimeProtocol:protocolId, operation, runnable:Boolean(available && (operation || !contract) && mappedRunnable && (!custom || custom.capabilities.includes(intent))), reason:!mappedRunnable ? "unsupported-operation" : available ? "unsupported-operation" : "adapter-unavailable" };
   }
 
   function assertCustomIntent(provider, model, intent) {
@@ -899,7 +908,7 @@ function createProtocolEngine({ registry = createProtocolRegistry(), fetchImpl, 
 
   function buildRequest(provider, model, intent, input = {}, params = {}, reasoningOverride) {
     assertCustomIntent(provider, model, intent);
-    const { protocolId, modelProtocol, definition, platformDefinition, adapter } = resolve(provider, model);
+    const { protocolId, modelProtocol, definition, platformDefinition, adapter } = resolve(provider, model, intent);
     const effectiveParams = effectiveModelParams(model, params, provider);
     if (definition.connectionType === "cli") {
       throw new ProtocolEngineError({
@@ -1075,9 +1084,12 @@ function createProtocolEngine({ registry = createProtocolRegistry(), fetchImpl, 
 
   async function executeOnce(provider, model, intent, input = {}, params = {}, options = {}) {
     assertCustomIntent(provider, model, intent);
-    const { adapter, protocolId, modelProtocol } = resolve(provider, model);
+    const { adapter, protocolId, modelProtocol } = resolve(provider, model, intent);
     const effectiveParams = effectiveModelParams(model, params, provider);
-    if (options.resumeTask && (!adapter || options.resumeTask.protocol !== protocolId)) {
+    const custom = registry.getCustom?.(model?.protocol || model?.modelProtocol);
+    const mapping = custom?.execution?.operations?.[intent];
+    const resumeProtocol = mapping ? mappedImageProtocolKey(mapping) : protocolId;
+    if (options.resumeTask && (!adapter || options.resumeTask.protocol !== resumeProtocol)) {
       throw new ProtocolEngineError({ code: "UPSTREAM_PROTOCOL", retryable: false, safeMessage: "原任务的 API 配置已变更，请恢复原配置后继续查询。" });
     }
     if (adapter) {
@@ -1085,7 +1097,11 @@ function createProtocolEngine({ registry = createProtocolRegistry(), fetchImpl, 
       try {
         const executionModel = modelProtocol && modelProtocol !== String(model?.protocol || model?.modelProtocol || "").toLowerCase()
           ? { ...model, protocol: modelProtocol, modelProtocol }
-          : model;
+          : { ...model };
+        if (custom?.execution && !mapping) {
+          throw Object.assign(new Error("自定义模型协议未配置当前能力的执行映射。"), { code: "UPSTREAM_PROTOCOL", retryable: false });
+        }
+        if (custom?.scope === "model" && custom.execution) executionModel.protocolExecution = custom.execution;
         return await adapter.execute({ provider, model: executionModel, intent, input, params: effectiveParams, options, fetch: networkFetch });
       } catch (error) {
         throw normalizeError(error, provider, model, { intent });
@@ -1280,7 +1296,7 @@ function createProtocolEngine({ registry = createProtocolRegistry(), fetchImpl, 
 
   async function streamOnce(provider, model, intent, input = {}, params = {}, onDelta, options = {}) {
     assertCustomIntent(provider, model, intent);
-    const { definition, adapter, modelProtocol } = resolve(provider, model);
+    const { definition, adapter, modelProtocol } = resolve(provider, model, intent);
     const effectiveParams = effectiveModelParams(model, params, provider);
     if (adapter) {
       if (typeof adapter.stream === "function") {

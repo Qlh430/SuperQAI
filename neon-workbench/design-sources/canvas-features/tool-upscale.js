@@ -58,4 +58,38 @@
       return root.runCanvasImageTool(node, 'kandinsky-sr', { scale, signal, guard, onProgress, expectedSource, structured: true });
     },
   });
+  root.CanvasFeatureRegistry.registerTool({
+    id: 'video-upscale',
+    open: ({ node }) => root.openCanvasImageToolPanel(node, 'video-upscale', { scales }),
+    close: () => root.document.querySelectorAll('.canvas-node[data-flora-tool-panel="video-upscale"]')
+      .forEach(node => root.closeCanvasImageToolPanel(node)),
+    execute: ({ node, scale }) => root.runCanvasVideoUpscale(node, scale),
+  });
+  root.CanvasFeatureRegistry.registerTool({
+    id: 'klein-relight',
+    open: ({ node }) => root.openCanvasImageToolPanel(node, 'klein-relight'),
+    close: () => root.document
+      .querySelectorAll('.canvas-node[data-flora-tool-panel="klein-relight"]')
+      .forEach(node => root.closeCanvasImageToolPanel(node)),
+    async inspect({ signal } = {}) {
+      try {
+        const response = await root.fetch('/api/klein-relight', { cache: 'no-store', signal });
+        const data = await response.json();
+        return response.ok && data.available === true
+          ? { ok: true, available: true, input: 'image', profiles: data.profiles, workflowVersion: data.workflow_version }
+          : { ok: false, state: 'unavailable', code: 'plugin_unavailable', error: data.error || '溶图暂不可用。' };
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        return { ok: false, state: 'unavailable', code: 'plugin_unavailable', error: '无法连接溶图服务。' };
+      }
+    },
+    async execute({ node, profile = 'medium', signal, guard, onProgress, expectedSource }) {
+      if (!['light', 'medium', 'heavy'].includes(profile)) {
+        return { ok: false, state: 'failed', code: 'invalid_arguments', error: '溶图强度无效，请选择轻度、中度或重度。' };
+      }
+      return root.runCanvasImageTool(node, 'klein-relight', {
+        profile, signal, guard, onProgress, expectedSource, structured: true,
+      });
+    },
+  });
 })(window);

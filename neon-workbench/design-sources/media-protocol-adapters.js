@@ -1,9 +1,14 @@
 "use strict";
 
+const crypto = require("node:crypto");
 const { joinProtocolUrl } = require("./provider-protocol-registry");
 const { providerHasHost, imageResolution, serializedImages, normalizeImageResultData } = require("./media-image-contract");
 const { isQuotaRejection } = require("./provider-response-errors");
 const MidjourneyParameterRules = require("./midjourney-parameter-rules");
+
+function mappedImageProtocolKey(mapping) {
+  return mapping ? `apimart:${crypto.createHash("sha256").update(JSON.stringify(mapping)).digest("hex").slice(0, 20)}` : "apimart";
+}
 
 function providerBaseUrl(provider) {
   return String(provider?.baseUrl || "").trim()
@@ -79,7 +84,7 @@ function assertMidjourneyReferences(operation, images) {
 
 const APIMART_RATIOS = Object.freeze([
   "1:1", "3:2", "2:3", "4:3", "3:4", "5:4", "4:5", "16:9", "9:16",
-  "2:1", "1:2", "3:1", "1:3", "21:9", "9:21",
+  "2:1", "1:2", "3:1", "1:3", "21:9", "9:21", "1:4", "4:1", "1:8", "8:1",
 ]);
 const APIB_RATIOS = Object.freeze(["16:9", "1:1", "21:9", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16"]);
 
@@ -97,8 +102,68 @@ function normalizeApimartSize(value, ratios = APIMART_RATIOS, fallback = "1:1") 
   }, "1:1");
 }
 
+function mappedValue(field, input, model, params) {
+  let value;
+  if (field.from === "model.id") value = upstreamModelId(model);
+  else if (field.from === "input.prompt") value = input.prompt;
+  else if (field.from === "input.images") value = input.images;
+  else value = params[field.from.slice("params.".length)];
+  if (value === undefined || value === null || value === "") {
+    if (Object.hasOwn(field, "default")) value = field.default;
+    else if (field.required) throw Object.assign(new Error(`缺少请求参数 ${field.from}。`), { code: "UPSTREAM_PROTOCOL", retryable: false });
+    else return undefined;
+  }
+  if (field.enum && Object.hasOwn(field.enum, String(value))) value = field.enum[String(value)];
+  switch (field.type) {
+    case "string": return String(value);
+    case "string-array":
+      if (!Array.isArray(value) || value.some(item => typeof item !== "string")) throw Object.assign(new Error(`${field.from} 必须是字符串数组。`), { code: "UPSTREAM_PROTOCOL", retryable: false });
+      return [...value];
+    case "number": value = Number(value); break;
+    case "integer": value = Number(value); if (!Number.isSafeInteger(value)) throw Object.assign(new Error(`${field.from} 必须为整数。`), { code: "UPSTREAM_PROTOCOL", retryable: false }); break;
+    case "boolean": if (typeof value !== "boolean") throw Object.assign(new Error(`${field.from} 必须为布尔值。`), { code: "UPSTREAM_PROTOCOL", retryable: false }); return value;
+    default: throw Object.assign(new Error(`未知映射类型 ${field.type}。`), { code: "UPSTREAM_PROTOCOL", retryable: false });
+  }
+  if (!Number.isFinite(value)) throw Object.assign(new Error(`${field.from} 必须为有限数字。`), { code: "UPSTREAM_PROTOCOL", retryable: false });
+  return value;
+}
+
+function setMappedValue(target, path, value) {
+  const parts = path.split(".");
+  let current = target;
+  for (const part of parts.slice(0, -1)) current = current[part] ||= {};
+  current[parts.at(-1)] = value;
+}
+
+function selectMappedPath(value, selector) {
+  let items = [value];
+  for (const part of String(selector).replace(/^\$\.?/, "").split(".").filter(Boolean)) {
+    const match = part.match(/^([A-Za-z_][A-Za-z0-9_-]*)(?:\[(\*|0|[1-9]\d{0,3})\])?$/);
+    if (!match) return undefined;
+    const [, key, index] = match;
+    items = items.flatMap(item => {
+      const next = key ? item?.[key] : item;
+      if (index === "*") return Array.isArray(next) ? next : [];
+      if (index !== undefined) return Array.isArray(next) && Number(index) < next.length ? [next[Number(index)]] : [];
+      return next === undefined ? [] : [next];
+    });
+  }
+  return items.length === 1 ? items[0] : items;
+}
+
+function buildMappedImageRequest(mapping, model, input, params) {
+  const body = {};
+  for (const field of mapping.request) {
+    const value = mappedValue(field, input, model, params);
+    if (value !== undefined) setMappedValue(body, field.to, value);
+  }
+  return body;
+}
+
 function normalizeApimartResolution(resolution, size) {
-  return imageResolution(resolution, size);
+  if (/^8k?$/i.test(String(resolution || "").trim())) return "8K";
+  const normalized = imageResolution(resolution, size);
+  return normalized ? normalized.toUpperCase() : normalized;
 }
 
 const APIMART_IMAGE_PARAM_KEYS = Object.freeze([
@@ -301,7 +366,7 @@ function defaultWait(delayMs, signal) {
 }
 
 function createMediaProtocolAdapters({ wait = defaultWait, maxPolls = 150, executeComfyVideo, jimengCliService } = {}) {
-  async function submittedTask(provider, model, protocol, options, submit) {
+  async function submittedTask(provider, model, protocol, options, submit, readTaskId = taskIdFrom) {
     const resume = options.resumeTask;
     if (resume) {
       const sameModel = resume.modelId === modelId(model)
@@ -313,7 +378,7 @@ function createMediaProtocolAdapters({ wait = defaultWait, maxPolls = 150, execu
       return { task_id: resume.taskId };
     }
     const result = await submit();
-    const taskId = taskIdFrom(result);
+    const taskId = readTaskId(result);
     if (taskId) {
       try { await options.onTaskSubmitted?.({ protocol, providerId: provider.id, modelId: modelId(model), baseUrl: providerBaseUrl(provider), taskId }); }
       catch (error) { throw submittedTaskError(error); }
@@ -332,7 +397,63 @@ function createMediaProtocolAdapters({ wait = defaultWait, maxPolls = 150, execu
       if (intent !== "image.generate" && intent !== "image.edit") throw new Error(`APIMart does not support ${intent}.`);
       const baseUrl = providerBaseUrl(provider);
       const images = await serializedImages(input);
-      if (intent === "image.edit" && !images.length) throw Object.assign(new Error("Image edit requires at least one prepared reference image."), { code: "UPSTREAM_PROTOCOL", retryable: false });
+      if (intent === "image.edit" && !images.length && !options.resumeTask) throw Object.assign(new Error("Image edit requires at least one prepared reference image."), { code: "UPSTREAM_PROTOCOL", retryable: false });
+      const mapping = model?.protocolExecution?.operations?.[intent];
+      if (mapping) {
+        const configuredModel = { ...model, upstreamModel: upstreamModelId(model) };
+        const requestInput = { ...input, images };
+        const protocolKey = mappedImageProtocolKey(mapping);
+        const readTaskId = value => {
+          if (!mapping.response.taskId) return "";
+          const selected = selectMappedPath(value, mapping.response.taskId);
+          return ["string", "number"].includes(typeof selected) ? String(selected) : "";
+        };
+        const submitted = await submittedTask(provider, model, protocolKey, options, () => postJson(
+          fetch, joinProtocolUrl(providerBaseUrl(provider), mapping.path), provider,
+          buildMappedImageRequest(mapping, configuredModel, requestInput, params), options,
+        ), readTaskId);
+        const parseResult = value => {
+          const selected = selectMappedPath(value, mapping.response.result);
+          const normalized = uniqueMediaData(Array.isArray(selected) ? selected : selected ? [selected] : []);
+          if (normalized.length) return { data: normalized };
+          if (typeof selected === "string" && /^https?:\/\//i.test(selected)) return { data: [{ url: selected }] };
+          return { data: [] };
+        };
+        if (!mapping.response.taskId) {
+          const direct = parseResult(submitted);
+          if (!direct.data.length) throw Object.assign(new Error("映射响应没有返回图片结果。"), { retryable: false });
+          return direct;
+        }
+        const taskId = options.resumeTask?.taskId || readTaskId(submitted);
+        if (!taskId) throw Object.assign(new Error("映射响应没有任务 ID。"), { retryable: false, submissionState: "unknown" });
+        const response = mapping.response;
+        let completed;
+        for (let index = 0; index < maxPolls; index += 1) {
+          if (options.signal?.aborted) throw abortError(options.signal);
+          if (index) await wait(4_000, options.signal);
+          let result;
+          try {
+            result = await getJson(fetch, joinProtocolUrl(providerBaseUrl(provider),
+              response.poll.path.replace("{taskId}", encodeURIComponent(taskId))), provider, options);
+          } catch (error) {
+            if (options.signal?.aborted || error?.retryable === false) throw submittedTaskError(error);
+            continue;
+          }
+          const state = String(selectMappedPath(result, response.status) || "").toLowerCase();
+          if (response.failed.map(value => value.toLowerCase()).includes(state)) {
+            throw Object.assign(new Error("模型异步任务执行失败。"), {
+              code: "UPSTREAM_TASK_FAILED", retryable: false, submissionState: "submitted",
+            });
+          }
+          if (response.completed.map(value => value.toLowerCase()).includes(state)) { completed = result; break; }
+        }
+        if (!completed) throw submittedTaskError(Object.assign(new Error("读取模型异步任务状态超时。"), {
+          code: "UPSTREAM_TIMEOUT", retryable: false, submissionState: "submitted",
+        }));
+        const result = parseResult(completed);
+        if (!result.data.length) throw Object.assign(new Error("异步任务完成，但协议映射没有找到图片结果。"), { retryable: false });
+        return { ...result, task_id: taskId };
+      }
       const parameterModel = { ...model, providerProtocol: model?.providerProtocol || provider?.protocol || provider?.providerProtocol,
         providerHost: model?.providerHost || providerBaseUrl(provider) };
       const midjourney = isMidjourneyModel(parameterModel);
@@ -342,6 +463,12 @@ function createMediaProtocolAdapters({ wait = defaultWait, maxPolls = 150, execu
       // Imagine accepts up to four references, so a longer list is trimmed; blend
       // has a strict window and is validated against the original list.
       if (midjourney) assertMidjourneyReferences(midjourneyMode, images);
+      const legacyApimartParams = apimartImageParams(params);
+      // The transport-level image_size/aspect_ratio aliases describe Gemini
+      // generateContent. APIMart's task API accepts these as size+resolution,
+      // which are already mapped explicitly below.
+      delete legacyApimartParams.aspect_ratio;
+      delete legacyApimartParams.image_size;
       const submitted = await submittedTask(provider, model, "apimart", options, () => postJson(
         fetch,
         joinProtocolUrl(baseUrl, midjourney ? MIDJOURNEY_ENDPOINTS[midjourneyMode] : "/v1/images/generations"),
@@ -352,7 +479,7 @@ function createMediaProtocolAdapters({ wait = defaultWait, maxPolls = 150, execu
           n: Math.max(1, Math.min(4, Number(params.n || 1))),
           size: apib ? normalizeApimartSize(params.size, APIB_RATIOS, "auto") : normalizeApimartSize(params.size),
           resolution: normalizeApimartResolution(params.resolution || params.imageSize, params.size),
-          ...apimartImageParams(params),
+          ...legacyApimartParams,
           ...(apib ? { official_fallback: false } : {}),
           ...(images.length ? { image_urls: images } : {}),
         },
@@ -579,4 +706,5 @@ function createMediaProtocolAdapters({ wait = defaultWait, maxPolls = 150, execu
 module.exports = {
   collectMediaUrls,
   createMediaProtocolAdapters,
+  mappedImageProtocolKey,
 };

@@ -20,6 +20,7 @@
   // Older image APIs encode ratio and quality in a single pixel-size option.
   // Project that existing catalog into two groups without inventing API sizes.
   function presetProjection(size, resolution) {
+    if (size?.dataset.imageParameterMode) return null;
     if (!size || (resolution && !resolution.hidden && !resolution.disabled)) return null;
     if (!Array.from(size.options).some(option => /^\d+x\d+$/.test(option.value))) return null;
     const entries = Array.from(size.options).map(option => {
@@ -83,7 +84,7 @@
     section.hidden = !available;
     if (!available) return;
     const options = Array.from(select.options)
-      .filter(option => select.dataset.standardImageTiers !== "true" || ["1", "2", "4"].includes(option.value))
+      .filter(option => !option.hidden && (select.dataset.standardImageTiers !== "true" || ["1", "2", "4"].includes(option.value)))
       .map(option => ({ value: option.value, label: labelFor(option), disabled: option.disabled, reason: option.dataset.reason }));
     renderChoiceOptions(state, section, kind, options, select.value, value => {
       const option = Array.from(select.options).find(option => option.value === value);
@@ -170,6 +171,12 @@
     // 只是类名不同，避免和 API 生成节点的尺寸控件互相覆盖。
     const size = node.querySelector(".canvas-node-size") || node.querySelector(".canvas-comfy-aspect");
     const resolution = node.querySelector(".canvas-node-resolution");
+    const imageMode = size?.dataset.imageParameterMode;
+    const sizeTitle = ["fixed-size", "custom-size"].includes(imageMode) ? "选择尺寸" : "选择比例";
+    if (state.sizeSection.getAttribute("aria-label") !== sizeTitle) {
+      state.sizeSection.setAttribute("aria-label", sizeTitle);
+      state.sizeSection.querySelector(".flora-generator-parameter-label").textContent = sizeTitle;
+    }
     const presets = presetProjection(size, resolution);
     const sizeLabel = presets ? presets.sizes.find(option => option.value === presets.selectedSize)?.label || "尺寸" : size ? labelFor(size.selectedOptions[0]) || "尺寸" : "";
     const resolutionLabel = presets ? presets.selectedResolution ? `${presets.selectedResolution}K` : "" : resolution && !resolution.hidden && !resolution.disabled ? resolution.selectedOptions[0]?.textContent?.trim() : "";

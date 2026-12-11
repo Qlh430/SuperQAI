@@ -107,6 +107,28 @@ test('Agent upscale updates its existing canvas entry points without replacing u
   assert.deepEqual((await deployComponents({ ...f.args, names })).changed, [])
 })
 
+test('image parameters component also deploys the shared ComfyUI image-tool source resolver', async t => {
+  const { componentInputs, componentTargets } = await import('./component-deploy.mjs')
+  const f = fixture(t)
+  const names = ['canvas-image-parameters']
+  const sourceFiles = componentInputs(names)
+  for (const input of sourceFiles) f.write(f.source, input, fs.readFileSync(new URL(input, import.meta.url), 'utf8'))
+  const untouched = 'function unrelatedPendingCanvasChange() { return 27; }\n'
+  const bridge = fs.readFileSync(path.join(f.source, 'design-sources/script-before-save-bridge.js'), 'utf8')
+  const sourceFunction = /^function getCanvasCropWorkbenchSource[\s\S]*?(?=^\/\/ AI 抠图工作台)/m
+  const oldFunction = bridge.replace(sourceFunction, 'function getCanvasCropWorkbenchSource() { return null; }\n\n// AI 抠图工作台')
+  f.write(f.runtime, 'script.js', 'const host = { saveForNavigation: async function () {} };\n' + oldFunction + untouched)
+  for (const target of componentTargets(names).filter(file => file !== 'script.js')) f.write(f.runtime, target, 'old')
+
+  const result = await deployComponents({ ...f.args, names })
+  const installed = fs.readFileSync(path.join(f.runtime, 'script.js'), 'utf8')
+  assert.match(installed, /function getCanvasCropWorkbenchSource\(sourceNode, memberId = ""\)/)
+  assert.match(installed, /sourceNode\.classList\.contains\("canvas-node-comfy"\)/)
+  assert.ok(installed.endsWith(untouched))
+  assert.match(fs.readFileSync(path.join(result.backupDir, 'script.js'), 'utf8'), /function getCanvasCropWorkbenchSource\(\) \{ return null; \}/)
+  assert.deepEqual((await deployComponents({ ...f.args, names })).changed, [])
+})
+
 test('shared hardlink targets are rejected before any write', async t => {
   const f = fixture(t)
   const kept = path.join(f.root, 'kept.css')
@@ -118,7 +140,12 @@ test('shared hardlink targets are rejected before any write', async t => {
 test('desktop source deployment reports restart and preserves original files in the existing backup', async t => {
   const { componentTargets, componentInputs } = await import('./component-deploy.mjs')
   const f = fixture(t)
-  for (const input of componentInputs(['release-host-sync'])) f.write(f.source, input, 'new host source')
+  for (const input of componentInputs(['release-host-sync'])) {
+    const content = input.startsWith('design-sources/')
+      ? fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), input), 'utf8')
+      : 'new host source'
+    f.write(f.source, input, content)
+  }
   for (const file of componentTargets(['release-host-sync'])) {
     f.write(f.runtime, file, 'old host code')
   }

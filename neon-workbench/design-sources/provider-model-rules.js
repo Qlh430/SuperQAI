@@ -71,9 +71,9 @@ function inferModelConfiguration(model = {}, provider = {}) {
   if (!protocol || protocol === "auto") {
     if (type === "image") {
       if (apimartTransport && /midjourney|^mj(?:[-_]|$)/i.test(id)) protocol = "midjourney";
+      else if (apimartTransport && type === "image") protocol = "apimart";
       else if (host === "generativelanguage.googleapis.com" || siteProtocol === "gemini") protocol = "gemini";
       else if (["image-relay", "comfyui", "runninghub"].includes(siteProtocol)) protocol = siteProtocol;
-      else if (apimartTransport && /gemini|imagen/i.test(id)) protocol = "gemini";
       else if (apimartTransport) protocol = "openai-images";
       else protocol = "openai";
     } else if (type === "video") protocol = ["comfyui", "runninghub"].includes(siteProtocol) ? siteProtocol : "video-adapter";

@@ -4,10 +4,10 @@ import { componentTargets, stageOnlyComponents } from './component-deploy.mjs'
 
 // Reuse existing frontend groups; groups containing Node/backend code stay out.
 export const frontendGroups = [
-  'workbench-frontend', 'canvas-light-visual', 'canvas-text-scroll', 'canvas-fullscreen-original-preview', 'generator-empty-placeholder', 'h3-commerce-frontend', 'h3-commerce-inputs', 'image-visual-presets',
+  'workbench-frontend', 'canvas-light-visual', 'canvas-text-scroll', 'canvas-fullscreen-original-preview', 'canvas-image-parameters', 'generator-empty-placeholder', 'h3-commerce-frontend', 'h3-commerce-inputs', 'image-visual-presets',
   'visual-presets-ui', 'canvas-agent-ui', 'h3-commerce-agent-runtime',
   'audio-node-appearance', 'canvas-media-stability', 'canvas-asset-library', 'canvas-group-visual', 'canvas-image-history', 'canvas-file-import',
-  'canvas-final-adjustments', 'canvas-redraw-frontend', 'startup-gate', 'brand-display', 'canvas-agent-context', 'canvas-agent-wizard-frontend', 'canvas-interaction-final', 'skill-management-ui',
+  'canvas-final-adjustments', 'canvas-redraw-frontend', 'startup-gate', 'brand-display', 'canvas-agent-context', 'canvas-agent-wizard-frontend', 'canvas-interaction-final', 'canvas-image-interaction', 'skill-management-ui',
   ...['tool-crop', 'tool-outpaint', 'tool-angle', 'tool-upscale', 'node-image',
     'node-video', 'node-audio', 'node-text', 'node-note', 'node-script', 'node-upload'],
 ]

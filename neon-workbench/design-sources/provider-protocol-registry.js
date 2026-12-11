@@ -20,6 +20,92 @@ const PROTOCOL_ALIASES = Object.freeze({
   "apimart-midjourney": "midjourney",
   "audio.speech": "audio-speech",
 });
+const MODEL_EXECUTION_VERSION = 1;
+const MAPPING_SOURCE = /^(?:model\.id|input\.(?:prompt|images)|params\.[a-zA-Z_][a-zA-Z0-9_]*)$/;
+const MAPPING_PATH = /^[a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)*$/;
+const RESPONSE_PATH = /^\$(?:\.[A-Za-z_][A-Za-z0-9_-]*(?:\[(?:\*|0|[1-9]\d{0,3})\])?)*$/;
+const MAPPING_TYPES = new Set(["string", "string-array", "number", "integer", "boolean"]);
+
+function validateMappingPath(path, label) {
+  const value = String(path || "").trim();
+  if (!MAPPING_PATH.test(value) || value.split(".").some(part => ["__proto__", "prototype", "constructor"].includes(part))) {
+    throw Object.assign(new Error(`${label}不是安全的对象字段路径。`), { code: "invalid_protocol_mapping" });
+  }
+  return value;
+}
+
+function normalizeModelExecution(value, base) {
+  if (base?.id !== "apimart") throw Object.assign(new Error("当前声明式图片映射需继承 APIMART 图片协议。"), { code: "invalid_protocol_mapping", statusCode: 400 });
+  const execution = value || base?.execution;
+  if (execution === undefined) return undefined;
+  if (!execution || typeof execution !== "object" || Array.isArray(execution)
+      || execution.version !== MODEL_EXECUTION_VERSION || !execution.operations
+      || typeof execution.operations !== "object" || Array.isArray(execution.operations)) {
+    throw Object.assign(new Error("模型执行映射必须使用受支持的声明式 schema version 1。"), { code: "invalid_protocol_mapping" });
+  }
+  const supported = capabilitiesFor(base);
+  const operations = {};
+  for (const [intent, operation] of Object.entries(execution.operations)) {
+    if (!supported.includes(intent) || !operation || typeof operation !== "object") {
+      throw Object.assign(new Error(`执行映射包含不支持的能力：${intent}。`), { code: "invalid_protocol_mapping" });
+    }
+    const method = String(operation.method || "POST").toUpperCase();
+    const endpoint = String(operation.path || "");
+    if (method !== "POST" || !/^\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+$/.test(endpoint)) {
+      throw Object.assign(new Error(`${intent} 请求方法或相对路径无效。`), { code: "invalid_protocol_mapping" });
+    }
+    const request = Array.isArray(operation.request) ? operation.request.map(field => {
+      const from = String(field?.from || "");
+      if (!MAPPING_SOURCE.test(from) || from.split(".").some(part => ["__proto__", "prototype", "constructor"].includes(part))) {
+        throw Object.assign(new Error(`${intent} 包含不允许的请求来源字段。`), { code: "invalid_protocol_mapping" });
+      }
+      const target = validateMappingPath(field?.to, "请求目标");
+      const type = String(field?.type || "string");
+      if (!MAPPING_TYPES.has(type)) throw Object.assign(new Error(`${intent}.${target} 的映射类型无效。`), { code: "invalid_protocol_mapping" });
+      if (field.enum && (typeof field.enum !== "object" || Array.isArray(field.enum)
+        || Object.keys(field.enum).length > 64 || Object.values(field.enum).some(item => ["object", "function", "undefined"].includes(typeof item)))) {
+        throw Object.assign(new Error(`${intent}.${target} 的枚举映射无效。`), { code: "invalid_protocol_mapping" });
+      }
+      return { from, to: target, type, required: field.required === true,
+        ...(Object.hasOwn(field, "default") ? { default: field.default } : {}),
+        ...(field.enum ? { enum: { ...field.enum } } : {}) };
+    }) : [];
+    const targets = request.map(field => field.to);
+    if (targets.some((field, index) => targets.some((other, otherIndex) => index !== otherIndex
+      && (field === other || field.startsWith(`${other}.`))))) {
+      throw Object.assign(new Error(`${intent} 的请求映射目标重复或重叠。`), { code: "invalid_protocol_mapping" });
+    }
+    const response = operation.response || {};
+    if (!response.result) throw Object.assign(new Error(`${intent} 必须声明媒体结果解析路径。`), { code: "invalid_protocol_mapping" });
+    for (const selector of [response.taskId, response.status, response.result]) {
+      if (selector && !RESPONSE_PATH.test(selector)) throw Object.assign(new Error(`${intent} 响应解析包含不安全的 JSON 路径。`), { code: "invalid_protocol_mapping" });
+    }
+    let poll;
+    if (response.poll !== undefined) {
+      const pollPath = String(response.poll?.path || "");
+      if (response.poll?.method !== "GET" || !/^\/(?:[a-zA-Z0-9_-]+\/)*\{taskId\}(?:\/[a-zA-Z0-9_-]+)*$/.test(pollPath)) {
+        throw Object.assign(new Error(`${intent} 任务轮询必须是带 taskId 占位符的相对 GET 路径。`), { code: "invalid_protocol_mapping" });
+      }
+      poll = { method: "GET", path: pollPath };
+    }
+    if (Boolean(poll) !== Boolean(response.taskId)
+        || poll && (!response.status || !Array.isArray(response.completed) || !response.completed.length
+          || response.failed !== undefined && !Array.isArray(response.failed))) {
+      throw Object.assign(new Error(`${intent} 异步映射需要任务 ID、状态字段和完成状态。`), { code: "invalid_protocol_mapping" });
+    }
+    operations[intent] = {
+      method, path: endpoint, request,
+      response: {
+        ...(response.taskId ? { taskId: response.taskId } : {}),
+        ...(poll ? { poll } : {}),
+        ...(response.status ? { status: response.status, completed: [...new Set((response.completed || []).map(String))], failed: [...new Set((response.failed || []).map(String))] } : {}),
+        ...(response.result ? { result: response.result } : {}),
+      },
+    };
+  }
+  if (!Object.keys(operations).length) throw Object.assign(new Error("模型执行映射至少需要一个受支持能力。"), { code: "invalid_protocol_mapping" });
+  return { version: MODEL_EXECUTION_VERSION, operations };
+}
 
 // Platform protocols own the connection: Base URL, authentication and model
 // discovery. Model profiles own only the API request and response shape. The
@@ -101,7 +187,6 @@ const DEFINITIONS = Object.freeze({
     platformVisible: false,
     modelVisible: false,
     advanced: true,
-    legacyModelProfile: true,
     summary: "OpenAI Responses API 与流式事件。",
     categories: ["llm", "vision", "tools", "responses"],
     auth: { type: "bearer", header: "authorization", prefix: "Bearer " },
@@ -154,7 +239,6 @@ const DEFINITIONS = Object.freeze({
     label: "Google Gemini API",
     displayGroup: "Google",
     modelLabel: "generateContent",
-    requiresApimartHostForOpenAi: true,
     platformVisible: true,
     modelVisible: true,
     summary: "Gemini generateContent 与模型目录。",
@@ -171,14 +255,15 @@ const DEFINITIONS = Object.freeze({
   },
   apimart: {
     id: "apimart",
-    label: "内部异步图片运行时",
+    label: "APIMART 图片协议",
     displayGroup: "APIMart",
-    modelLabel: "内部异步图片运行时",
+    modelLabel: "APIMART 图片协议",
     platformVisible: false,
-    modelVisible: false,
+    modelVisible: true,
     legacyPlatformProfile: true,
-    legacyModelProfile: true,
-    summary: "保留旧配置读取和异步媒体路由，不在 API 设置中展示。",
+    advanced: true,
+    requiresApimartHostForOpenAi: true,
+    summary: "APIMART 异步图像请求、参考图和任务结果轮询。",
     categories: ["image"],
     auth: { type: "bearer", header: "authorization", prefix: "Bearer " },
     adapterId: "apimart",
@@ -335,7 +420,8 @@ function publicDefinition(definition, adapterMap, scope = "") {
     adapter: Boolean(definition.adapterId),
     compatiblePlatformProtocols: Object.entries(COMPATIBLE_MODEL_PROTOCOLS)
       .filter(([, modelProtocols]) => modelProtocols.includes(definition.id))
-      .map(([platformProtocol]) => platformProtocol),
+      .map(([platformProtocol]) => platformProtocol)
+      .concat(definition.id === "apimart" ? ["openai"] : []),
   };
 }
 
@@ -395,7 +481,7 @@ function createProtocolRegistry({ adapters = {}, getCustomProtocols = () => [] }
     if (!platformRuntime || !modelRuntime) return false;
     if ((COMPATIBLE_MODEL_PROTOCOLS[platformRuntime] || []).includes(modelRuntime)) return true;
     return platformRuntime === "openai"
-      && ["gemini", "midjourney"].includes(modelRuntime)
+      && ["gemini", "midjourney", "apimart"].includes(modelRuntime)
       && isApimartCompatibleProvider(provider);
   };
   const compatiblePlatformsFor = modelProtocol => {
@@ -403,7 +489,7 @@ function createProtocolRegistry({ adapters = {}, getCustomProtocols = () => [] }
     const platforms = Object.entries(COMPATIBLE_MODEL_PROTOCOLS)
       .filter(([, modelProtocols]) => modelProtocols.includes(modelRuntime))
       .map(([platformProtocol]) => platformProtocol);
-    if (["gemini", "midjourney"].includes(modelRuntime) && !platforms.includes("openai")) platforms.push("openai");
+    if (["gemini", "midjourney", "apimart"].includes(modelRuntime) && !platforms.includes("openai")) platforms.push("openai");
     return platforms.filter(platformProtocol => platformProtocol !== "apimart");
   };
   const assertCompatible = (platformProtocol, modelProtocol, provider = null) => {
@@ -445,6 +531,7 @@ function createProtocolRegistry({ adapters = {}, getCustomProtocols = () => [] }
     getEffectivePlatform: effectivePlatformDefinition,
     getBuiltin: protocolId => DEFINITIONS[normalizeProtocolId(protocolId)] || null,
     getCustom: custom,
+    normalizeModelExecution,
     runtimeId,
     platformProtocolId,
     normalizePlatformProtocol,
@@ -494,7 +581,7 @@ function createProtocolRegistry({ adapters = {}, getCustomProtocols = () => [] }
       const visible = scope === "platform" ? "platformVisible" : "modelVisible";
       const retained = new Set(includeRuntimeIds.map(id => runtimeId(id)));
       return Object.values(DEFINITIONS)
-        .filter(definition => definition.id !== "apimart" || includeInternal)
+        .filter(definition => definition.id !== "apimart" || scope === "model" && definition.modelVisible || includeInternal)
         .filter(definition => definition[visible] || retained.has(definition.id))
         .filter(definition => includeAdvanced || !definition.advanced || retained.has(definition.id))
         .map(definition => publicDefinition(definition, adapterMap, scope));

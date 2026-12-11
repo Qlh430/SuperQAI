@@ -34,6 +34,8 @@ const MINIMAX_H3_LOCAL_MODELS = Object.freeze([
 const UPSCALE_API_URL = "/api/upscale";
 const UPSCALE2_API_URL = "/api/upscale2";
 const KANDINSKY_SR_API_URL = "/api/kandinsky-sr";
+const KLEIN_RELIGHT_API_URL = "/api/klein-relight";
+const VIDEO_UPSCALE_API_URL = "/api/kandinsky-video-sr";
 const SHOE_SWAP_API_URL = "/api/shoe-swap";
 const OUTPAINT_API_URL = "/api/outpaint";
 const RUNNINGHUB_OUTPAINT_API_URL = "/api/runninghub-outpaint";
@@ -293,6 +295,8 @@ const DYNAMIC_MODEL_DISPLAY_NAMES = {};
 const IMAGE_MODEL_RESOLUTIONS = {};
 const IMAGE_MODEL_PLATFORMS = {};
 const IMAGE_MODEL_FAMILIES = {};
+const IMAGE_MODEL_PROTOCOLS = {};
+const IMAGE_MODEL_PROTOCOL_RUNTIMES = {};
 const DYNAMIC_IMAGE_MODEL_PRICES = {};
 const IMAGE_PLATFORM_LABELS = {
   openai: "OpenAI image",
@@ -2620,12 +2624,29 @@ outpaint2Form?.addEventListener("submit", async (event) => {
   }
 });
 
-async function waitForUpscaleTask(taskId, setProgress = setUpscaleProgress, { signal = null } = {}) {
+async function waitForUpscaleTask(taskId, setProgress = setUpscaleProgress, { signal = null, outpaint = false, taskLabel = "高清放大" } = {}) {
   while (true) {
     if (signal?.aborted) throw new DOMException("任务已取消。", "AbortError");
-    const response = await fetch(`${UPSCALE_STATUS_API_URL}?id=${encodeURIComponent(taskId)}`, { signal });
+    const response = await fetch(`${UPSCALE_STATUS_API_URL}?id=${encodeURIComponent(taskId)}`, { signal }).catch(error => {
+      if (!outpaint || error.name === "AbortError") throw error;
+      throw new Error("查询扩图任务状态时连接中断，请再次执行以继续查询原任务。");
+    });
     const task = await response.json().catch(() => ({}));
-    if (!response.ok || task.error) throw new Error(task.error || task.message || `${response.status} ${response.statusText}`);
+    if (["溶图", "视频放大"].includes(taskLabel) && ["failed", "unknown"].includes(task.status)) {
+      throw Object.assign(new Error(task.message || task.error || `${taskLabel}任务状态异常。`), {
+        retrySafe: task.retry_safe === true,
+        promptId: task.prompt_id || "",
+        preflightPromptId: task.preflight_prompt_id || "",
+      });
+    }
+    if (outpaint && task.status === "failed") {
+      throw Object.assign(new Error(task.error || task.message || "扩图任务失败。"), { retrySafe: task.retry_safe === true });
+    }
+    if (!response.ok || task.error) {
+      throw Object.assign(new Error(task.error || task.message || `${response.status} ${response.statusText}`), {
+        status: response.status,
+      });
+    }
 
     setProgress(Number(task.progress || 0), task.message);
     if (task.status === "success") return task;
@@ -2829,7 +2850,7 @@ function initializeImageModelPicker() {
 }
 
 function enhanceCanvasImageModelSelect(select) {
-  if (!select) return null;
+  if (!select || select.classList.contains("canvas-comfy-mode")) return null;
   const textModel = select.classList.contains("canvas-llm-model");
   const catalog = textModel
     ? Array.from(select.options).filter(option => !option.disabled).map(option =>
@@ -2917,6 +2938,14 @@ async function loadImageModels(options = {}) {
     Object.keys(IMAGE_MODEL_FAMILIES).forEach((key) => delete IMAGE_MODEL_FAMILIES[key]);
     Object.entries(data.families || {}).forEach(([model, family]) => {
       IMAGE_MODEL_FAMILIES[model] = normalizeImageModelFamily(family, model);
+    });
+    Object.keys(IMAGE_MODEL_PROTOCOLS).forEach(key => delete IMAGE_MODEL_PROTOCOLS[key]);
+    Object.entries(data.modelProtocols || {}).forEach(([model, protocol]) => {
+      IMAGE_MODEL_PROTOCOLS[model] = String(protocol || "").trim().toLowerCase();
+    });
+    Object.keys(IMAGE_MODEL_PROTOCOL_RUNTIMES).forEach(key => delete IMAGE_MODEL_PROTOCOL_RUNTIMES[key]);
+    Object.entries(data.modelProtocolRuntimes || {}).forEach(([model, protocol]) => {
+      IMAGE_MODEL_PROTOCOL_RUNTIMES[model] = String(protocol || "").trim().toLowerCase();
     });
     Object.keys(DYNAMIC_IMAGE_MODEL_PRICES).forEach((key) => delete DYNAMIC_IMAGE_MODEL_PRICES[key]);
     Object.assign(DYNAMIC_IMAGE_MODEL_PRICES, data.prices || {});
@@ -5322,7 +5351,7 @@ function ensureCanvasMarkup() {
         <button type="button" data-connect-node="video-generator" data-node-type="video" data-connect-probe-class="canvas-node-video-api" data-connect-probe-output='{"type":"video-generator","name":"\u89c6\u9891\u751f\u6210"}'><span class="canvas-menu-icon"><i data-lucide="play-square"></i></span><span>连接到视频生成</span></button>
         <button type="button" data-connect-node="loop" data-connect-probe-class="canvas-node-loop"><span class="canvas-menu-icon"><i data-lucide="repeat-2"></i></span><span>\u8fde\u63a5\u5230\u5faa\u73af</span></button>
         <button type="button" data-connect-node="audio-generator" data-connect-probe-class="canvas-node-audio-generator"><span class="canvas-menu-icon"><i data-lucide="audio-lines"></i></span><span>连接到音频生成</span></button>
-        <button type="button" data-connect-node="text" data-connect-probe-class="canvas-node-text"><span class="canvas-menu-icon"><i data-lucide="type"></i></span><span>\u8fde\u63a5\u5230\u63d0\u793a\u8bcd</span></button>
+        <button type="button" data-connect-node="text" data-connect-probe-class="canvas-node-text" data-connect-probe-output='{"type":"text","text":""}'><span class="canvas-menu-icon"><i data-lucide="type"></i></span><span>\u8fde\u63a5\u5230\u63d0\u793a\u8bcd</span></button>
         <button type="button" data-connect-node="llm" data-connect-probe-class="canvas-node-llm" data-connect-probe-output='{"type":"llm","text":""}'><span class="canvas-menu-icon"><i data-lucide="scan-text"></i></span><span>连接到文字生成</span></button>
       </div>
       <div class="canvas-node-menu canvas-image-menu" id="canvasImageMenu" hidden>
@@ -6307,18 +6336,86 @@ function insertCanvasGenerationEngineSwitch(node) {
 function captureCanvasGenerationState(node) {
   const field = node.querySelector(".canvas-node-prompt, .canvas-api-video-prompt-input, .canvas-h3-prompt");
   return {
-    prompt: String(field?.value ?? node.dataset.canvasGenerationPrompt ?? ""),
+    prompt: String(field?.value ?? node.dataset.comfyPrompt ?? node.dataset.canvasGenerationPrompt ?? ""),
     imageSrc: String(node.dataset.imageSrc || ""),
     name: String(node.dataset.imageName || ""),
   };
 }
 
+const CANVAS_IMAGE_ENGINE_SETTINGS = {
+  api: ["canvasModel", "canvasPlatform", "modelSelection", "canvasSize", "canvasResolution", "canvasModelParameters",
+    "canvasMidjourneyVersion", "canvasMidjourneyMode", "canvasMidjourneySpeed", "canvasMidjourneyQuality",
+    "canvasMidjourneyStyle", "canvasMidjourneyStylize"],
+  comfyui: ["comfyMode", "comfyAspectRatio", "comfyTier", "comfyMegapixels", "comfyResolution",
+    "comfyOutpaintLeft", "comfyOutpaintTop", "comfyOutpaintRight", "comfyOutpaintBottom",
+    "comfyQwenHorizontal", "comfyQwenVertical", "comfyQwenZoom"],
+};
+
+function readCanvasImageEngineSettings(node) {
+  try { return JSON.parse(node.dataset.imageEngineSettings || "{}") || {}; }
+  catch { return {}; }
+}
+
+function matchCanvasImageAspect(left, right) {
+  const a = String(left || "").match(/(\d+)\s*[:x]\s*(\d+)/i);
+  const b = String(right || "").match(/(\d+)\s*[:x]\s*(\d+)/i);
+  return Boolean(a && b && Number(a[1]) * Number(b[2]) === Number(b[1]) * Number(a[2]));
+}
+
+function captureCanvasImageEngineOptions(node, engine) {
+  return Object.fromEntries(CANVAS_IMAGE_ENGINE_SETTINGS[engine].filter(key => node.dataset[key] !== undefined)
+    .map(key => [key, node.dataset[key]]));
+}
+
+function prepareCanvasImageEngineSettings(node, from, to) {
+  const settings = readCanvasImageEngineSettings(node);
+  const previous = settings[from] || {};
+  const source = captureCanvasImageEngineOptions(node, from);
+  settings[from] = source;
+  const target = settings[to] || {};
+  for (const key of CANVAS_IMAGE_ENGINE_SETTINGS[to]) {
+    if (typeof target[key] === "string") node.dataset[key] = target[key];
+  }
+  if (to === "comfyui") {
+    const aspects = window.CanvasComfyNodeRenderer?.COMFY_ASPECT_RATIOS || [];
+    const aspect = aspects.find(option => matchCanvasImageAspect(option.value, source.canvasSize));
+    if (aspect && (!target.comfyAspectRatio || source.canvasSize !== previous.canvasSize)) {
+      node.dataset.comfyAspectRatio = aspect.value;
+    }
+    if (/^[124]$/.test(source.canvasResolution) && (!target.comfyTier || source.canvasResolution !== previous.canvasResolution)) {
+      node.dataset.comfyTier = source.canvasResolution;
+    }
+  } else {
+    const preferredModel = node.dataset.canvasModel;
+    const model = window.ImageModelPicker?.resolveModelId?.(imageModelCatalog, preferredModel) || preferredModel;
+    const models = getCanvasImageModels();
+    if (model && models.length && !models.some(option => option.value === model)) {
+      delete node.dataset.canvasModel;
+      delete node.dataset.canvasPlatform;
+      delete node.dataset.canvasModelParameters;
+      node.dataset.modelSelection = "auto";
+    } else if (model) node.dataset.canvasModel = model;
+    const targetModel = node.dataset.canvasModel || models[0]?.value || imageModelInput.value;
+    const transferAspect = !target.canvasSize || source.comfyAspectRatio !== previous.comfyAspectRatio;
+    const transferResolution = !target.canvasResolution || source.comfyTier !== previous.comfyTier;
+    const aspect = transferAspect ? source.comfyAspectRatio : target.canvasSize;
+    const sizes = getImageSizePresets(targetModel).filter(option => matchCanvasImageAspect(option.value, aspect));
+    const resolution = transferResolution && getAllowedImageResolutionLevels(targetModel).includes(source.comfyTier)
+      ? source.comfyTier : target.canvasResolution;
+    const size = sizes.find(option => String(option.level) === resolution)
+      || sizes.find(option => option.value === target.canvasSize) || sizes[0];
+    if ((transferAspect || transferResolution) && size) {
+      node.dataset.canvasSize = size.value;
+      if (resolution) node.dataset.canvasResolution = resolution;
+    }
+  }
+  node.dataset.imageEngineSettings = JSON.stringify(settings);
+}
+
 function applyCanvasGenerationImplementation(node, implementation, carried = {}) {
   const family = getCanvasGenerationFamily(node);
   const engine = implementation === "comfy" || implementation === "minimax-h3" ? "comfyui" : "api";
-  // Keep the prompt with the card itself while the other engine is mounted.
-  // ComfyUI image workflows do not expose a text prompt, but switching back to
-  // the API card should still restore what the user had already written.
+  // ComfyUI's composer reads the same prompt through its own textarea.
   node.dataset.canvasGenerationPrompt = String(carried.prompt || "");
   node.classList.remove(
     "canvas-node-generator",
@@ -6350,7 +6447,16 @@ function applyCanvasGenerationImplementation(node, implementation, carried = {})
     renderCanvasMinimaxH3Node(node, { prompt: carried.prompt || "" });
   }
   applyCanvasNodeSize(node);
-  placeCanvasNode(node);
+  placeCanvasNode(node, { historyItem: carried.history });
+  if (carried.presets) window.FloraVisualPresets?.hydrate?.(node, carried.presets);
+  window.FloraGeneratorComposer?.sync?.(node);
+  if (family === "image" && node.dataset.imageEngineSettings) {
+    const settings = readCanvasImageEngineSettings(node);
+    // Keep the last mounted controls so a fallback on an unsupported setting
+    // is not treated as a new user choice on the next switch.
+    settings[engine] = captureCanvasImageEngineOptions(node, engine);
+    node.dataset.imageEngineSettings = JSON.stringify(settings);
+  }
   syncCanvasNodeModel(node);
   refreshCanvasConnectedNodes(node.dataset.id);
   scheduleCanvasConnectionRender();
@@ -6363,12 +6469,38 @@ function switchCanvasGenerationEngine(node, engine) {
   const family = getCanvasGenerationFamily(node);
   const implementation = family ? CANVAS_GENERATION_FAMILIES[family][engine] : "";
   if (!implementation || getCanvasGenerationEngine(node) === engine) return node;
-  if (family === "image" && readCanvasPromptMentions(node).length) {
-    setCanvasNodeStatus(node, "请先移除提示词中的 @ 素材标签，再切换生成引擎。");
+  const carried = captureCanvasGenerationState(node);
+  if (family !== "image") return applyCanvasGenerationImplementation(node, implementation, carried);
+  if (node.dataset.photoFidelity) {
+    blockNaturalPhotoEngine(node);
     return node;
   }
-  const carried = captureCanvasGenerationState(node);
-  return applyCanvasGenerationImplementation(node, implementation, carried);
+  if (node.dataset.imageDependencyState === "running") {
+    setCanvasNodeStatus(node, "当前图片任务执行中，完成后可切换引擎。");
+    return node;
+  }
+  const classes = node.className;
+  const data = { ...node.dataset };
+  const children = [...node.childNodes];
+  carried.history = serializeCanvasNode(node);
+  carried.presets = carried.history.visualPresets;
+  try {
+    prepareCanvasImageEngineSettings(node, getCanvasGenerationEngine(node), engine);
+    window.FloraGeneratorComposer?.resetForEngineSwitch?.(node);
+    // Renderer defaults may inspect the current controls. Only the target
+    // engine's stored choices can seed its controls during a switch.
+    node.replaceChildren();
+    return applyCanvasGenerationImplementation(node, implementation, carried);
+  } catch (error) {
+    node.className = classes;
+    for (const key of Object.keys(node.dataset)) if (!Object.hasOwn(data, key)) delete node.dataset[key];
+    Object.assign(node.dataset, data);
+    node.replaceChildren(...children);
+    window.CanvasFloraNodeShell?.mount?.(node);
+    syncCanvasNodeModel(node);
+    setCanvasNodeStatus(node, `无法切换生成引擎：${error.message}`);
+    return node;
+  }
 }
 
 function addCanvasImageGeneratorNode(point, options = {}) {
@@ -10266,9 +10398,10 @@ function getCanvasCropWorkbenchSource(sourceNode, memberId = "") {
       height: intrinsic?.height || 0,
     };
   }
-  if (!sourceNode.classList.contains("canvas-node-image")) return null;
+  if (!sourceNode.classList.contains("canvas-node-image") && !sourceNode.classList.contains("canvas-node-comfy")) return null;
   const output = getCanvasNodeOutput(sourceNode);
-  const savedUrl = output?.originalUrl || output?.url || sourceNode.dataset.originalSrc || sourceNode.dataset.resultSrc || sourceNode.dataset.imageSrc || "";
+  const savedUrl = output?.originalUrl || sourceNode.dataset.resultDownloadUrl || output?.url
+    || sourceNode.dataset.originalSrc || sourceNode.dataset.resultSrc || sourceNode.dataset.imageSrc || "";
   if (!savedUrl) return null;
   const image = sourceNode.querySelector(".canvas-image-upload img, img");
   const intrinsic = getCanvasImageIntrinsicDimensions(image);
@@ -10277,6 +10410,7 @@ function getCanvasCropWorkbenchSource(sourceNode, memberId = "") {
     name: output?.name || sourceNode.dataset.imageName || "图片",
     src: savedUrl,
     savedUrl,
+    assetId: output?.assetId || sourceNode.dataset.assetId || sourceNode.dataset.libraryAssetId || "",
     width: intrinsic?.width || 0,
     height: intrinsic?.height || 0,
   };
@@ -11165,6 +11299,7 @@ function findCanvasGridImageBlockPoint(sourceNode, estimatedWidth = 320, estimat
 }
 
 function renderCanvasComfyNode(node, { mode = "", resolution = "", padding = null, qwenAngle = null, aspectRatio = "", megapixels = "", tier = "" } = {}) {
+  node.dataset.canvasEngine = "comfyui";
   const plugin = window.AiOsCanvasNodePlugins?.get?.("comfy");
   if (plugin?.render) {
     plugin.render(node, { mode, resolution, padding, qwenAngle, aspectRatio, megapixels, tier }, getCanvasNodePluginContext());
@@ -12019,7 +12154,12 @@ async function submitCanvasInlineCrop() {
     "21:9": 21 / 9, "16:9": 16 / 9, "4:3": 4 / 3,
     "1:1": 1, "3:4": 3 / 4, "9:16": 9 / 16,
   });
-  const maxLongEdge = 5120;
+  const rgbaBudget = 512 * 1024 * 1024;
+  function fitsRasterBudget(geometry) {
+    const outputBytes = 4 * geometry.outputWidth * geometry.outputHeight;
+    const sourceBytes = 4 * geometry.sourceWidth * geometry.sourceHeight;
+    return outputBytes <= rgbaBudget / 2 && sourceBytes + outputBytes <= rgbaBudget;
+  }
   const pixels = (value) => Math.ceil(value - 1e-9);
   const clamp = (value, min, max) => Math.min(Math.max(value, min), Math.max(min, max));
   const ratioValue = (state) => state.ratio === "source"
@@ -12119,11 +12259,11 @@ async function submitCanvasInlineCrop() {
       const delta = horizontal && vertical ? (widthDelta + heightDelta / ratio) / (1 + 1 / (ratio * ratio))
         : horizontal ? widthDelta : heightDelta * ratio;
       const minimum = Math.max(minWidth, minHeight * ratio);
-      width = clamp(width + delta, minimum, Math.min(maxLongEdge, maxLongEdge * ratio));
+      width = Math.max(minimum, width + delta);
       height = width / ratio;
     } else {
-      if (horizontal) width = clamp(width + horizontal * dx, minWidth, maxLongEdge);
-      if (vertical) height = clamp(height + vertical * dy, minHeight, maxLongEdge);
+      if (horizontal) width = Math.max(minWidth, width + horizontal * dx);
+      if (vertical) height = Math.max(minHeight, height + vertical * dy);
     }
 
     const frameX = horizontal < 0 ? right - width : horizontal > 0 ? state.frameX : centerX - width / 2;
@@ -12160,7 +12300,7 @@ async function submitCanvasInlineCrop() {
     hasExtension: (geometry) => Object.values(geometry.padding).some(Boolean) || geometry.rotation % 90 !== 0,
     unlockAspectRatio: (state) => ({ ...state, ratio: null }),
     resetGeometry: (state) => createInitialGeometry(state.sourceWidth, state.sourceHeight),
-    snapshot, ratios, maxLongEdge,
+    snapshot, ratios, fitsRasterBudget,
   });
 
   if (root) root.CanvasOutpaintGeometry = api;
@@ -12227,8 +12367,7 @@ function updateCanvasInlineOutpaintSubmit(state) {
   const host = getCanvasInlineOutpaint();
   if (!host || !state?.geometry) return;
   const geometry = window.CanvasOutpaintGeometry.snapshot(state.geometry);
-  const limit = window.CanvasOutpaintGeometry.maxLongEdge;
-  const overLimit = Math.max(geometry.outputWidth, geometry.outputHeight) > limit;
+  const overLimit = !window.CanvasOutpaintGeometry.fitsRasterBudget(geometry);
   const noExtension = !window.CanvasOutpaintGeometry.hasExtension(geometry);
   const size = host.querySelector("[data-inline-outpaint-size]");
   const warning = host.querySelector("[data-inline-outpaint-warning]");
@@ -12237,13 +12376,13 @@ function updateCanvasInlineOutpaintSubmit(state) {
   if (warning) {
     warning.hidden = !overLimit && !noExtension && !state.error;
     warning.textContent = state.error || (overLimit
-      ? `超过工作流 ${limit}px 长边上限，请缩小画幅`
+      ? "原图和目标画布超过扩图像素内存预算，请缩小画幅"
       : noExtension ? "当前没有扩图区域" : "");
   }
   if (submit) {
     submit.disabled = overLimit || noExtension || state.submitting;
     submit.title = overLimit
-      ? `当前画幅 ${geometry.outputWidth} × ${geometry.outputHeight}px，工作流上限为 ${limit}px`
+      ? "原图和目标画布超过扩图像素内存预算"
       : noExtension ? "扩展画幅后再执行" : "";
   }
 }
@@ -12402,13 +12541,13 @@ function startCanvasInlineOutpaintDrag(event, node) {
   target.addEventListener("lostpointercapture", stop);
 }
 
-async function openCanvasInlineOutpaint(node) {
+async function openCanvasInlineOutpaint(node, draft) {
   if (!node?.classList?.contains("canvas-node")) return false;
   if (!window.CanvasOutpaintGeometry) {
     setCanvasNodeStatus(node, "扩图构图组件暂不可用，请刷新后重试。");
     return false;
   }
-  const source = resolveCanvasImageToolSource(node, { preferOriginal: true });
+  const source = resolveCanvasImageToolSource(node, { requireOriginal: true });
   if (!source) {
     setCanvasNodeStatus(node, "请先让节点上有一张图片再使用这个工具。");
     return false;
@@ -12478,9 +12617,14 @@ async function openCanvasInlineOutpaint(node) {
     const previewSrc = originalWidth && originalHeight && originalImage?.naturalWidth ? originalImage.currentSrc : source.url;
     const image = await loadImageElement(previewSrc || source.url);
     if (canvasImageToolInteraction !== interaction || canvasInlineOutpaintState !== state || !node.isConnected) return false;
-    state.geometry = window.CanvasOutpaintGeometry.createInitialGeometry(
+    state.geometry = draft?.source.url === source.url ? draft.geometry : window.CanvasOutpaintGeometry.createInitialGeometry(
       originalWidth || image.naturalWidth, originalHeight || image.naturalHeight,
     );
+    if (draft?.source.url === source.url) {
+      state.error = draft.error;
+      state.retry = draft.retry;
+      dialog.querySelector("[data-inline-outpaint-prompt]").value = draft.prompt;
+    }
     image.alt = source.name || "原图";
     image.draggable = false;
     dialog.querySelector("[data-inline-outpaint-image]").replaceChildren(image);
@@ -12588,7 +12732,7 @@ async function submitCanvasInlineOutpaint() {
     mask: "rgba-alpha",
     workflowVersion: "qwen2.1-turbo-outpaint-v1",
   });
-  if (Math.max(geometry.outputWidth, geometry.outputHeight) > window.CanvasOutpaintGeometry.maxLongEdge
+  if (!window.CanvasOutpaintGeometry.fitsRasterBudget(geometry)
     || !window.CanvasOutpaintGeometry.hasExtension(geometry)) {
     updateCanvasInlineOutpaintSubmit(state);
     return false;
@@ -12597,10 +12741,26 @@ async function submitCanvasInlineOutpaint() {
   state.error = "";
   updateCanvasInlineOutpaintSubmit(state);
   try {
-    await requireCanvasQwenOutpaintBackend();
+    const backend = await requireCanvasQwenOutpaintBackend();
     if (canvasInlineOutpaintState !== state) return false;
+    const previous = state.retry;
+    if (previous && !previous.taskId && !previous.requestId) {
+      throw new Error("旧版扩图接口无法核对上一条任务，请先检查 ComfyUI 队列，然后关闭扩图面板重新开始。");
+    }
+    if (previous && previous.snapshot !== JSON.stringify({ geometry, prompt })) {
+      throw new Error("上一条扩图任务尚需核对，请恢复原构图和提示词后再次执行。");
+    }
     closeCanvasInlineOutpaint();
-    return await runCanvasImageTool(node, "outpaint", { geometry, prompt, expectedSource: state.source.url });
+    const result = await runCanvasImageTool(node, "outpaint", {
+      geometry, prompt, expectedSource: state.source.url, structured: true, backend, previous,
+    });
+    if (!result.ok && result.state !== "cancelled" && node.isConnected && canvasState.activeNode === node) {
+      state.error = result.error;
+      state.prompt = prompt;
+      state.retry = result.outpaint_retry;
+      await openCanvasInlineOutpaint(node, state);
+    }
+    return result.ok;
   } catch (error) {
     state.error = error.message;
     return false;
@@ -12611,11 +12771,15 @@ async function submitCanvasInlineOutpaint() {
 }
 
 async function requireCanvasQwenOutpaintBackend() {
-  const response = await fetch(OUTPAINT_API_URL, { cache: "no-store" });
+  const response = await fetch(OUTPAINT_API_URL, { cache: "no-store" }).catch(() => {
+    throw new Error("连接 BenDo 扩图服务失败，请检查网络后重试。");
+  });
   const details = await response.json().catch(() => ({}));
+  if (response.status === 401) throw new Error("登录已失效，请重新登录后重试扩图。");
   if (!response.ok || details.workflow_version !== "qwen2.1-turbo-outpaint-v1") {
     throw new Error("当前开发宿主尚未加载 Qwen2.1 Turbo 扩图，请同步并正常重启宿主后重试。");
   }
+  return details;
 }
 
 function updateCanvasComfyOutpaintPreview(node) {
@@ -14336,12 +14500,12 @@ function scheduleCanvasNodePositionPaint() {
   });
 }
 
-function getCanvasPortPoint(node, kind) {
+function getCanvasPortPoint(node, kind, direction = "") {
   if (!node) return null;
   const port = Array.from(node.querySelectorAll("[data-canvas-port]")).find((item) => item.dataset.canvasPort === kind)
     || Array.from(node.querySelectorAll(".canvas-port")).find((item) => item.classList.contains(`canvas-port-${kind}`))
     || (kind === "prompt" ? node.querySelector(".canvas-port-input") : null);
-  if (!port) return null;
+  if (!port || direction && !port.classList.contains(`canvas-port-${direction}`)) return null;
   const viewport = document.querySelector("#infiniteCanvas");
   const portRect = port.getBoundingClientRect?.();
   const viewportRect = viewport?.getBoundingClientRect?.();
@@ -14488,6 +14652,17 @@ function resolveCanvasConnectionDropPort(node, target, kind, fallback) {
   return CanvasConnectionRules.resolveDropPort(node, target, kind, fallback);
 }
 
+function getCanvasWireOutput(node, port = "output") {
+  const output = getCanvasNodeOutput(node, port);
+  if (output || !node || port !== "output") return output;
+  const kind = getCanvasNodeKind(node);
+  if (kind === "text") return { type: "text", text: "" };
+  if (kind === "image" && node.dataset.uploadOnly === "true") return { type: "image", url: "" };
+  if (kind === "video" || kind === "audio") return { type: kind, url: "" };
+  if (kind === "loop") return { type: "loop", images: [] };
+  return null;
+}
+
 function findCanvasConnectionSnap(clientX, clientY, { sourceNode, fromPort = "output", targetNode }) {
   const reverse = Boolean(targetNode);
   const snap = window.FloraConnectionInteraction?.nearest(clientX, clientY, {
@@ -14497,12 +14672,7 @@ function findCanvasConnectionSnap(clientX, clientY, { sourceNode, fromPort = "ou
       const source = reverse ? node : sourceNode;
       const target = reverse ? targetNode : node;
       const handle = reverse ? port.dataset.canvasPort : fromPort;
-      let output = getCanvasNodeOutput(source, handle);
-      if (!output && source?.dataset.uploadOnly === "true") output = { type: "image", url: "" };
-      if (!output && target?.classList.contains("canvas-node-minimax-h3")) {
-        if (source?.classList.contains("canvas-node-video")) output = { type: "video", url: "" };
-        else if (source?.classList.contains("canvas-node-audio")) output = { type: "audio", url: "" };
-      }
+      const output = getCanvasWireOutput(source, handle);
       return Boolean(output && getCanvasConnectionCompatibility(source, target, output, { sourcePort: handle }).ok);
     },
   }) || null;
@@ -14571,11 +14741,8 @@ function startCanvasInputConnectionDrag(targetNode, startEvent, toPort = "input"
 }
 
 function startCanvasConnectionDrag(sourceNode, startEvent, fromPort = "output") {
-  const isEmptyMaterialNode = sourceNode?.dataset.uploadOnly === "true"
-    || sourceNode?.classList.contains("canvas-node-video")
-    || sourceNode?.classList.contains("canvas-node-audio");
-  if (!getCanvasNodeOutput(sourceNode, fromPort) && !isEmptyMaterialNode) {
-    setCanvasStatus("这个节点还没有可连接的内容。");
+  if (!getCanvasWireOutput(sourceNode, fromPort)) {
+    setCanvasStatus("这个节点没有可用的输出端口。");
     return;
   }
   canvasState.pendingConnection = { fromId: sourceNode.dataset.id, fromPort };
@@ -14586,7 +14753,7 @@ function startCanvasConnectionDrag(sourceNode, startEvent, fromPort = "output") 
   };
   document.querySelectorAll(".canvas-node.is-connecting").forEach((item) => item.classList.remove("is-connecting"));
   sourceNode.classList.add("is-connecting");
-  setCanvasStatus("拖到目标图片节点的左侧圆点，或直接松在目标节点上。");
+  setCanvasStatus("拖到兼容节点的输入端口，或直接松在目标节点上。");
   scheduleCanvasConnectionRender({ trailing: false });
 
   const move = (event) => {
@@ -14729,16 +14896,6 @@ function getCanvasConnectProbeOutput(button) {
   }
 }
 
-function isCanvasEmptyUploadAllowedForTarget(targetNode) {
-  return Boolean(targetNode && (
-    targetNode.classList.contains("canvas-node-image")
-    || targetNode.classList.contains("canvas-node-llm")
-    || targetNode.classList.contains("canvas-node-text")
-    || targetNode.classList.contains("canvas-node-comfy")
-    || targetNode.classList.contains("canvas-node-loop")
-  ));
-}
-
 function isCanvasConnectChoiceCompatible(button, pending) {
   if (!button || !pending || button.hidden) return false;
   const probe = getCanvasConnectProbeNode(button);
@@ -14747,13 +14904,10 @@ function isCanvasConnectChoiceCompatible(button, pending) {
     const targetNode = getCanvasNode(pending.toId);
     const output = getCanvasConnectProbeOutput(button);
     if (!targetNode || !output) return false;
-    if (probe.dataset.uploadOnly === "true" && !isCanvasEmptyUploadAllowedForTarget(targetNode)) return false;
     return getCanvasConnectionCompatibility(probe, targetNode, output, { sourcePort: "output" }).ok;
   }
   const sourceNode = getCanvasNode(pending.fromId);
-  const output = getCanvasNodeOutput(sourceNode, pending.fromPort || "output") || (sourceNode?.classList.contains("canvas-node-loop")
-    ? { type: "loop", name: "循环节点", images: [] }
-    : null);
+  const output = getCanvasWireOutput(sourceNode, pending.fromPort || "output");
   return Boolean(sourceNode && output && getCanvasConnectionCompatibility(sourceNode, probe, output, {
     sourcePort: pending.fromPort || "output",
   }).ok);
@@ -14931,9 +15085,11 @@ function getCanvasImageProtocolParams(node, model, presetNegative = "") {
   if (isGptImage2LikeModel(model)) protocolParams.quality = getCanvasImageQuality(node);
   if (automatic) return protocolParams;
   const params = { ...protocolParams, ...readCanvasModelParameters(node) };
-  if (usesCanvasImageResolutionTiers(node, model)) {
+  const profile = getCanvasImageCatalogModel(model).imageParameters;
+  if (usesCanvasImageResolutionTiers(node, model) || profile) {
     delete params.size;
-    params.resolution = protocolParams.resolution;
+    if (profile && profile.mode !== "ratio-resolution") delete params.resolution;
+    else params.resolution = protocolParams.resolution;
   }
   if (!presetNegative) return params;
   const fields = window.AiOsModelParameters?.canvasFieldsForModel?.(canvasModelParameterDescriptor(model)) || [];
@@ -15123,7 +15279,7 @@ function refreshCanvasImageModelSelects() {
     }
     const resolution = node?.querySelector(".canvas-node-resolution");
     if (resolution) {
-      fillCanvasNodeResolutionSelect(resolution, node.dataset.canvasResolution || resolution.value, select.value, size?.value || node?.dataset.canvasSize);
+      fillCanvasNodeResolutionSelect(resolution, node.dataset.canvasResolution || resolution.value, select.value, size?.value || node?.dataset.canvasSize, size?.dataset.originalSize);
       node.dataset.canvasResolution = resolution.value;
     }
     if (node) {
@@ -15137,8 +15293,13 @@ function refreshCanvasImageModelSelects() {
 }
 
 function fillCanvasNodeSizeSelect(select, preferred, model = imageModelInput.value, preferredResolution = "") {
+  const profile = getCanvasImageCatalogModel(model).imageParameters;
+  if (profile) select.dataset.imageParameterMode = profile.mode;
+  else delete select.dataset.imageParameterMode;
+  select.dataset.originalSize = String(preferred || "");
   const sizes = getImageSizePresets(model);
-  const customSize = normalizeOpenAIImageCustomSize(preferred, model);
+  const customSize = profile && profile.mode !== "custom-size"
+    ? "" : normalizeOpenAIImageCustomSize(preferred, model);
   const normalizedSize = normalizeImageSizeChoiceForModel(preferred, model);
   const activeResolution = String(preferredResolution
     || select.closest(".canvas-node")?.querySelector(".canvas-node-resolution")?.value
@@ -15166,18 +15327,23 @@ function fillCanvasNodeSizeSelect(select, preferred, model = imageModelInput.val
   if (!fallbackSizes.some((item) => item.value === preferredValue) && isOpenAIImageCustomSize(preferredValue, model)) {
     addImageSizeOption(select, preferredValue, "\u81ea\u5b9a\u4e49 " + preferredValue);
   }
-  select.value = fallbackSizes.some((item) => item.value === preferredValue) ? preferredValue : fallbackSizes[0].value;
+  select.value = fallbackSizes.some((item) => item.value === preferredValue) ? preferredValue : profile?.defaultSize || fallbackSizes[0].value;
   if (isOpenAIImageCustomSize(preferredValue, model)) select.value = preferredValue;
   select.dataset.previousSize = select.value === "custom" ? (customSize || select.dataset.previousSize || "1024x1024") : select.value;
 }
 
 function getImageResolutionChoiceContext(model, size = "auto") {
   const catalogModel = imageModelCatalog.find((item) => item.id === model) || null;
+  const providerHost = String(catalogModel?.providerHost || "");
+  const apimartTransport = catalogModel?.providerProtocol === "openai"
+    && ["gemini", "apimart"].includes(String(catalogModel?.modelProtocolRuntime || IMAGE_MODEL_PROTOCOL_RUNTIMES[model] || catalogModel?.modelProtocol || "").toLowerCase())
+    && (/^(?:api\.)?apimart\.ai$/i.test(providerHost) || /^apib\.ai$/i.test(providerHost));
   return {
     platform: getImageModelPlatform(model),
     family: getImageModelFamily(model),
-    providerProtocol: String(catalogModel?.providerProtocol || ""),
-    providerHost: String(catalogModel?.providerHost || ""),
+    providerProtocol: apimartTransport ? "apimart" : String(catalogModel?.providerProtocol || ""),
+    providerHost,
+    imageParameters: catalogModel?.imageParameters,
     ratio: String(size || "auto").trim().toLowerCase(),
     configuredResolutions: getAllowedImageResolutionLevels(model),
   };
@@ -15198,7 +15364,7 @@ function pickImageResolutionChoiceValue(choices, preferred, context, remembered 
   const isStandard = (value) => ["512", "1", "2", "4"].includes(value);
   let nextRemembered = rememberedValue;
 
-  if (context?.platform === "openai" && context?.ratio === "auto") {
+  if (context?.platform === "openai" && context?.ratio === "auto" && !context.imageParameters) {
     if (isStandard(preferredValue)) nextRemembered = preferredValue;
     const automatic = items.find((item) => item.value === "auto" && !item.disabled);
     return { value: automatic?.value || "", remembered: nextRemembered };
@@ -15222,10 +15388,24 @@ function rememberConcreteImageResolution(select) {
 
 function usesCanvasImageResolutionTiers(node, model = node?.dataset.canvasModel) {
   return Boolean(node?.classList.contains("canvas-node-api") && !node.dataset.photoFidelity
-    && !node.dataset.productionOwner && supportsSeparateImageResolution(model));
+    && !node.dataset.productionOwner && !getCanvasImageCatalogModel(model).imageParameters && supportsSeparateImageResolution(model));
 }
 
-function fillCanvasNodeResolutionSelect(select, preferred, model = imageModelInput.value, size = "auto") {
+function fillCanvasNodeResolutionSelect(select, preferred, model = imageModelInput.value, size = "auto", originalSize = size) {
+  const profile = getCanvasImageCatalogModel(model).imageParameters;
+  if (profile?.mode === "ratio-resolution") {
+    delete select.dataset.standardImageTiers;
+    delete select.dataset.standardImageRatio;
+    const { resolution } = ImageResolutionRules.normalizeImageParameters(profile, originalSize, preferred);
+    select.replaceChildren(...profile.resolutions.map(tier => new Option(formatImageResolutionLabel(tier), tier)));
+    if (!resolution) {
+      const unresolved = new Option("请选择分辨率", "unresolved");
+      unresolved.hidden = true;
+      select.add(unresolved);
+    }
+    select.value = resolution || "unresolved";
+    return;
+  }
   if (usesCanvasImageResolutionTiers(select.closest(".canvas-node-api"), model)) {
     const choice = ImageResolutionRules.parseResolutionChoice(preferred);
     const tiers = ["1", "2", "4"];
@@ -15272,7 +15452,7 @@ function getCanvasNodeResolutionCompatibility(node) {
     ? getCanvasCustomSizeValue(node, model)
     : sizeSelect?.value || node?.dataset.canvasSize || "auto";
   const resolution = node?.querySelector(".canvas-node-resolution");
-  if (!supportsSeparateImageResolution(model) || !resolution) {
+  if ((!supportsSeparateImageResolution(model) && !getCanvasImageCatalogModel(model).imageParameters) || !resolution) {
     return { supported: true, requestedSize: size, level: "auto", reason: "", alternative: null };
   }
   return ImageResolutionRules.getCompatibility({
@@ -15371,6 +15551,7 @@ function getCanvasOutputSize(node) {
   const size = selectedSize === "custom"
     ? getCanvasCustomSizeValue(node, model)
     : selectedSize;
+  if (getCanvasImageCatalogModel(model).imageParameters) return size;
   const exactSize = isMidjourneyModel(model) ? "" : getResolutionChoiceExactSize(node.querySelector(".canvas-node-resolution")?.value || node.dataset.canvasResolution);
   if (exactSize) return exactSize;
   if (isMidjourneyModel(model)) return size;
@@ -15383,6 +15564,14 @@ function getCanvasOutputSize(node) {
     return getGptImage2OutputSize(size, node.querySelector(".canvas-node-resolution")?.value || node.dataset.canvasResolution || "1");
   }
   if (size === "auto") return "auto";
+  if (getImageResolutionChoiceContext(model, size).providerProtocol === "apimart") {
+    const ratio = getCanvasSizeRatio(size);
+    if (ratio) {
+      let a = ratio.width, b = ratio.height;
+      while (b) [a, b] = [b, a % b];
+      return a ? `${ratio.width / a}:${ratio.height / a}` : size;
+    }
+  }
   if (getImageModelPlatform(model) === "google") return size;
   return size;
 }
@@ -15517,6 +15706,9 @@ function getCanvasImageResolution(node) {
   const model = node.querySelector(".canvas-node-model")?.value || node.dataset.canvasModel || "";
   if (!supportsSeparateImageResolution(model)) return "auto";
   const selected = node.querySelector(".canvas-node-resolution")?.value || node.dataset.canvasResolution || "1";
+  if (getCanvasImageCatalogModel(model).imageParameters?.mode === "ratio-resolution") {
+    return formatImageResolutionApiValue(selected);
+  }
   if (usesCanvasImageResolutionTiers(node, model)) {
     return formatImageResolutionApiValue(ImageResolutionRules.parseResolutionChoice(selected).level || selected);
   }
@@ -15598,11 +15790,11 @@ function syncCanvasCloneAudioReference(node) {
 function connectCanvasNodes(fromId, toId, toPort = "input", fromPort = "output") {
   if (canvasRepresentation?.enabled()) collectCanvasDirtyOperations();
   if (!fromId || !toId || fromId === toId) {
-    setCanvasStatus("请选择另一个图片节点作为目标。");
+    setCanvasStatus("请选择另一个节点作为目标。");
     return;
   }
-  const targetNode = getCanvasNode(toId);
-  const sourceNode = getCanvasNode(fromId) || (window.CanvasAudioGenerator?.acceptsAudioReference?.(targetNode) ? ensureCanvasNodeMounted(fromId) : null);
+  const targetNode = getCanvasNode(toId) || ensureCanvasNodeMounted(toId);
+  const sourceNode = getCanvasNode(fromId) || ensureCanvasNodeMounted(fromId);
   const commerceSlot = getCanvasH3CommerceSlotIndex(toPort);
   if (commerceSlot >= 0) {
     try {
@@ -15621,31 +15813,13 @@ function connectCanvasNodes(fromId, toId, toPort = "input", fromPort = "output")
     setCanvasStatus("便签用于画布记录，不能参与节点连线。");
     return;
   }
-  const sourceOutput = getCanvasNodeOutput(sourceNode, fromPort);
-  const emptyLoopToComfy = sourceNode?.classList.contains("canvas-node-loop")
-    && targetNode?.classList.contains("canvas-node-comfy");
-  const allowEmptyUploadToInput = sourceNode?.dataset.uploadOnly === "true"
-    && isCanvasEmptyUploadAllowedForTarget(targetNode);
-  const emptyH3MaterialType = targetNode?.classList.contains("canvas-node-minimax-h3")
-    ? sourceNode?.classList.contains("canvas-node-video")
-      ? "video"
-      : sourceNode?.classList.contains("canvas-node-audio")
-        ? "audio"
-        : sourceNode?.dataset.uploadOnly === "true"
-          ? "image"
-          : ""
-    : "";
-  if (!sourceOutput && !allowEmptyUploadToInput && !emptyLoopToComfy && !emptyH3MaterialType) {
-    setCanvasStatus("源节点还没有可连接的内容。");
+  const output = getCanvasWireOutput(sourceNode, fromPort);
+  if (!output || !getCanvasPortPoint(sourceNode, fromPort, "output")) {
+    setCanvasStatus("源节点没有可用的输出端口。");
     return;
   }
-  const output = sourceOutput || (emptyLoopToComfy
-    ? { type: "loop", name: "循环节点", images: [] }
-    : emptyH3MaterialType
-      ? { type: emptyH3MaterialType, name: sourceNode?.dataset.mediaName || sourceNode?.dataset.imageName || "H3 参考素材", url: "" }
-      : { type: "image", name: sourceNode?.dataset.imageName || "图片节点", url: "" });
   const resolvedPort = toPort === "prompt" ? "input" : toPort;
-  if (!getCanvasPortPoint(targetNode, resolvedPort)) {
+  if (!getCanvasPortPoint(targetNode, resolvedPort, "input")) {
     setCanvasStatus("这个节点不能接收这种连接。");
     return;
   }
@@ -15799,7 +15973,7 @@ function getCanvasConnectionCompatibility(sourceNode, targetNode, output, option
   if (sourceNode?.classList.contains("canvas-node-note") || targetNode.classList.contains("canvas-node-note")) {
     return { ok: false, message: "便签不能参与工作流连线。" };
   }
-  if (isCanvasImageGenerator(targetNode) && hasCanvasDependencyPath(targetNode.dataset.id, sourceId)) {
+  if (sourceId && hasCanvasDependencyPath(targetNode.dataset.id, sourceId)) {
     return { ok: false, message: "不能建立循环依赖，请断开回到上游的连接。" };
   }
   if (targetNode.classList.contains("canvas-node-audio-generator")) {
@@ -15816,7 +15990,7 @@ function getCanvasConnectionCompatibility(sourceNode, targetNode, output, option
     assetsTargetKind = targetNode.classList.contains("canvas-node-minimax-h3") ? "video-generator"
       : targetNode.classList.contains("canvas-node-video-api") ? "image"
         : targetNode.classList.contains("canvas-node-image") && targetNode.dataset.uploadOnly !== "true" && !targetNode.dataset.imageSrc
-          ? "image" : ["canvas-node-midjourney", "canvas-node-llm", "canvas-node-comfy", "canvas-node-loop"]
+          ? "image" : ["canvas-node-midjourney", "canvas-node-llm", "canvas-node-text", "canvas-node-comfy", "canvas-node-loop"]
             .some((kind) => targetNode.classList.contains(kind)) ? "image" : "";
     if (!assetsTargetKind) return { ok: false, message: "素材合集不能连接到这个节点。" };
     if ((output.assets || []).some((asset) => !window.CanvasAssetCollectionRules.canConnect(asset.kind, assetsTargetKind))) {
@@ -15841,6 +16015,10 @@ function getCanvasConnectionCompatibility(sourceNode, targetNode, output, option
       : { ok: false, message: "视频生成端只能连接到素材合集或旧视频输出节点。" };
   }
   if (output.type === "generator") {
+    if (isCanvasImageGenerator(sourceNode) && (targetNode.classList.contains("canvas-node-llm")
+      || targetNode.classList.contains("canvas-node-text"))) {
+      return { ok: true, message: "已连接，等待上游图片生成成功后作为视觉输入。" };
+    }
     if (isCanvasImageGenerator(sourceNode) && isCanvasImageGenerator(targetNode)) {
       return { ok: true, message: "已连接，等待上游图片生成成功后作为参考图。" };
     }
@@ -15881,7 +16059,8 @@ function getCanvasConnectionCompatibility(sourceNode, targetNode, output, option
     if (targetNode.classList.contains("canvas-node-comfy")) {
       return { ok: true, message: "已连接，提示词会作为 ComfyUI 图片编辑描述。" };
     }
-    if (targetNode.classList.contains("canvas-node-image") && targetNode.dataset.uploadOnly !== "true" && !targetNode.dataset.imageSrc) {
+    if (targetNode.classList.contains("canvas-node-image") && targetNode.dataset.uploadOnly !== "true"
+      && (!targetNode.dataset.imageSrc || targetNode.dataset.resultSrc)) {
       return { ok: true, message: "已连接，文字会作为生成参考素材。" };
     }
     return { ok: false, message: "提示词节点只能连接到生成节点或 LLM 节点。" };
@@ -15908,6 +16087,9 @@ function getCanvasConnectionCompatibility(sourceNode, targetNode, output, option
     return { ok: false, message: "图片只能连接到具备图片输入能力的生成节点、LLM 节点、循环节点或 ComfyUI 节点。" };
   }
   if (output.type === "video" || output.type === "audio") {
+    if (output.type === "video" && targetNode.classList.contains("canvas-node-video-output")) {
+      return { ok: true, message: "已连接视频来源和输出节点。" };
+    }
     if (targetNode.classList.contains("canvas-node-asset-collection")) return { ok: true, message: "已连接素材合集。" };
     return targetNode.classList.contains("canvas-node-minimax-h3")
       ? { ok: true, message: `已连接，${output.type === "video" ? "视频" : "音频"}会作为 H3 参考素材。` }
@@ -16514,7 +16696,8 @@ function resolveCanvasPromptImage(target, mention) {
 
 function resolveCanvasPromptMaterial(target, item) {
   if (item.referencePosition) {
-    const ref = getCanvasPromptReferenceSlots(target, item.type)[item.referencePosition - 1];
+    const slots = getCanvasPromptReferenceSlots(target, item.type);
+    const ref = getCanvasPositionedPromptSlot(target, item, slots);
     return ref && { ...ref, url: ref.originalUrl || ref.url, referencePosition: item.referencePosition };
   }
   if (item.type === "image") {
@@ -16531,6 +16714,12 @@ function resolveCanvasPromptMaterial(target, item) {
   if (outputType !== type || (type === "text" ? !output.text?.trim() : !output.url || (item.url && item.url !== output.url))) return null;
   return { sourceNodeId, sourcePort, type, url: output.url || "", name: output.name || item.name || CANVAS_PROMPT_MEDIA_LABELS[type],
     assetId: item.assetId || output.assetId || "", text: output.text || "", mimeType: output.mimeType || "", duration: output.duration };
+}
+
+function getCanvasPositionedPromptSlot(node, item, slots = []) {
+  if (item.key && ["text", "llm"].includes(getCanvasNodeKind(node))
+    && !slots.some(slot => slot.key === item.key)) return null;
+  return slots[(item.referencePosition || item.position) - 1];
 }
 
 function resolveCanvasPromptMaterials(node) {
@@ -16571,7 +16760,31 @@ async function hydrateCanvasPromptSources(node, mentions = readCanvasPromptMenti
   } catch { return "引用的素材无法读取，请在画布中重新选择。"; }
 }
 
+function getCanvasPendingPromptInput(node) {
+  const targetKind = getCanvasNodeKind(node);
+  for (const edge of canvasState.connections) {
+    if (edge.to !== node.dataset.id || edge.productionSource || !["input", "prompt"].includes(edge.toPort || "input")) continue;
+    const source = getCanvasNode(edge.from);
+    const model = source ? null : canvasVirtualStore.get(String(edge.from));
+    const kind = source ? getCanvasNodeKind(source) : model?.kind;
+    const textInput = kind === "text" || kind === "llm";
+    const visionInput = ["text", "llm"].includes(targetKind) && ["image", "comfy"].includes(kind);
+    if (!textInput && !visionInput) continue;
+    const port = edge.fromPort || "output";
+    const output = source ? getCanvasNodeOutput(source, port) : getCanvasVirtualNodeOutput(model, port);
+    if (textInput && !output?.text?.trim()) {
+      return "上游文字节点还没有内容，请先填写或生成文字。";
+    }
+    if (visionInput && (isCanvasImageReferencePending(source, model) || !output?.url)) {
+      return "上游图片节点还没有可用图片，请先上传或生成图片。";
+    }
+  }
+  return "";
+}
+
 async function prepareCanvasPromptMaterials(node) {
+  const pending = getCanvasPendingPromptInput(node);
+  if (pending) return { error: pending };
   const error = await hydrateCanvasPromptSources(node);
   return error ? { error } : resolveCanvasPromptMaterials(node);
 }
@@ -16663,13 +16876,17 @@ function getCanvasPromptImageRequest(node, ownPrompt, refs) {
     if (unbound) return { error: `${unbound[0]} 未绑定素材，请通过 @ 重新选择原图。` };
   }
   const images = mentions.filter(item => item.type === "image");
+  const unsupported = mentions.find(item => !canvasPromptMaterialCompatibility(node, item.type).ok);
+  if (unsupported) return { error: `${unsupported.label} 不受当前图片模型支持，请调整引用或选择兼容模型。` };
   for (const mention of mentions.filter(item => item.type === "text")) {
     if (!resolveCanvasPromptMaterial(node, mention) || (!mention.referencePosition
       && !findCanvasReferenceConnection(node.dataset.id, mention.sourceNodeId, mention.sourcePort))) {
       return { error: `${mention.label} 的素材或连线已失效，请重新引用。` };
     }
   }
-  if (!images.length) return { refs };
+  if (!images.length) return refs.length > 4 && usesCanvasImageReferencePositions(node)
+    ? { error: `当前 API 图片生成最多支持 4 张参考图，当前有 ${refs.length} 张。请调整参考图或切换到兼容的生成模型。` }
+    : { refs: refs.map(ref => ({ ...ref, url: ref.originalUrl || ref.url })) };
   const positioned = getCanvasPositionedImageRequest(node, ownPrompt, refs, 4, images);
   if (positioned) return positioned;
   const selected = new Map();
@@ -16776,7 +16993,11 @@ function getCanvasImageReferenceSlotIndex(slots, item) {
     if (index >= 0) return index;
   }
   return slots.findIndex(slot => {
-    const sameSource = slot.sourceNodeId === item.sourceNodeId && (slot.sourcePort || "output") === (item.sourcePort || "output");
+    const itemPort = item.sourcePort || "output";
+    const sameCollectionMember = itemPort.startsWith("member-output:")
+      && slot.key === `asset:${item.sourceNodeId}:${itemPort.slice("member-output:".length)}`;
+    const sameSource = slot.sourceNodeId === item.sourceNodeId
+      && ((slot.sourcePort || "output") === itemPort || sameCollectionMember);
     return (sameSource || item.assetId && slot.assetId === item.assetId)
       && (!item.url || [slot.originalUrl, slot.url].includes(item.url)
         || item.sourcePort === "output" && !item.resultId && getCanvasPromptHistoryOriginal(item.sourceNodeId)?.url === item.url);
@@ -16969,7 +17190,9 @@ function getCanvasIncomingItems(nodeId, exclude = null) {
       let output = node ? getCanvasNodeOutput(node, port) : getCanvasVirtualNodeOutput(model, port);
       if (output) rememberCanvasIncomingOutput(cacheKey, output);
       // 来源节点被卸载且载荷被回收时，用最近一次解析结果兜底，避免素材凭空消失。
-      else output = canvasIncomingOutputCache.get(cacheKey) || null;
+      else if (!node?.classList.contains("canvas-node-text") && model?.kind !== "text") {
+        output = canvasIncomingOutputCache.get(cacheKey) || null;
+      }
       if (!output) return [];
       if (output.type === "assets") {
         return (output.assets || []).map((asset) => ({
@@ -17417,12 +17640,13 @@ function getCanvasNodeOutput(node, handle = "output") {
     };
   }
   if (node.classList.contains("canvas-node-video-output")) {
-    const active = getCanvasVideoActiveItem(node);
+    const active = readCanvasVideoToolHistoryItem(node);
     if (!active?.src) return null;
     return {
       type: "video",
       name: active.name || "视频",
       url: active.src,
+      assetId: active.assetId,
       mimeType: active.mimeType || "video/mp4",
       duration: Number(active.duration || 0),
     };
@@ -17946,6 +18170,11 @@ async function runCanvasImageEditRequest(node, options) {
     return runCanvasComfyNode(node, options);
   }
   if (node.querySelector(".canvas-node-model")?.dataset.catalogUnavailable === "true") { setCanvasNodeStatus(node, "所选模型已移除或能力不匹配，请重新选择。"); return { ok: false, code: "model_unavailable" }; }
+  const pendingPrompt = getCanvasPendingPromptInput(node);
+  if (pendingPrompt) {
+    setCanvasNodeStatus(node, pendingPrompt);
+    return { ok: false, code: "upstream_text_pending", error: pendingPrompt };
+  }
   syncCanvasPromptFromTextInputs(node);
   const ownPrompt = node.querySelector(".canvas-node-prompt")?.value || "";
   if (photoFidelity && !guard) {
@@ -18076,6 +18305,7 @@ async function runCanvasImageEditRequest(node, options) {
       // the English hints other platforms need would only pollute the picture
       // description here.
       const requestPrompt = node.dataset.photoFidelity || isMidjourneyModel(activeModel) || getImageModelPlatform(activeModel) === "jimeng"
+        || getCanvasImageCatalogModel(activeModel).imageParameters?.mode === "ratio-resolution"
         ? prompt
         : getCanvasPromptWithResolution(node, prompt);
       let requestRefs;
@@ -18204,6 +18434,13 @@ async function runCanvasLlmNode(node, options) {
     setCanvasNodeStatus(node, "请选择模型");
     return;
   }
+  const capabilities = visionModelCatalog.find(item => item.id === model)?.capabilities;
+  if (Array.isArray(capabilities) && !capabilities.includes("llm.chat.vision")
+    && (getCanvasLlmImages(node).length || getCanvasIncomingRefs(node.dataset.id).length
+      || references.materials.some(item => item.type === "image"))) {
+    setCanvasNodeStatus(node, "所选模型不支持图片输入，请选择支持识图的模型。");
+    return;
+  }
   const runButton = node.querySelector(".canvas-llm-run");
   if (runButton) {
     runButton.disabled = true;
@@ -18290,14 +18527,24 @@ async function runCanvasComfyQwen21Node(node, { guard = null } = {}) {
   if (references.error) { setCanvasNodeStatus(node, references.error); return { ok: false, error: references.error }; }
   const ownPrompt = node.querySelector(".canvas-node-prompt")?.value ?? node.dataset.comfyPrompt ?? "";
   const incoming = getCanvasIncomingRefs(node.dataset.id);
+  const unbound = usesCanvasImageReferencePositions(node) && findUnboundCanvasPromptMentions(ownPrompt, readCanvasPromptMentions(node, ownPrompt))[0];
+  if (unbound) {
+    const error = `${unbound[0]} 未绑定素材，请通过 @ 重新选择原图。`;
+    setCanvasNodeStatus(node, error);
+    return { ok: false, code: "invalid_prompt_reference", error };
+  }
   const positioned = getCanvasPositionedImageRequest(node, ownPrompt, incoming, referenceLimit);
   if (positioned?.error) { setCanvasNodeStatus(node, positioned.error); return { ok: false, error: positioned.error }; }
+  if (incoming.length > referenceLimit) {
+    const error = `Qwen-image2.1 最多支持 ${referenceLimit} 张参考图，当前有 ${incoming.length} 张。请调整参考图或选择其他模型。`;
+    setCanvasNodeStatus(node, error);
+    return { ok: false, code: "unsupported_prompt_reference", error };
+  }
   const refs = (positioned?.refs || mergeCanvasPromptMaterials(references.materials, incoming, "image"))
-    .filter((ref) => ref?.url)
-    .slice(0, referenceLimit);
+    .filter((ref) => ref?.url).map(ref => ({ ...ref, url: ref.originalUrl || ref.url }));
   const referenceError = getCanvasVisualPresetReferenceError(node, refs);
   if (referenceError) return referenceError;
-  const prompt = getCanvasGenerationPrompt(node, positioned?.prompt ?? node.dataset.comfyPrompt) || "";
+  const prompt = getCanvasGenerationPrompt(node, positioned?.prompt ?? ownPrompt) || "";
   const aspectRatio = node.querySelector(".canvas-comfy-aspect")?.value || node.dataset.comfyAspectRatio || "";
   const megapixels = node.querySelector(".canvas-comfy-megapixels")?.value || node.dataset.comfyMegapixels || "1";
   const runButton = node.querySelector(".canvas-comfy-run");
@@ -18536,6 +18783,8 @@ async function runCanvasComfyNode(node, options) {
 const CANVAS_IMAGE_TOOL_LABELS = Object.freeze({
   upscale: "放大图片",
   "kandinsky-sr": "高清图片",
+  "klein-relight": "溶图",
+  "video-upscale": "视频放大",
   outpaint: "扩展图片区域",
   angle: "调整拍摄角度",
 });
@@ -18912,7 +19161,7 @@ function closeCanvasImageToolPanel(node) {
   }
   canvasImageToolPanelObservers.delete(node);
   node.querySelectorAll(":scope > .flora-node-shell > .flora-node-tool-panel").forEach((panel) => panel.remove());
-  node.querySelectorAll('[data-flora-action="quality"], [data-flora-action="outpaint"], [data-flora-action="angle"]')
+  node.querySelectorAll('[data-flora-action="quality"], [data-flora-action="outpaint"], [data-flora-action="angle"], [data-flora-action="klein-relight"], [data-flora-action="video-upscale"]')
     .forEach((button) => button.setAttribute("aria-expanded", "false"));
   delete node.dataset.floraToolPanel;
 }
@@ -18984,6 +19233,8 @@ async function openCanvasImageQualityMenu(node, button) {
 // 面板挂在节点壳体下方，复用其它图片操作区的归属、互斥和自动收起规则。
 function openCanvasImageToolPanel(node, tool, options = {}) {
   if (!node?.classList?.contains("canvas-node")) return false;
+  if (tool === "klein-relight" && !resolveCanvasKleinRelightSource(node)) return false;
+  if (tool === "video-upscale" && !resolveCanvasVideoToolSource(node)) return false;
   if (node.dataset.floraToolPanel === tool && node.querySelector(":scope > .flora-node-shell > .flora-node-tool-panel")) {
     closeCanvasImageToolInteractions();
     return true;
@@ -19019,21 +19270,28 @@ function openCanvasImageToolPanel(node, tool, options = {}) {
 
   const body = document.createElement("div");
   body.className = "flora-node-tool-panel-body";
-  if (tool === "upscale" || tool === "kandinsky-sr") {
+  if (["upscale", "kandinsky-sr", "video-upscale", "klein-relight"].includes(tool)) {
+    const scales = tool === "kandinsky-sr" || tool === "video-upscale";
+    const profiles = tool === "klein-relight" ? {
+      light: "轻微调整主体的光照和色调，尽量保留原有外观。",
+      medium: "协调主体和环境的光照、色调及接触阴影。",
+      heavy: "更明显地调整主体的光照和阴影，适合融合差异较大的合成图。",
+    } : null;
     const field = document.createElement("label");
     field.className = "flora-node-tool-field";
     const label = document.createElement("span");
-    label.textContent = tool === "kandinsky-sr" ? "放大倍率" : "目标长边";
+    label.textContent = profiles ? "溶图强度" : scales ? "放大倍率" : "目标长边";
     const select = document.createElement("select");
-    const values = tool === "kandinsky-sr" ? (options.scales || ["2x", "4x"]) : (options.resolutions || [2048, 4096]);
-    values.forEach(value => {
+    const choices = profiles ? [["light", "轻度"], ["medium", "中度"], ["heavy", "重度"]]
+      : scales ? (options.scales || ["2x", "4x"]).map(value => [value, value])
+        : (options.resolutions || [2048, 4096]).map(value => [value, `${value / 1024}K`]);
+    choices.forEach(([value, text]) => {
       const option = document.createElement("option");
       option.value = String(value);
-      option.textContent = tool === "kandinsky-sr" ? value : `${value / 1024}K`;
+      option.textContent = text;
       select.append(option);
     });
-    select.value = tool === "kandinsky-sr"
-      ? "4x"
+    select.value = profiles ? "medium" : scales ? (tool === "video-upscale" ? "2x" : "4x")
       : normalizeCanvasComfyResolution(node.dataset.comfyResolution || "2048") === "2048" ? "2048" : "4096";
     if (tool === "upscale") select.addEventListener("change", () => {
       node.dataset.comfyResolution = select.value;
@@ -19041,6 +19299,15 @@ function openCanvasImageToolPanel(node, tool, options = {}) {
     });
     field.append(label, select);
     body.append(field);
+    if (profiles) {
+      const description = document.createElement("div");
+      description.className = "flora-node-live-status";
+      description.setAttribute("aria-live", "polite");
+      const describe = () => { description.textContent = profiles[select.value]; };
+      select.addEventListener("change", describe);
+      describe();
+      body.append(description);
+    }
   } else if (tool === "outpaint") {
     const area = createCanvasComfyOutpaintArea(node);
     area.hidden = false;
@@ -19072,11 +19339,8 @@ function openCanvasImageToolPanel(node, tool, options = {}) {
     const choice = body.querySelector("select")?.value || (tool === "kandinsky-sr" ? "4x" : "2048");
     const resolution = Number(choice);
     closeCanvasImageToolPanel(node);
-    if (tool === "upscale" && window.CanvasFeatureRegistry?.hasTool(tool)) {
-      const result = await window.CanvasFeatureRegistry.callTool(tool, "execute", { node, resolution: Number(choice) });
-      if (!result.ok) setCanvasNodeStatus(node, result.error);
-    } else if (tool === "kandinsky-sr" && window.CanvasFeatureRegistry?.hasTool(tool)) {
-      const result = await window.CanvasFeatureRegistry.callTool(tool, "execute", { node, scale: choice });
+    if (["upscale", "kandinsky-sr", "klein-relight", "video-upscale"].includes(tool) && window.CanvasFeatureRegistry?.hasTool(tool)) {
+      const result = await window.CanvasFeatureRegistry.callTool(tool, "execute", { node, resolution, scale: choice, profile: choice });
       if (!result.ok) setCanvasNodeStatus(node, result.error);
     } else {
       await runCanvasImageTool(node, tool, { resolution });
@@ -19103,10 +19367,18 @@ function openCanvasImageToolPanel(node, tool, options = {}) {
 function resolveCanvasImageToolSource(node, { preferOriginal = false, requireOriginal = false } = {}) {
   if (!node?.classList?.contains("canvas-node")) return null;
   const output = getCanvasNodeOutput(node);
+  if (requireOriginal && node.classList.contains("canvas-node-asset-collection")) {
+    const collection = getCanvasAssetCollection(node);
+    const member = collection.mode === "single" && collection.members.length === 1 ? collection.members[0] : null;
+    if (member?.kind === "image" && (member.savedUrl || member.src)) {
+      return { url: member.savedUrl || member.src, assetId: member.assetId || node.dataset.assetId || "", name: member.name || "canvas_image_input.png" };
+    }
+  }
   const image = node.querySelector(".canvas-image-upload img, .canvas-node-result img, .canvas-media-shell img, img");
   const url = requireOriginal
-    ? node.dataset.resultDownloadUrl || output?.originalUrl || node.dataset.originalSrc
-      || image?.getAttribute("data-original-src") || node.dataset.resultSrc || node.dataset.imageSrc || ""
+    ? node.dataset.resultDownloadUrl || node.dataset.resultSrc
+      || (output?.type === "image" ? output.originalUrl || node.dataset.originalSrc || output.url : "")
+      || image?.getAttribute("data-canvas-original-src") || image?.getAttribute("data-original-src") || node.dataset.imageSrc || ""
     : node.dataset.resultSrc || (preferOriginal ? output?.originalUrl || node.dataset.originalSrc : "")
       || output?.url || node.dataset.imageSrc || node.dataset.originalSrc
       || image?.getAttribute("data-original-src") || image?.getAttribute("src") || "";
@@ -19118,9 +19390,154 @@ function resolveCanvasImageToolSource(node, { preferOriginal = false, requireOri
   };
 }
 
+function resolveCanvasVideoToolSource(node) {
+  if (!node?.classList?.contains("canvas-node")) return null;
+  const collection = node.classList.contains("canvas-node-asset-single-video");
+  const state = collection ? getCanvasAssetCollection(node) : null;
+  const member = state?.members.find(item => item.id === state.activeMemberId) || state?.members[0];
+  const output = getCanvasNodeOutput(node);
+  const url = member?.savedUrl || member?.src || (output?.type === "video" && (output.originalUrl || output.url));
+  const original = getCanvasStoredMediaPath(url);
+  if (!original) return null;
+  return { url: original, assetId: member?.assetId || output?.assetId || node.dataset.assetId || "",
+    name: member?.name || output?.name || "视频" };
+}
+
+function resolveCanvasKleinRelightSource(node) {
+  if (node?.dataset?.generating === "true") return null;
+  const source = resolveCanvasImageToolSource(node, { requireOriginal: true });
+  const url = getCanvasStoredMediaPath(source?.url);
+  return url ? { ...source, url } : null;
+}
+
+function getCanvasStoredMediaPath(source) {
+  if (!source || typeof source !== "string") return "";
+  try {
+    const url = new URL(source, location.href);
+    if (url.origin === location.origin && !url.search && !url.hash && url.pathname.startsWith("/output/")) return url.pathname;
+  } catch {}
+  return "";
+}
+
+function readCanvasVideoToolHistoryItem(node) {
+  try {
+    const history = JSON.parse(node.dataset.videoHistory || "[]");
+    return history.find(item => item.id === node.dataset.videoActiveId) || history.at(-1)
+      || { src: node.dataset.videoSrc, name: node.dataset.videoName, mimeType: node.dataset.videoMimeType,
+        duration: Number(node.dataset.videoDuration || 0) };
+  } catch {
+    return null;
+  }
+}
+
 // 图片工具（放大 / 扩图 / 换角度）的结果节点先落地再等结果：
 // 用户点提交后立刻在旁边看到「生成中 X% | 取消」，而不是盯着不动的画布。
 const canvasImageToolJobs = new Map();
+const canvasMediaToolRequests = new WeakMap();
+
+async function submitCanvasMediaTool(node, tool, payload, onProgress, signal) {
+  const requests = canvasMediaToolRequests.get(node) || new Map();
+  canvasMediaToolRequests.set(node, requests);
+  const selection = JSON.stringify(payload);
+  let request = requests.get(tool);
+  if (!request || request.selection !== selection) {
+    request = { selection, id: createId(), taskId: "" };
+    requests.set(tool, request);
+  }
+  try {
+    if (!request.taskId) {
+      const endpoint = tool === "klein-relight" ? KLEIN_RELIGHT_API_URL : VIDEO_UPSCALE_API_URL;
+      const response = await fetch(endpoint, { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...payload, request_id: request.id }), signal });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || !data.task_id) {
+        throw Object.assign(new Error(data.error || `宿主没有返回任务 ID（HTTP ${response.status}）。`),
+          { retrySafe: response.status >= 400 && response.status < 500 });
+      }
+      request.taskId = data.task_id;
+    }
+    const task = await waitForUpscaleTask(request.taskId, onProgress, {
+      signal, taskLabel: tool === "klein-relight" ? "溶图" : "视频放大",
+    });
+    requests.delete(tool);
+    return task;
+  } catch (error) {
+    if (error.retrySafe || [401, 403, 404].includes(error.status)) requests.delete(tool);
+    else if (error.name === "TypeError") throw new Error("连接中断。再次执行同一素材和参数时会继续查询原任务。");
+    throw error;
+  }
+}
+
+async function runCanvasVideoUpscale(node, scale) {
+  const fail = error => ({ ok: false, error });
+  const source = resolveCanvasVideoToolSource(node);
+  if (!source) return fail("当前节点没有可放大的原视频。");
+  if (!["2x", "4x"].includes(scale)) return fail("视频放大倍率仅支持 2x 或 4x。");
+  if ([...canvasImageToolJobs.values()].some(job => job.sourceNode === node && job.tool === "video-upscale")) {
+    return fail("此节点已有视频放大任务。");
+  }
+  const boardId = canvasState.activeBoardId;
+  const point = findCanvasImageToolResultPoint(node);
+  const occupied = getAgentCanvasOccupiedRects();
+  while (occupied.some(rect => point.x < rect.x + rect.width + 40 && point.x + 440 > rect.x
+      && point.y < rect.y + rect.height + 40 && point.y + 488 > rect.y)) {
+    point.y += 488;
+  }
+  const pending = addCanvasVideoOutputNode(point);
+  const pendingId = pending.dataset.id;
+  const controller = new AbortController();
+  const sourcePort = node.classList.contains("canvas-node-asset-single-video")
+    ? `member-output:${getCanvasAssetCollection(node).members[0].id}` : "output";
+  canvasImageToolJobs.set(pendingId, { controller, node: pending, sourceNode: node, tool: "video-upscale" });
+  connectCanvasNodes(node.dataset.id, pendingId, "input", sourcePort);
+  if (!canvasState.connections.some(connection => connection.from === node.dataset.id && connection.to === pendingId)) {
+    canvasImageToolJobs.delete(pendingId);
+    deleteCanvasNodes([pending]);
+    return fail("无法建立视频放大结果的来源连线。");
+  }
+  pending.dataset.generating = "true";
+  mountCanvasImageGeneratingOverlay(pending, "视频放大");
+  updateCanvasImageGeneratingProgress(pending, 0, "正在准备视频放大任务…");
+  pending.querySelector("[data-image-generating-cancel]")?.addEventListener("click", () => controller.abort());
+  selectCanvasNode(pending);
+  try {
+    const task = await submitCanvasMediaTool(node, "video-upscale", { video: source.url, scale,
+      source_asset_id: source.assetId, source_node_id: node.dataset.id, board_id: boardId,
+    }, (_percent, message) => {
+      if (!message) return;
+      updateCanvasImageGeneratingProgress(pending, 0, message);
+      if (canvasState.activeBoardId === boardId) setCanvasStatus(message);
+    }, controller.signal);
+    if (!pending.isConnected || canvasState.activeBoardId !== boardId) return fail("画布已切换，视频未写入当前画布。");
+    if (!task.videos?.[0]) throw new Error("ComfyUI 未返回正式视频。");
+    closeCanvasImageGeneratingOverlay(pending);
+    const name = `视频放大-${scale}`;
+    pending.dataset.nodeTitle = name;
+    const dimensions = task.tool_metadata?.output;
+    if (dimensions?.width > 0 && dimensions?.height > 0) {
+      const factor = Math.min(400 / dimensions.width, 400 / dimensions.height);
+      pending.dataset.width = String(Math.round(dimensions.width * factor));
+      pending.dataset.height = String(Math.round(dimensions.height * factor));
+    }
+    appendCanvasVideoOutputHistory(pending, {
+      id: task.id, name: `${name}.mp4`, src: task.videos[0], assetId: task.asset_id, mimeType: "video/mp4",
+      duration: task.tool_metadata?.output?.duration, createdAt: new Date().toISOString(), toolMetadata: task.tool_metadata,
+    });
+    window.CanvasFloraNodeShell?.mount(pending);
+    applyCanvasNodeSize(pending);
+    window.CanvasFloraNodeShell?.syncToolbar(pending);
+    scheduleCanvasSave();
+    setCanvasStatus("视频放大完成。");
+    return { ok: true, node_id: pendingId, task_id: task.id };
+  } catch (error) {
+    if (pending.isConnected && canvasState.activeBoardId === boardId) deleteCanvasNodes([pending]);
+    const message = error.name === "AbortError" ? "已停止等待。再次执行同一素材和倍率会继续查询原任务。" : error.message;
+    if (canvasState.activeBoardId === boardId) setCanvasStatus(message);
+    return fail(message);
+  } finally {
+    canvasImageToolJobs.delete(pendingId);
+  }
+}
 
 function findCanvasImageToolResultPoint(node, index = 0, { tool = "", displayWidth = 0 } = {}) {
   const bounds = getCanvasNodeBox(node);
@@ -19234,7 +19651,7 @@ function mountCanvasImageGeneratingOverlay(node, label) {
     overlay.innerHTML = `
       <span class="canvas-image-generating-grid" aria-hidden="true"></span>
       <div class="canvas-image-generating-meta">
-        <b data-image-generating-progress>生成中 0%</b>
+        <b data-image-generating-progress></b>
         <span aria-hidden="true">|</span>
         <button type="button" data-image-generating-cancel>取消</button>
       </div>
@@ -19242,7 +19659,7 @@ function mountCanvasImageGeneratingOverlay(node, label) {
     area.append(overlay);
   }
   overlay.querySelector("[data-image-generating-cancel]")?.setAttribute("aria-label", `取消${label}`);
-  setCanvasNodeStatus(node, "生成中 0%");
+  updateCanvasImageGeneratingProgress(node, 0, label === "扩图" ? "正在读取原图…" : "");
   return overlay;
 }
 
@@ -19272,9 +19689,9 @@ async function runCanvasImageTool(node, tool, options = {}) {
   const fail = (error, code = "tool_failed", state = "failed", extra = {}) => structured
     ? { ok: false, state, code, error, ...extra } : false;
   guard?.assertActive();
-  const source = resolveCanvasImageToolSource(node, {
-    preferOriginal: tool === "upscale" || tool === "outpaint",
-    requireOriginal: tool === "kandinsky-sr",
+  const source = tool === "klein-relight" ? resolveCanvasKleinRelightSource(node) : resolveCanvasImageToolSource(node, {
+    preferOriginal: tool === "upscale",
+    requireOriginal: ["kandinsky-sr", "outpaint", "klein-relight"].includes(tool),
   });
   if (!source) {
     setCanvasNodeStatus(node, "请先让节点上有一张图片再使用这个工具。");
@@ -19297,13 +19714,17 @@ async function runCanvasImageTool(node, tool, options = {}) {
   const apiUrl = ({
     upscale: UPSCALE2_API_URL,
     "kandinsky-sr": KANDINSKY_SR_API_URL,
+    "klein-relight": KLEIN_RELIGHT_API_URL,
     outpaint: OUTPAINT_API_URL,
     angle: QWEN_EDIT_ANGLE_API_URL,
   })[tool];
   if (!apiUrl) return fail("该画布工具暂不可用。", "plugin_unavailable", "unavailable");
-  const toolLabel = ({ upscale: "放大", "kandinsky-sr": "高清", outpaint: "扩图", angle: "换角度" })[tool];
+  const toolLabel = ({ upscale: "放大", "kandinsky-sr": "高清", "klein-relight": "溶图", outpaint: "扩图", angle: "换角度" })[tool];
   const action = tool === "upscale" || tool === "kandinsky-sr" ? "quality" : tool;
   const runButton = node.querySelector(`[data-flora-action="${action}"]`);
+  if (tool === "klein-relight" && [...canvasImageToolJobs.values()].some(job => job.sourceNode === node && job.tool === tool)) {
+    return fail("这张图片已有溶图任务在执行。", "task_running", "running");
+  }
   if (runButton) runButton.disabled = true;
   setCanvasNodeStatus(node, `提交 ComfyUI ${toolLabel}...`);
   // 结果节点先建出来，作为进行中的占位，进度和取消都挂在它身上。
@@ -19318,6 +19739,7 @@ async function runCanvasImageTool(node, tool, options = {}) {
   signal?.addEventListener("abort", abortJob, { once: true });
   let taskId = "";
   let submitted = false;
+  let requestId = "";
   let outpaintGeometry = null;
   canvasImageToolJobs.set(pendingId, { controller, node: pending, sourceNode: node, tool });
   mountCanvasImageGeneratingOverlay(pending, toolLabel);
@@ -19329,7 +19751,9 @@ async function runCanvasImageTool(node, tool, options = {}) {
   selectCanvasNode(pending);
   setCanvasNodeStatus(node, `${toolLabel}进行中，结果会落在新节点。`);
   try {
+    const progress = message => updateCanvasImageGeneratingProgress(pending, 0, message);
     let body;
+    let binarySnapshot;
     if (tool === "upscale") {
       body = {
         image: source.url,
@@ -19338,20 +19762,45 @@ async function runCanvasImageTool(node, tool, options = {}) {
       };
     } else if (tool === "kandinsky-sr") {
       body = { image: source.url, name: source.name, scale };
+    } else if (tool === "klein-relight") {
+      body = { image: source.url, name: source.name, source_asset_id: source.assetId,
+        source_node_id: node.dataset.id, board_id: canvasState.activeBoardId, profile: options.profile };
     } else if (tool === "outpaint") {
       outpaintGeometry = options.geometry || getCanvasComfyPadding(node);
-      const expanded = await createOutpaintAlphaInput(source.url, outpaintGeometry);
-      body = {
-        image: expanded.dataUrl,
-        name: "canvas_outpaint_alpha_input.png",
-        alphaMaskInput: true,
-        direction: "custom",
-        outputWidth: expanded.width,
-        outputHeight: expanded.height,
-        geometry: expanded.geometry,
-        prompt: options.prompt || "",
-      };
-      outpaintGeometry = Object.freeze({ ...expanded.geometry });
+      if (options.previous?.taskId) {
+        taskId = options.previous.taskId;
+        requestId = options.previous.requestId;
+        submitted = true;
+      } else {
+        const backend = options.backend || await requireCanvasQwenOutpaintBackend();
+        const binary = backend.binary_snapshot === true;
+        if (!binary && Math.max(outpaintGeometry.outputWidth || 0, outpaintGeometry.outputHeight || 0) > 5120) {
+          throw new Error("当前宿主仍使用旧版扩图接口。请在宿主更新后重试此构图。");
+        }
+        const expanded = await createOutpaintAlphaInput(source.url, outpaintGeometry, {
+          binary, onPrepare: () => progress("正在准备扩图素材…"),
+        });
+        outpaintGeometry = expanded.geometry;
+        body = {
+          name: "canvas_outpaint_alpha_input.png",
+          alphaMaskInput: true,
+          direction: "custom",
+          outputWidth: expanded.width,
+          outputHeight: expanded.height,
+          geometry: outpaintGeometry,
+          prompt: options.prompt || "",
+        };
+        if (binary) {
+          requestId = options.previous?.requestId || createId();
+          const metadata = new TextEncoder().encode(JSON.stringify({ geometry: body.geometry, prompt: body.prompt }));
+          if (metadata.byteLength > 64 * 1024) throw new Error("扩图补充提示词过长，请缩短后重试。");
+          const prefix = new DataView(new ArrayBuffer(4));
+          prefix.setUint32(0, metadata.byteLength);
+          binarySnapshot = new Blob([prefix.buffer, metadata, expanded.png], { type: "application/octet-stream" });
+        } else {
+          body.image = expanded.dataUrl;
+        }
+      }
     } else {
       const angle = getCanvasComfyQwenAngle(node);
       body = {
@@ -19364,21 +19813,47 @@ async function runCanvasImageTool(node, tool, options = {}) {
     }
     guard?.assertActive();
     if (controller.signal.aborted) throw new DOMException("已取消。", "AbortError");
-    submitted = true;
-    const response = await fetch(apiUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-      signal: controller.signal,
-    });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok || data.error) throw new Error(data.error || data.message || `${response.status} ${response.statusText}`);
-    if (!data.task_id) throw new Error("后端没有返回 ComfyUI 任务 ID。");
-    taskId = String(data.task_id);
-    const task = await waitForUpscaleTask(taskId, (value, message) => {
+    let mediaTask;
+    if (tool === "klein-relight") {
+      submitted = true;
+      mediaTask = await submitCanvasMediaTool(node, tool, body,
+        (value, message) => updateCanvasImageGeneratingProgress(pending, value, message), controller.signal);
+      taskId = mediaTask.id;
+    } else if (!taskId) {
+      if (tool === "outpaint") progress("正在上传扩图素材至 BenDo…");
+      submitted = true;
+      const response = await fetch(apiUrl, {
+        method: "POST",
+        headers: binarySnapshot
+          ? { "Content-Type": binarySnapshot.type, "X-BenDo-Outpaint-Id": requestId }
+            : { "Content-Type": "application/json" },
+        body: binarySnapshot || JSON.stringify(body),
+        signal: controller.signal,
+      }).catch(error => {
+        if (tool !== "outpaint" || error.name === "AbortError") throw error;
+        throw new Error(requestId
+          ? "上传扩图素材时连接中断。再次执行会沿用请求 ID，核对原任务。"
+          : "上传扩图素材时连接中断，旧版接口无法确认任务状态。请检查宿主和 ComfyUI 队列。");
+      });
+      binarySnapshot = null;
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || data.error) {
+        const reason = data.error || data.message || `HTTP ${response.status}`;
+        throw Object.assign(new Error(tool === "outpaint" ? `BenDo 接收扩图素材失败（${response.status}）：${reason}` : reason),
+          { retrySafe: response.status >= 400 && response.status < 500 });
+      }
+      if (!data.task_id) throw new Error("BenDo 没有返回任务 ID，无法确认扩图是否已受理。");
+      taskId = String(data.task_id);
+    }
+    if (tool === "outpaint") progress("BenDo 已接收，正在查询扩图任务状态…");
+    const task = mediaTask || await waitForUpscaleTask(taskId, (value, message) => {
       updateCanvasImageGeneratingProgress(pending, value, message);
       onProgress?.({ task_id: taskId, progress: value, state: "running" });
-    }, { signal: controller.signal });
+    }, {
+      signal: controller.signal,
+      outpaint: tool === "outpaint",
+      taskLabel: toolLabel,
+    });
     const images = (task.images || []).filter(Boolean);
     if (!images.length) throw new Error("ComfyUI 没有返回图片。");
     let dimensions;
@@ -19391,7 +19866,7 @@ async function runCanvasImageTool(node, tool, options = {}) {
       if (Math.max(dimensions.width, dimensions.height) !== resolution) {
         throw new Error(`超清产物像素未达到所选长边（实际 ${dimensions.width} × ${dimensions.height}）。`);
       }
-    } else if (tool === "kandinsky-sr") {
+    } else if (tool === "kandinsky-sr" || tool === "klein-relight") {
       const preview = await window.imageResources?.prepareCanvasSource(images[0]);
       if (preview) {
         preparedResults = [preview];
@@ -19433,7 +19908,9 @@ async function runCanvasImageTool(node, tool, options = {}) {
     const result = (src, index) => {
       const preview = anglePreviews?.[index] || preparedResults?.[index];
       return { src, name: `${toolLabel}结果${index ? ` ${index + 1}` : ""}.png`,
-        ...(preview ? { actualSize: { width: preview.width, height: preview.height } } : {}) };
+        ...(preview ? { actualSize: { width: preview.width, height: preview.height } } : {}),
+        ...(tool === "klein-relight" ? { toolMetadata: task.tool_metadata, assetId: task.asset_id } : {}),
+      };
     };
     writeCanvasImageToolResult(pending, result(images[0], 0), anglePreviews?.[0] || preparedResults?.[0]);
     applyCanvasNodeSize(pending);
@@ -19483,11 +19960,17 @@ async function runCanvasImageTool(node, tool, options = {}) {
     if (activateSource) selectCanvasNode(node);
     setCanvasNodeStatus(node, `${toolLabel}失败：${reason}`);
     setCanvasStatus(`${toolLabel}失败：${reason}`);
-    return fail(`${toolLabel}失败：${reason}`, error?.code || "tool_failed", "failed", { task_id: taskId, submission_attempted: submitted });
+    const retry = tool === "outpaint" && submitted && !error.retrySafe
+      ? { taskId, requestId, snapshot: JSON.stringify({ geometry: options.geometry, prompt: options.prompt || "" }) }
+      : undefined;
+    return fail(`${toolLabel}失败：${reason}`, error?.code || "tool_failed", "failed", {
+      task_id: taskId, submission_attempted: submitted, outpaint_retry: retry,
+    });
   } finally {
     signal?.removeEventListener("abort", abortJob);
     canvasImageToolJobs.delete(pendingId);
-    if (runButton) runButton.disabled = false;
+    if (tool === "klein-relight") window.CanvasFloraNodeShell?.syncToolbar?.(node);
+    else if (runButton) runButton.disabled = false;
   }
 }
 
@@ -19509,8 +19992,9 @@ async function getCanvasLlmVisionImages(node, materials = []) {
   const incoming = mergeCanvasPromptMaterials(materials, getCanvasIncomingRefs(node.dataset.id), "image");
   const converted = [];
   for (const ref of incoming) {
-    if (!ref.url) continue;
-    const value = ref.url.startsWith("data:") ? ref.url : await imageUrlToDataUrl(ref.url);
+    const url = ref.originalUrl || ref.url;
+    if (!url) continue;
+    const value = url.startsWith("data:") ? url : await imageUrlToDataUrl(url);
     converted.push({ name: ref.name || "参考图", value });
   }
   return materials.some(item => item.type === "image") ? [...converted, ...uploaded] : [...uploaded, ...converted];
@@ -19667,14 +20151,18 @@ function renderCanvasAudioGeneratorNode(node, state = {}) {
     getMentionPrompt: () => {
       const text = node.querySelector(".canvas-audio-generator-prompt")?.value || "";
       const mentions = readCanvasPromptMentions(node, text);
-      if (!mentions.length) return null;
+      if (!mentions.length) {
+        return getCanvasGenerationPrompt(node, window.CanvasAudioGenerator?.getPrompt(node) ?? text);
+      }
       let prompt = text;
+      const mentioned = new Set();
       for (const mention of mentions.slice().reverse()) {
         const { offset, label, type } = mention;
         const text = type === "text" ? resolveCanvasPromptMaterial(node, mention)?.text || "" : "";
+        if (text) mentioned.add(text);
         prompt = prompt.slice(0, offset) + text + prompt.slice(offset + label.length);
       }
-      return prompt;
+      return [...getCanvasIncomingTexts(node.dataset.id).filter(value => !mentioned.has(value)), prompt].filter(Boolean).join("\n\n");
     },
     getModels: () => canvasAudioModelCatalog,
     getPrompt: () => getCanvasGenerationPrompt(node, node.querySelector('.canvas-audio-generator-prompt')?.value),
@@ -19825,7 +20313,7 @@ function restoreCanvasImageHistorySnapshot(node, snapshot) {
         syncCanvasCustomSizeField(node);
       }
       if (resolution && snapshot.resolution) {
-        fillCanvasNodeResolutionSelect(resolution, snapshot.resolution, model, size?.value);
+        fillCanvasNodeResolutionSelect(resolution, snapshot.resolution, model, size?.value, snapshot.size);
         node.dataset.canvasResolution = resolution.value;
         if (resolution.value !== snapshot.resolution) missing.push("原始分辨率当前不可用");
       }
@@ -20534,6 +21022,9 @@ function serializeCanvasNode(node) {
   if (node.dataset.agentCreatedRunId) base.agentCreatedRunId = node.dataset.agentCreatedRunId;
   if (node.dataset.agentNodeIdentityKey) base.agentNodeIdentityKey = node.dataset.agentNodeIdentityKey;
   if (node.dataset.photoFidelity) base.photoFidelity = node.dataset.photoFidelity;
+  if (node.dataset.imageEngineSettings && getCanvasGenerationFamily(node) === "image") {
+    base.imageEngineSettings = readCanvasImageEngineSettings(node);
+  }
   if (node.dataset.photoSubmissionUncertain === "true") base.photoSubmissionUncertain = true;
   if (node.dataset.imageDependencyState) base.imageDependencyState = node.dataset.imageDependencyState;
   base.refOrder = getCanvasNodeRefOrder(node);
@@ -20649,6 +21140,9 @@ function serializeCanvasNode(node) {
       base.comfyTier = node.dataset.comfyTier || "";
       base.comfyPrompt = node.dataset.comfyPrompt || "";
       base.canvasGenerationPrompt = node.dataset.canvasGenerationPrompt || base.comfyPrompt;
+      if (node.dataset.imageSrc) base.imageSrc = node.dataset.imageSrc;
+      if (node.dataset.imageName) base.imageName = node.dataset.imageName;
+      if (node.dataset.originalSrc) base.originalSrc = node.dataset.originalSrc;
       base.resultSrc = node.dataset.resultSrc || "";
       base.resultDownloadUrl = node.dataset.resultDownloadUrl || "";
       base.comfyPadding = getCanvasComfyPadding(node);
@@ -21757,6 +22251,7 @@ function restoreCanvasBoardNode(item, board, context) {
   if (item.agentCreatedRunId) node.dataset.agentCreatedRunId = String(item.agentCreatedRunId);
   if (item.agentNodeIdentityKey) node.dataset.agentNodeIdentityKey = String(item.agentNodeIdentityKey);
   if (typeof item.photoFidelity === "string") node.dataset.photoFidelity = item.photoFidelity;
+  if (item.imageEngineSettings) node.dataset.imageEngineSettings = JSON.stringify(item.imageEngineSettings);
   if (item.photoSubmissionUncertain === true) node.dataset.photoSubmissionUncertain = "true";
   if (item.imageDependencyState) node.dataset.imageDependencyState = String(item.imageDependencyState);
   if (Array.isArray(item.refOrder)) setCanvasNodeRefOrder(node, item.refOrder);
@@ -21895,6 +22390,9 @@ function restoreCanvasBoardNode(item, board, context) {
     });
     node.dataset.comfyPrompt = item.comfyPrompt || item.prompt || "";
     node.dataset.canvasGenerationPrompt = item.canvasGenerationPrompt || node.dataset.comfyPrompt || "";
+    if (item.imageSrc) node.dataset.imageSrc = String(item.imageSrc);
+    if (item.imageName) node.dataset.imageName = String(item.imageName);
+    if (item.originalSrc) node.dataset.originalSrc = String(item.originalSrc);
     node.dataset.resultSrc = item.resultSrc || "";
     node.dataset.resultDownloadUrl = item.resultDownloadUrl || item.resultSrc || "";
     if (Array.isArray(item.refOrder)) setCanvasNodeRefOrder(node, item.refOrder);
@@ -21967,12 +22465,14 @@ function restoreCanvasBoardNode(item, board, context) {
       const size = node.querySelector(".canvas-node-size");
       if (size && item.size) {
         fillCanvasNodeSizeSelect(size, item.size, node.dataset.canvasModel || model?.value || item.model);
-        size.value = item.size;
+        if (!size.dataset.imageParameterMode) size.value = item.size;
         node.dataset.canvasSize = size.value || item.size;
       }
       const resolution = node.querySelector(".canvas-node-resolution");
-      if (resolution && item.resolution) {
-        resolution.value = item.resolution;
+      if (resolution && (item.resolution || size?.dataset.imageParameterMode === "ratio-resolution")) {
+        if (size?.dataset.imageParameterMode === "ratio-resolution") {
+          fillCanvasNodeResolutionSelect(resolution, item.resolution, model?.value, size.value, item.size);
+        } else resolution.value = item.resolution;
         node.dataset.canvasResolution = resolution.value;
       }
       syncCanvasMidjourneyOptions(node, node.dataset.canvasModel || model?.value || item.model || "", item.midjourneyParameters ? { ...item.midjourneyParameters, __replace: true } : {
@@ -22392,7 +22892,7 @@ async function createNewCanvasBoard(title = `画布 ${canvasState.boards.length 
   showCanvasEditor();
   dispatchCanvasBoardChanged();
   resetCanvasUndoHistory();
-  await saveCanvasBoardNow();
+      await saveCanvasBoardNow();
   await loadCanvasBoards();
   setCanvasStatus(`已新建：${boardTitle}`);
 }
@@ -23337,6 +23837,7 @@ function commitCanvasClipboard(clipboard) {
     const legacyComfyGenerator = isLegacyCanvasComfyGenerator(item);
     const node = createCanvasNode(legacyComfyGenerator ? "comfy" : getCanvasCreateKindFromSerialized(item.kind));
     idMap.set(String(item.id), node.dataset.id);
+    if (item.imageEngineSettings) node.dataset.imageEngineSettings = JSON.stringify(item.imageEngineSettings);
     node.dataset.nodeLabelId = String(item.nodeLabelId || "");
     node.dataset.nodeTitle = String(item.nodeTitle || "");
     node.dataset.x = String(Number(item.x || 0) + offset);
@@ -23451,6 +23952,9 @@ function commitCanvasClipboard(clipboard) {
       });
       node.dataset.comfyPrompt = item.comfyPrompt || item.prompt || "";
       node.dataset.canvasGenerationPrompt = item.canvasGenerationPrompt || node.dataset.comfyPrompt || "";
+      if (item.imageSrc) node.dataset.imageSrc = String(item.imageSrc);
+      if (item.imageName) node.dataset.imageName = String(item.imageName);
+      if (item.originalSrc) node.dataset.originalSrc = String(item.originalSrc);
       node.dataset.resultSrc = item.resultSrc || "";
       node.dataset.resultDownloadUrl = item.resultDownloadUrl || item.resultSrc || "";
       if (Array.isArray(item.refOrder)) setCanvasNodeRefOrder(node, item.refOrder);
@@ -23496,12 +24000,14 @@ function commitCanvasClipboard(clipboard) {
         const size = node.querySelector(".canvas-node-size");
         if (size && item.size) {
           fillCanvasNodeSizeSelect(size, item.size, node.dataset.canvasModel || model?.value || item.model);
-          size.value = item.size;
+          if (!size.dataset.imageParameterMode) size.value = item.size;
           node.dataset.canvasSize = size.value || item.size;
         }
         const resolution = node.querySelector(".canvas-node-resolution");
-        if (resolution && item.resolution) {
-          resolution.value = item.resolution;
+        if (resolution && (item.resolution || size?.dataset.imageParameterMode === "ratio-resolution")) {
+          if (size?.dataset.imageParameterMode === "ratio-resolution") {
+            fillCanvasNodeResolutionSelect(resolution, item.resolution, model?.value, size.value, item.size);
+          } else resolution.value = item.resolution;
           node.dataset.canvasResolution = resolution.value;
         }
       syncCanvasMidjourneyOptions(node, node.dataset.canvasModel || model?.value || item.model || "", item.midjourneyParameters ? { ...item.midjourneyParameters, __replace: true } : {
@@ -28868,7 +29374,8 @@ window.addEventListener("flora-media-action", async (event) => {
   // history selections and restored nodes; they do not populate image datasets.
   const audioResult = node.classList.contains("canvas-node-audio-generator")
     ? window.CanvasAudioGenerator?.serialize?.(node)?.result : null;
-  const source = audioResult?.url || audioResult?.src
+  const videoSource = resolveCanvasVideoToolSource(node);
+  const source = audioResult?.url || audioResult?.src || videoSource?.url
     || image?.getAttribute?.("data-original-src")
     || image?.getAttribute?.("src")
     || activeMember?.savedUrl
@@ -28890,7 +29397,7 @@ window.addEventListener("flora-media-action", async (event) => {
     if (source) {
       // Result nodes cover pictures, video and audio, so the saved name has to
       // carry the real media extension instead of always ending in .png.
-      const base = audioResult?.name || audioResult?.filename || image?.alt || activeMember?.name || node.dataset.imageName
+      const base = audioResult?.name || audioResult?.filename || videoSource?.name || image?.alt || activeMember?.name || node.dataset.imageName
         || node.dataset.mediaName || node.dataset.videoName || "素材";
       const mime = audioResult?.mimeType || audioResult?.contentType || activeMember?.mimeType || node.dataset.mediaMimeType || node.dataset.videoMimeType || "";
       void downloadAsset(source, canvasDownloadFileName(base, mime, source), event.detail?.trigger);
@@ -28917,7 +29424,7 @@ window.addEventListener("flora-media-action", async (event) => {
     return;
   }
   // 各工具拥有独立入口与清理生命周期，异步失败只回到所属节点。
-  if (["cutout", "crop", "outpaint", "angle", "upscale"].includes(action) && window.CanvasFeatureRegistry) {
+  if (["cutout", "crop", "outpaint", "angle", "upscale", "klein-relight", "video-upscale"].includes(action) && window.CanvasFeatureRegistry) {
     const registered = window.CanvasFeatureRegistry.hasTool?.(action) === true;
     const opened = await window.CanvasFeatureRegistry.openTool(action, {
       node, memberId: String(event.detail?.memberId || activeMember?.id || ""),
@@ -33274,8 +33781,8 @@ function getSnappedOutpaint2Padding() {
   };
 }
 
-async function createOutpaintAlphaInput(src, padding) {
-  const img = await loadImageElement(src);
+async function createOutpaintAlphaInput(src, padding, { binary = false, onPrepare } = {}) {
+  const img = await loadImageElement(src).catch(() => { throw new Error("无法读取扩图原图，请确认素材仍可访问。"); });
   const sourceWidth = img.naturalWidth || img.width || 1;
   const sourceHeight = img.naturalHeight || img.height || 1;
   const geometry = padding?.outputWidth
@@ -33299,9 +33806,10 @@ async function createOutpaintAlphaInput(src, padding) {
   if (geometry.sourceWidth !== sourceWidth || geometry.sourceHeight !== sourceHeight) {
     throw new Error("原图尺寸已变化，请重新打开扩图工具后重试。");
   }
-  if (Math.max(geometry.outputWidth, geometry.outputHeight) > 5120) {
-    throw new Error(`当前画幅 ${geometry.outputWidth} × ${geometry.outputHeight}px 超过工作流 5120px 长边上限。`);
+  if (!window.CanvasOutpaintGeometry.fitsRasterBudget(geometry)) {
+    throw new Error("原图和目标画布超过扩图像素内存预算，请缩小画幅。");
   }
+  onPrepare?.();
   const canvas = document.createElement("canvas");
   canvas.width = Math.round(geometry.outputWidth);
   canvas.height = Math.round(geometry.outputHeight);
@@ -33313,19 +33821,24 @@ async function createOutpaintAlphaInput(src, padding) {
   context.translate(geometry.imageX + sourceWidth / 2, geometry.imageY + sourceHeight / 2);
   context.rotate(geometry.rotation * Math.PI / 180);
   context.drawImage(img, -sourceWidth / 2, -sourceHeight / 2, sourceWidth, sourceHeight);
-  const png = await new Promise((resolve, reject) => canvas.toBlob(
-    blob => blob ? resolve(blob) : reject(new Error("无法编码本次扩图遮罩。")), "image/png",
-  ));
+  let png;
+  try {
+    png = await new Promise((resolve, reject) => canvas.toBlob(
+      blob => blob ? resolve(blob) : reject(new Error("无法编码本次扩图遮罩，请检查系统内存。")), "image/png",
+    ));
+  } finally {
+    canvas.width = canvas.height = 0;
+  }
   const snapshot = {
     ...geometry,
-    outputWidth: canvas.width,
-    outputHeight: canvas.height,
+    outputWidth: Math.round(geometry.outputWidth),
+    outputHeight: Math.round(geometry.outputHeight),
     padding: { ...geometry.padding },
   };
   return {
-    dataUrl: await fileToDataUrl(png),
-    width: canvas.width,
-    height: canvas.height,
+    ...(binary ? { png } : { dataUrl: await fileToDataUrl(png) }),
+    width: snapshot.outputWidth,
+    height: snapshot.outputHeight,
     padding: snapshot.padding,
     geometry: snapshot,
   };
@@ -34872,6 +35385,13 @@ function refreshImageSizeOptions(preferred = imageSizeInput.value) {
 }
 
 function getImageSizePresets(model) {
+  const profile = getCanvasImageCatalogModel(model).imageParameters;
+  if (profile) {
+    const values = profile.mode === "ratio-resolution" ? profile.ratios : profile.sizes;
+    const choices = values.map(value => ({ value, label: value === "auto" ? "Auto" : value.replace("x", "×") }));
+    if (profile.mode === "custom-size") choices.push({ value: "custom", label: "自定义尺寸..." });
+    return choices;
+  }
   let presets;
   if (isMidjourneyModel(model)) presets = MIDJOURNEY_IMAGE_RATIOS;
   else if (getImageModelPlatform(model) === "jimeng") presets = JIMENG_IMAGE_RATIOS;
@@ -35115,6 +35635,8 @@ function normalizeOpenAIImageCustomSize(value, model = imageModelInput.value) {
 }
 
 function isOpenAIImageCustomSize(value, model = imageModelInput.value) {
+  const profile = getCanvasImageCatalogModel(model).imageParameters;
+  if (profile && profile.mode !== "custom-size") return false;
   if (getImageModelPlatform(model) === "google") return false;
   return Boolean(normalizeOpenAIImageCustomSize(value, model));
 }
@@ -35235,11 +35757,24 @@ function isGptImage2LikeModel(model) {
   return value.includes("gpt-image-2") || label.includes("gpt-image-2") || family.includes("gpt-image-2");
 }
 function supportsSeparateImageResolution(model) {
+  const profile = getCanvasImageCatalogModel(model).imageParameters;
+  if (profile) return profile.mode === "ratio-resolution";
   const platform = getImageModelPlatform(model);
-  return platform === "google" || platform === "jimeng" || isGptImage2LikeModel(model);
+  return platform === "google" || platform === "jimeng" || isApimartImageTransportModel(model) || isGptImage2LikeModel(model);
+}
+function isApimartImageTransportModel(model) {
+  const entry = imageModelCatalog.find(item => item.id === model);
+  const host = String(entry?.providerHost || "").toLowerCase();
+  return entry?.providerProtocol === "openai"
+    && ["gemini", "apimart"].includes(String(entry.modelProtocolRuntime || IMAGE_MODEL_PROTOCOL_RUNTIMES[model] || entry.modelProtocol || "").toLowerCase())
+    && (host === "api.apimart.ai" || host.endsWith(".apimart.ai") || host === "apib.ai");
 }
 function normalizeImageSizeChoiceForModel(value, model = imageModelInput.value) {
   const text = String(value || "").trim().toLowerCase();
+  const profile = getCanvasImageCatalogModel(model).imageParameters;
+  if (profile?.mode === "ratio-resolution") {
+    return ImageResolutionRules.normalizeImageParameters(profile, text).size || profile.defaultSize;
+  }
   if (!isGptImage2LikeModel(model)) return value;
   if (!text || text === "auto" || text === "custom") return text || value;
   if (getCanvasSizeRatio(text) && !/^\d{2,5}x\d{2,5}$/.test(text)) return text;
@@ -35438,12 +35973,12 @@ function normalizeImageResolutionValues(values) {
 function normalizeImageResolutionValue(item) {
   const value = String(item || "").toLowerCase().replace(/px$/, "").replace(/k$/, "");
   if (value === "0.5" || value === "512") return "512";
-  if (["1", "2", "4"].includes(value)) return value;
+  if (["1", "2", "4", "8"].includes(value)) return value;
   return "";
 }
 
 function sortImageResolutionValues(values) {
-  const order = ["512", "1", "2", "4"];
+  const order = ["512", "1", "2", "4", "8"];
   return [...new Set(values.map(normalizeImageResolutionValue).filter(Boolean))]
     .sort((a, b) => order.indexOf(a) - order.indexOf(b));
 }

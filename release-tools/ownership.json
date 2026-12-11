@@ -14626,12 +14626,12 @@
       "inputs": [
         {
           "path": "host-sources/app/image-generation-service.js",
-          "size": 10034,
-          "sha256": "a1166c24ee33d031ceea34f04b3823f7fb697b8dd905bfa6cbc8de1e334dc884"
+          "size": 10522,
+          "sha256": "048257c4e9574c4d00d4a1f79be0f7f20496ca2adef0da5dedda225b6e159684"
         }
       ],
-      "size": 10034,
-      "sha256": "a1166c24ee33d031ceea34f04b3823f7fb697b8dd905bfa6cbc8de1e334dc884",
+      "size": 10522,
+      "sha256": "048257c4e9574c4d00d4a1f79be0f7f20496ca2adef0da5dedda225b6e159684",
       "origin": "current-runtime-source-promoted"
     },
     {
@@ -14686,12 +14686,12 @@
       "inputs": [
         {
           "path": "host-sources/app/image-model-catalog.js",
-          "size": 8942,
-          "sha256": "e84bf4c1b3fd65299de3bf75405a84e5ad9251c546fab0866f338dfe9d6af315"
+          "size": 9546,
+          "sha256": "1a857c79a552e6b08df93af75df0c771fa6e50636eed65de546015c4fa851237"
         }
       ],
-      "size": 8942,
-      "sha256": "e84bf4c1b3fd65299de3bf75405a84e5ad9251c546fab0866f338dfe9d6af315",
+      "size": 9546,
+      "sha256": "1a857c79a552e6b08df93af75df0c771fa6e50636eed65de546015c4fa851237",
       "origin": "current-runtime-source-promoted"
     },
     {
@@ -14776,12 +14776,12 @@
       "inputs": [
         {
           "path": "host-sources/app/image-resolution-rules.js",
-          "size": 20303,
-          "sha256": "923c7cd0a9517030e57d3812c442d6d73faa6d19e19f430136d94f4cf4e4f0cd"
+          "size": 20349,
+          "sha256": "8b43ee5ab5f75038c80021f6d0866e18e9f31902669b514dfd4cfbf5ebf2decb"
         }
       ],
-      "size": 20303,
-      "sha256": "923c7cd0a9517030e57d3812c442d6d73faa6d19e19f430136d94f4cf4e4f0cd",
+      "size": 20349,
+      "sha256": "8b43ee5ab5f75038c80021f6d0866e18e9f31902669b514dfd4cfbf5ebf2decb",
       "origin": "current-runtime-source-promoted"
     },
     {
@@ -15001,12 +15001,12 @@
       "inputs": [
         {
           "path": "neon-workbench/design-sources/media-protocol-adapters.js",
-          "size": 27866,
-          "sha256": "66bb90b49cf4d0b87b5d77efd6b2f5fd06f1dbd76a0a504342fd78b24a00c3a3"
+          "size": 34832,
+          "sha256": "8742f5a9699d10128fe9e99afc0a8c76b8252da01932f60f9f4e376d6abc17e7"
         }
       ],
-      "size": 27866,
-      "sha256": "66bb90b49cf4d0b87b5d77efd6b2f5fd06f1dbd76a0a504342fd78b24a00c3a3",
+      "size": 34832,
+      "sha256": "8742f5a9699d10128fe9e99afc0a8c76b8252da01932f60f9f4e376d6abc17e7",
       "origin": "existing-authoritative-source"
     },
     {
@@ -24871,12 +24871,12 @@
       "inputs": [
         {
           "path": "host-sources/app/protocol-center-ui.js",
-          "size": 29167,
-          "sha256": "029883292e961a9675eeb490042e5f83f532acf6b1c2b91637ec87be1c3e0d65"
+          "size": 32394,
+          "sha256": "3e4983b63c876870ba642875483173141a91a021bf9fcec86328a36a65c3c230"
         }
       ],
-      "size": 29167,
-      "sha256": "029883292e961a9675eeb490042e5f83f532acf6b1c2b91637ec87be1c3e0d65",
+      "size": 32394,
+      "sha256": "3e4983b63c876870ba642875483173141a91a021bf9fcec86328a36a65c3c230",
       "origin": "current-runtime-source-promoted"
     },
     {
@@ -24886,12 +24886,12 @@
       "inputs": [
         {
           "path": "host-sources/app/protocol-center.js",
-          "size": 12367,
-          "sha256": "e56ad05fd046ae234cddbd624ad4a71c01b93ff8326285a6d6128443ed42c7bb"
+          "size": 13169,
+          "sha256": "c8a9f8927093338b214d3be36ce73769715cc72dcbb17f0f6b7fdec60596b015"
         }
       ],
-      "size": 12367,
-      "sha256": "e56ad05fd046ae234cddbd624ad4a71c01b93ff8326285a6d6128443ed42c7bb",
+      "size": 13169,
+      "sha256": "c8a9f8927093338b214d3be36ce73769715cc72dcbb17f0f6b7fdec60596b015",
       "origin": "current-runtime-source-promoted"
     },
     {
@@ -24901,12 +24901,12 @@
       "inputs": [
         {
           "path": "host-sources/app/protocol-contracts.js",
-          "size": 5561,
-          "sha256": "52c558891b63554bc1a1f35c9fba3e14a3843fc3c684646743537f63871d214c"
+          "size": 5674,
+          "sha256": "95190312cc0767c25b7ac034660ddc57db55c23985e5859b0def2cc75d94a1a1"
         }
       ],
-      "size": 5561,
-      "sha256": "52c558891b63554bc1a1f35c9fba3e14a3843fc3c684646743537f63871d214c",
+      "size": 5674,
+      "sha256": "95190312cc0767c25b7ac034660ddc57db55c23985e5859b0def2cc75d94a1a1",
       "origin": "current-runtime-source-promoted"
     },
     {
@@ -24976,12 +24976,12 @@
       "inputs": [
         {
           "path": "host-sources/app/provider-catalog-http-api.js",
-          "size": 5541,
-          "sha256": "0ddb3009b7dd9925815d822e15439e8416b5d681540ec607ea8ca2e2dfa69a33"
+          "size": 5954,
+          "sha256": "3a79329058fbd631a90b11b7c50cf89f0f8bdaf472fba12b4a2d3492d905bc9e"
         }
       ],
-      "size": 5541,
-      "sha256": "0ddb3009b7dd9925815d822e15439e8416b5d681540ec607ea8ca2e2dfa69a33",
+      "size": 5954,
+      "sha256": "3a79329058fbd631a90b11b7c50cf89f0f8bdaf472fba12b4a2d3492d905bc9e",
       "origin": "current-runtime-source-promoted"
     },
     {
@@ -24991,12 +24991,12 @@
       "inputs": [
         {
           "path": "host-sources/app/provider-catalog-service.js",
-          "size": 7986,
-          "sha256": "47d00ce82ea8a3a244a676da4332645aeccb78b1bdfabeccb764035658035572"
+          "size": 8140,
+          "sha256": "a0d10e23c22205153a6e289e5643edfccd5cb5fde3e7a4c379d86361e588d7c5"
         }
       ],
-      "size": 7986,
-      "sha256": "47d00ce82ea8a3a244a676da4332645aeccb78b1bdfabeccb764035658035572",
+      "size": 8140,
+      "sha256": "a0d10e23c22205153a6e289e5643edfccd5cb5fde3e7a4c379d86361e588d7c5",
       "origin": "current-runtime-source-promoted"
     },
     {
@@ -25051,12 +25051,12 @@
       "inputs": [
         {
           "path": "neon-workbench/design-sources/provider-model-rules.js",
-          "size": 7980,
-          "sha256": "a0d04da55d378596660df05146fb1a3588258668a56a1459e7875489a2b72b8d"
+          "size": 7972,
+          "sha256": "44329506e58331e19e6ed5ff484ddad360f2ce6f705effc14020b1ac7c6be9f4"
         }
       ],
-      "size": 7980,
-      "sha256": "a0d04da55d378596660df05146fb1a3588258668a56a1459e7875489a2b72b8d",
+      "size": 7972,
+      "sha256": "44329506e58331e19e6ed5ff484ddad360f2ce6f705effc14020b1ac7c6be9f4",
       "origin": "existing-authoritative-source"
     },
     {
@@ -25066,12 +25066,12 @@
       "inputs": [
         {
           "path": "neon-workbench/design-sources/provider-protocol-engine.js",
-          "size": 73403,
-          "sha256": "7d9010012881206825935283771f59ea0b81584dd7674087534c9c9ce1cfbc86"
+          "size": 77148,
+          "sha256": "c0dff125ce2e54b858ddf96df0419cadd8bb9c253a8af43993c58cafe5b45c4b"
         }
       ],
-      "size": 73403,
-      "sha256": "7d9010012881206825935283771f59ea0b81584dd7674087534c9c9ce1cfbc86",
+      "size": 77148,
+      "sha256": "c0dff125ce2e54b858ddf96df0419cadd8bb9c253a8af43993c58cafe5b45c4b",
       "origin": "existing-authoritative-source"
     },
     {
@@ -25081,12 +25081,12 @@
       "inputs": [
         {
           "path": "neon-workbench/design-sources/provider-protocol-registry.js",
-          "size": 28800,
-          "sha256": "d781bc5d0bd03a6ba214637e9bbcc9c7e77d46ddc2663fc2ed5e683508710fbd"
+          "size": 34230,
+          "sha256": "e9ded65b084ee9dddad0c9ce0fb121c323fda00b0a7f96727d674c83d96f72e4"
         }
       ],
-      "size": 28800,
-      "sha256": "d781bc5d0bd03a6ba214637e9bbcc9c7e77d46ddc2663fc2ed5e683508710fbd",
+      "size": 34230,
+      "sha256": "e9ded65b084ee9dddad0c9ce0fb121c323fda00b0a7f96727d674c83d96f72e4",
       "origin": "existing-authoritative-source"
     },
     {
@@ -25126,12 +25126,12 @@
       "inputs": [
         {
           "path": "host-sources/app/provider-store.js",
-          "size": 14576,
-          "sha256": "0edacb0888ceb6c92533e3e71908a1781f4d5ee8602f89252e549c4a34e8709a"
+          "size": 14689,
+          "sha256": "ae0b4fd12a11025d70a9c7b4cb17c3d8e18b6612688d70fcbb3aaebd37ca02c0"
         }
       ],
-      "size": 14576,
-      "sha256": "0edacb0888ceb6c92533e3e71908a1781f4d5ee8602f89252e549c4a34e8709a",
+      "size": 14689,
+      "sha256": "ae0b4fd12a11025d70a9c7b4cb17c3d8e18b6612688d70fcbb3aaebd37ca02c0",
       "origin": "current-runtime-source-promoted"
     },
     {
@@ -26141,12 +26141,12 @@
       "inputs": [
         {
           "path": "host-sources/app/system-settings-ui.js",
-          "size": 118819,
-          "sha256": "6058a846ecb15a720f1b9a21d04afb7566aca144b385142b36826332282d2fb8"
+          "size": 142038,
+          "sha256": "987a8f5cb5f284f011a8c8805a9ba965b48b4aceea087b7805d297f5632333df"
         }
       ],
-      "size": 118819,
-      "sha256": "6058a846ecb15a720f1b9a21d04afb7566aca144b385142b36826332282d2fb8",
+      "size": 142038,
+      "sha256": "987a8f5cb5f284f011a8c8805a9ba965b48b4aceea087b7805d297f5632333df",
       "origin": "current-runtime-source-promoted"
     },
     {
@@ -26186,12 +26186,12 @@
       "inputs": [
         {
           "path": "host-sources/app/video-history-rules.js",
-          "size": 3239,
-          "sha256": "bf2b5a5f3a48e73e18eaefeb420c8a87a0b9964fcf9ba32de8f4c93bc0454a88"
+          "size": 3459,
+          "sha256": "b8769bfdcd6224fd7b1e317ca03707fa659c917a488f4ae3f631c94b175e9083"
         }
       ],
-      "size": 3239,
-      "sha256": "bf2b5a5f3a48e73e18eaefeb420c8a87a0b9964fcf9ba32de8f4c93bc0454a88",
+      "size": 3459,
+      "sha256": "b8769bfdcd6224fd7b1e317ca03707fa659c917a488f4ae3f631c94b175e9083",
       "origin": "current-runtime-source-promoted"
     },
     {
@@ -26418,6 +26418,216 @@
       "size": 10268,
       "sha256": "f11236803939fa560e623bf13be84da2e9a30573137cbe633aa968bb462fa801",
       "origin": "current-runtime-source-promoted"
+    },
+    {
+      "path": "klein-relight-workflow.cjs",
+      "owner": "comfyui",
+      "recipe": "copy",
+      "inputs": [
+        {
+          "path": "neon-workbench/design-sources/klein-relight-workflow.cjs",
+          "size": 13492,
+          "sha256": "0eb49d102edeaf955d35c7ee336d1da59fbd8c2b0bf894ef83698e7baacda0dc"
+        }
+      ],
+      "size": 13492,
+      "sha256": "0eb49d102edeaf955d35c7ee336d1da59fbd8c2b0bf894ef83698e7baacda0dc",
+      "origin": "existing-authoritative-source"
+    },
+    {
+      "path": "kandinsky-video-sr.cjs",
+      "owner": "comfyui",
+      "recipe": "copy",
+      "inputs": [
+        {
+          "path": "neon-workbench/design-sources/kandinsky-video-sr.cjs",
+          "size": 4653,
+          "sha256": "31e87cf2bfe4d11a4867f27c38a08ba8a18545ef33b9845617fad094afda19d7"
+        }
+      ],
+      "size": 4653,
+      "sha256": "31e87cf2bfe4d11a4867f27c38a08ba8a18545ef33b9845617fad094afda19d7",
+      "origin": "existing-authoritative-source"
+    },
+    {
+      "path": "workflows/klein-adaptive-lighting-relight.json",
+      "owner": "content-assets",
+      "recipe": "copy",
+      "inputs": [
+        {
+          "path": "host-sources/app/workflows/klein-adaptive-lighting-relight.json",
+          "size": 12740,
+          "sha256": "42b31237eff720cba82b750c1f434d40e922014f5e5e9e07b8ede36b35e5bae6"
+        }
+      ],
+      "size": 12740,
+      "sha256": "42b31237eff720cba82b750c1f434d40e922014f5e5e9e07b8ede36b35e5bae6",
+      "origin": "existing-authoritative-source"
+    },
+    {
+      "path": "workflows/kandinsky-video-sr-2.0.json",
+      "owner": "content-assets",
+      "recipe": "copy",
+      "inputs": [
+        {
+          "path": "host-sources/app/workflows/kandinsky-video-sr-2.0.json",
+          "size": 1802,
+          "sha256": "ba8bb31be51214f800db83a76b7c5a4f5caf0ef4e075eab018d10877caa0a477"
+        }
+      ],
+      "size": 1802,
+      "sha256": "ba8bb31be51214f800db83a76b7c5a4f5caf0ef4e075eab018d10877caa0a477",
+      "origin": "existing-authoritative-source"
+    },
+    {
+      "path": "media-video-metadata-service.js",
+      "owner": "comfyui",
+      "recipe": "copy",
+      "inputs": [
+        {
+          "path": "host-sources/app/media-video-metadata-service.js",
+          "size": 2876,
+          "sha256": "8f8af77c28057dfa28b922409ff264ffc615926ed63c7214343df6146c016a4f"
+        }
+      ],
+      "size": 2876,
+      "sha256": "8f8af77c28057dfa28b922409ff264ffc615926ed63c7214343df6146c016a4f",
+      "origin": "existing-authoritative-source"
+    },
+    {
+      "path": "vendor/mediainfo.js/LICENSE.txt",
+      "owner": "comfyui",
+      "recipe": "copy",
+      "inputs": [
+        {
+          "path": "host-sources/app/vendor/mediainfo.js/LICENSE.txt",
+          "size": 1305,
+          "sha256": "4997496865cae27ceba179fecb7c90fbe563f4e661fa17d038d3e2b008d2fdb5"
+        }
+      ],
+      "size": 1305,
+      "sha256": "4997496865cae27ceba179fecb7c90fbe563f4e661fa17d038d3e2b008d2fdb5",
+      "origin": "existing-authoritative-source"
+    },
+    {
+      "path": "vendor/mediainfo.js/dist/cjs/index.cjs",
+      "owner": "comfyui",
+      "recipe": "copy",
+      "inputs": [
+        {
+          "path": "host-sources/app/vendor/mediainfo.js/dist/cjs/index.cjs",
+          "size": 732,
+          "sha256": "1fc9994116740fbabe52eb89c2fd74d4deba977b4553b44925eca591842cff38"
+        }
+      ],
+      "size": 732,
+      "sha256": "1fc9994116740fbabe52eb89c2fd74d4deba977b4553b44925eca591842cff38",
+      "origin": "existing-authoritative-source"
+    },
+    {
+      "path": "vendor/mediainfo.js/dist/cjs/MediaInfo.cjs",
+      "owner": "comfyui",
+      "recipe": "copy",
+      "inputs": [
+        {
+          "path": "host-sources/app/vendor/mediainfo.js/dist/cjs/MediaInfo.cjs",
+          "size": 12140,
+          "sha256": "e0e86b0e25df2f6ee73c2e45894892cd2ad04a8e7dfd81002945614f683beca6"
+        }
+      ],
+      "size": 12140,
+      "sha256": "e0e86b0e25df2f6ee73c2e45894892cd2ad04a8e7dfd81002945614f683beca6",
+      "origin": "existing-authoritative-source"
+    },
+    {
+      "path": "vendor/mediainfo.js/dist/cjs/mediaInfoFactory.cjs",
+      "owner": "comfyui",
+      "recipe": "copy",
+      "inputs": [
+        {
+          "path": "host-sources/app/vendor/mediainfo.js/dist/cjs/mediaInfoFactory.cjs",
+          "size": 2875,
+          "sha256": "5186e27e5e916cb31547d591125a6948f7b644b11e91881af2c9d33cf5e6ed2e"
+        }
+      ],
+      "size": 2875,
+      "sha256": "5186e27e5e916cb31547d591125a6948f7b644b11e91881af2c9d33cf5e6ed2e",
+      "origin": "existing-authoritative-source"
+    },
+    {
+      "path": "vendor/mediainfo.js/dist/cjs/MediaInfoModule.cjs",
+      "owner": "comfyui",
+      "recipe": "copy",
+      "inputs": [
+        {
+          "path": "host-sources/app/vendor/mediainfo.js/dist/cjs/MediaInfoModule.cjs",
+          "size": 13603,
+          "sha256": "d7b7b7fc338eb4dad0fcf18af0193d9f7f7fb4aa48e873aee69ade5285c4339a"
+        }
+      ],
+      "size": 13603,
+      "sha256": "d7b7b7fc338eb4dad0fcf18af0193d9f7f7fb4aa48e873aee69ade5285c4339a",
+      "origin": "existing-authoritative-source"
+    },
+    {
+      "path": "vendor/mediainfo.js/dist/cjs/MediaInfoResult.cjs",
+      "owner": "comfyui",
+      "recipe": "copy",
+      "inputs": [
+        {
+          "path": "host-sources/app/vendor/mediainfo.js/dist/cjs/MediaInfoResult.cjs",
+          "size": 2784,
+          "sha256": "e95f92802a73980e16d9e37b653850a08b6e1fa4ba64cea7043ef6b4954559cf"
+        }
+      ],
+      "size": 2784,
+      "sha256": "e95f92802a73980e16d9e37b653850a08b6e1fa4ba64cea7043ef6b4954559cf",
+      "origin": "existing-authoritative-source"
+    },
+    {
+      "path": "vendor/mediainfo.js/dist/cjs/error.cjs",
+      "owner": "comfyui",
+      "recipe": "copy",
+      "inputs": [
+        {
+          "path": "host-sources/app/vendor/mediainfo.js/dist/cjs/error.cjs",
+          "size": 429,
+          "sha256": "61e7529c3d9abafa2e8d6894d4b9d73447e8b42f7fa6165b3a286877d5014823"
+        }
+      ],
+      "size": 429,
+      "sha256": "61e7529c3d9abafa2e8d6894d4b9d73447e8b42f7fa6165b3a286877d5014823",
+      "origin": "existing-authoritative-source"
+    },
+    {
+      "path": "vendor/mediainfo.js/dist/cjs/typeGuard.cjs",
+      "owner": "comfyui",
+      "recipe": "copy",
+      "inputs": [
+        {
+          "path": "host-sources/app/vendor/mediainfo.js/dist/cjs/typeGuard.cjs",
+          "size": 564,
+          "sha256": "ee43ab0d3d7471e427e28289059b539a65258a475225ae1205f23db057d7e49b"
+        }
+      ],
+      "size": 564,
+      "sha256": "ee43ab0d3d7471e427e28289059b539a65258a475225ae1205f23db057d7e49b",
+      "origin": "existing-authoritative-source"
+    },
+    {
+      "path": "vendor/mediainfo.js/dist/MediaInfoModule.wasm",
+      "owner": "comfyui",
+      "recipe": "copy",
+      "inputs": [
+        {
+          "path": "host-sources/app/vendor/mediainfo.js/dist/MediaInfoModule.wasm",
+          "size": 2637071,
+          "sha256": "8849ed8de015e78349a262f08ea9995ae67aa2af5678f80c011cb7e8117c46bd"
+        }
+      ],
+      "size": 2637071,
+      "sha256": "8849ed8de015e78349a262f08ea9995ae67aa2af5678f80c011cb7e8117c46bd",
+      "origin": "existing-authoritative-source"
     }
   ]
 }

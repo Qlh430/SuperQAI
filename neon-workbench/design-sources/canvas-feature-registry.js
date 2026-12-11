@@ -11,7 +11,7 @@
     const tools = new Map(), nodes = new Map();
     // Creation availability is independent of historical renderer/storage kinds.
     const available = id => isNodeCreationAllowed(id, releaseFlags);
-    const toolIds = new Set(['quality', 'upscale', 'kandinsky-sr', 'cutout', 'crop', 'outpaint', 'angle']);
+    const toolIds = new Set(['quality', 'upscale', 'kandinsky-sr', 'klein-relight', 'video-upscale', 'cutout', 'crop', 'outpaint', 'angle']);
     const nodeIds = new Set(['image-generator', 'video-generator', 'audio-generator', 'text', 'note', 'script-production', 'asset-upload', ...retired]);
     const idOf = definition => { const id = String(definition?.id || ''); if (!/^[a-z][a-z0-9-]*$/.test(id)) throw new Error('功能标识无效。'); return id; };
     function notify() { root.dispatchEvent?.(new root.CustomEvent('canvas:featureschange')); }

@@ -3,8 +3,13 @@
 const defaultCrypto = require("node:crypto");
 const defaultFs = require("node:fs");
 const path = require("node:path");
+const relight = require("./klein-relight-workflow.cjs");
+const videoSr = require("./kandinsky-video-sr.cjs");
 const QWEN_OUTPAINT_VERSION = "qwen2.1-turbo-outpaint-v1";
-const OUTPAINT_LONG_EDGE = 5120;
+const OUTPAINT_RASTER_BYTES = 512 * 1024 * 1024;
+const OUTPAINT_OUTPUT_BYTES = OUTPAINT_RASTER_BYTES / 2;
+const OUTPAINT_METADATA_BYTES = 64 * 1024;
+const OUTPAINT_UPLOAD_BYTES = OUTPAINT_OUTPUT_BYTES + 2 * 1024 * 1024;
 const KANDINSKY_SCALES = Object.freeze(["2x", "4x"]);
 const KANDINSKY_NODES = Object.freeze({
   "2": "KandinskyImageSRLoader", "3": "VAELoader", "4": "LoadImage",
@@ -20,6 +25,12 @@ function createComfyWorkflowTaskService({
   comfyClient,
   comfyBackgroundRemoval,
   getImageReferenceDimensions,
+  getImageDimensionsFromBuffer,
+  resolveOriginalVideo,
+  resolveOriginalImage,
+  maxMediaUploadBytes,
+  probeVideo,
+  checkVideoMetadata,
   runRunningHubOutpaintTask,
   readJson,
   sendJson,
@@ -77,6 +88,8 @@ function createComfyWorkflowTaskService({
   function getWorkflowFile(workflowType) {
     if (workflowType === "seedvr2") return workflowFiles.seedvr2;
     if (workflowType === "kandinsky-sr") return workflowFiles.kandinskySr;
+    if (workflowType === "klein-relight") return workflowFiles.kleinRelight;
+    if (workflowType === "kandinsky-video-sr") return workflowFiles.kandinskyVideoSr;
     if (workflowType === "shoe-swap") return workflowFiles.shoeSwap;
     if (workflowType === "outpaint") return workflowFiles.outpaint;
     if (workflowType === "runninghub-outpaint") return workflowFiles.runninghubOutpaint;
@@ -442,9 +455,57 @@ function createComfyWorkflowTaskService({
     });
   }
 
+  function readOutpaintSnapshot(req) {
+    return new Promise((resolve, reject) => {
+      const chunks = [];
+      let size = 0;
+      req.on("data", chunk => {
+        size += chunk.length;
+        if (size > OUTPAINT_UPLOAD_BYTES) {
+          chunks.length = 0;
+          reject(Object.assign(new Error("扩图 PNG 超过上传内存预算，请缩小扩图范围后重试。"), { status: 413 }));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      req.once("error", reject);
+      req.once("end", () => {
+        if (size > OUTPAINT_UPLOAD_BYTES) return;
+        try {
+          const body = Buffer.concat(chunks, size);
+          const length = body.length >= 4 ? body.readUInt32BE(0) : 0;
+          if (!length || length > OUTPAINT_METADATA_BYTES || length + 4 >= body.length) throw new Error();
+          const metadata = JSON.parse(body.toString("utf8", 4, 4 + length));
+          if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) throw new Error();
+          // Only the legacy JSON path accepts a configurable ComfyUI address.
+          resolve({ geometry: metadata.geometry, prompt: metadata.prompt, image: body.subarray(4 + length) });
+        } catch {
+          reject(Object.assign(new Error("扩图上传内容不完整或构图参数格式无效。"), { status: 400 }));
+        }
+      });
+    });
+  }
+
   async function handleUpscale(req, res, workflowType = "ttp") {
     try {
       const workflowFile = getWorkflowFile(workflowType);
+      const video = workflowType === "kandinsky-video-sr";
+      const blend = workflowType === "klein-relight";
+      if (req.method === "GET" && (video || blend)) {
+        try {
+          if (video) {
+            if (typeof probeVideo !== "function" || typeof checkVideoMetadata !== "function") throw new Error("宿主没有配置视频元数据验证组件。");
+            await checkVideoMetadata();
+          }
+          await prepareMediaToolWorkflow(workflowType, comfyClient.normalizeUrl());
+          sendJson(res, 200, { available: true, ...(video ? { scales: videoSr.SCALES } : {
+            profiles: Object.keys(relight.KLEIN_RELIGHT_PROFILES), workflow_version: relight.KLEIN_RELIGHT_VERSION,
+          }) });
+        } catch (error) {
+          sendJson(res, 503, { available: false, code: "plugin_unavailable", error: formatErrorMessage(error) });
+        }
+        return;
+      }
       if (req.method === "GET" && workflowType === "kandinsky-sr") {
         try {
           await prepareKandinskyWorkflow(comfyClient.normalizeUrl());
@@ -459,6 +520,7 @@ function createComfyWorkflowTaskService({
         sendJson(res, available ? 200 : 503, {
           available,
           workflow_version: QWEN_OUTPAINT_VERSION,
+          binary_snapshot: true,
           ...(available ? {} : { error: "开发宿主缺少 Qwen2.1 Turbo 扩图模板。" }),
         });
         return;
@@ -477,12 +539,19 @@ function createComfyWorkflowTaskService({
         return;
       }
       // 抠图默认不带工作流文件：运行时会按目标 ComfyUI 实际安装的抠图节点自动组装。
-      if (workflowType !== "remove-background" && !fs.existsSync(workflowFile)) {
+      if (workflowType !== "remove-background" && (!workflowFile || !fs.existsSync(workflowFile))) {
         sendJson(res, 500, { error: workflowType === "kandinsky-sr" ? "开发宿主缺少 KandinskySR 2.0 高清模板。" : `${workflowType} workflow file is missing.` });
         return;
       }
 
-      const payload = await readJson(req);
+      const binaryOutpaint = workflowType === "outpaint"
+        && req.headers?.["content-type"]?.split(";")[0] === "application/octet-stream";
+      const payload = binaryOutpaint ? await readOutpaintSnapshot(req) : await readJson(req);
+      if (video && (!videoSr.SCALES.includes(payload.scale) || typeof payload.video !== "string")
+          || blend && !Object.hasOwn(relight.KLEIN_RELIGHT_PROFILES, payload.profile)) {
+        sendJson(res, 400, { error: video ? "请选择 2x 或 4x 及有效的视频原件。" : "请选择轻度、中度或重度溶图。" });
+        return;
+      }
       if (workflowType === "kandinsky-sr" && !KANDINSKY_SCALES.includes(payload.scale ?? "4x")) {
         sendJson(res, 400, { error: "高清放大倍率仅支持 2x 或 4x。" });
         return;
@@ -491,15 +560,55 @@ function createComfyWorkflowTaskService({
         sendJson(res, 400, { error: "Missing person image or shoe image." });
         return;
       }
-      if (workflowType !== "shoe-swap" && !payload.image) {
+      if (!video && workflowType !== "shoe-swap" && !payload.image) {
         sendJson(res, 400, { error: "Missing image." });
         return;
       }
 
       cleanupWorkflowTasks();
-      const taskId = crypto.randomUUID();
+      const requestId = binaryOutpaint ? req.headers["x-bendo-outpaint-id"]
+        : video || blend ? payload.request_id : "";
+      if (requestId && !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(requestId)) {
+        sendJson(res, 400, { error: "任务请求 ID 无效。" });
+        return;
+      }
+      const taskId = requestId || crypto.randomUUID();
+      const existing = requestId && mediaTaskService.get(taskId);
+      if (existing) {
+        if (existing.workflow_type !== workflowType || existing.ownerUserId !== req.auth?.user?.id
+            || (video || blend) && !matchesMediaToolRequest(existing, payload)) {
+          sendJson(res, 409, { error: "任务请求 ID 已被占用。" });
+          return;
+        }
+        sendJson(res, 202, { task_id: taskId });
+        return;
+      }
+      if (video || blend) {
+        const resolve = video ? resolveOriginalVideo : resolveOriginalImage;
+        const source = await resolve(req.auth?.user?.id, video ? payload.video : payload.image);
+        payload.originalFile = source.file;
+        payload.source_asset_id = source.assetId;
+        // Resolving the asset can suspend on an ACL check. Recheck before reserving the ID.
+        const accepted = requestId && mediaTaskService.get(taskId);
+        if (accepted) {
+          if (accepted.workflow_type !== workflowType || accepted.ownerUserId !== req.auth?.user?.id
+              || !matchesMediaToolRequest(accepted, payload)) {
+            sendJson(res, 409, { error: "任务请求 ID 已被占用。" });
+          } else sendJson(res, 202, { task_id: taskId });
+          return;
+        }
+      }
+      if (binaryOutpaint) {
+        try { freezeOutpaintGeometry(payload); }
+        catch (error) {
+          sendJson(res, 400, { error: formatErrorMessage(error) });
+          return;
+        }
+      }
       mediaTaskService.set(taskId, {
         id: taskId,
+        ...(workflowType === "outpaint" || video || blend ? { workflow_type: workflowType, stage: "prepare" } : {}),
+        ...(video || blend ? { request_signature: mediaToolRequestSignature(payload) } : {}),
         ownerUserId: req.auth?.user?.id,
         status: "queued",
         progress: 5,
@@ -509,19 +618,24 @@ function createComfyWorkflowTaskService({
         images: [],
       });
 
-      const taskLabel = ({ "remove-background": "抠图", outpaint: "扩图", "kandinsky-sr": "高清" })[workflowType] || "放大";
+      const taskLabel = ({ "remove-background": "抠图", outpaint: "扩图", "kandinsky-sr": "高清",
+        "kandinsky-video-sr": "视频放大", "klein-relight": "溶图" })[workflowType] || "放大";
       runTask(taskId, { ...payload, workflowType }).catch((error) => {
         updateWorkflowTask(taskId, {
           status: "failed",
           progress: 0,
           message: `${taskLabel}失败：${formatErrorMessage(error)}`,
           error: formatErrorMessage(error),
+          ...(workflowType === "outpaint" ? { retry_safe: mediaTaskService.get(taskId)?.stage !== "submit"
+            && !mediaTaskService.get(taskId)?.prompt_id } : {}),
+          ...(video || blend ? { retry_safe: ["prepare", "upload"].includes(mediaTaskService.get(taskId)?.stage)
+            || error.retrySafe === true } : {}),
         });
       });
 
       sendJson(res, 202, { task_id: taskId });
     } catch (error) {
-      sendJson(res, 500, { error: formatErrorMessage(error) });
+      sendJson(res, error.statusCode || error.status || 500, { error: formatErrorMessage(error) });
     }
   }
 
@@ -537,13 +651,26 @@ function createComfyWorkflowTaskService({
       if (task.ownerUserId && task.ownerUserId !== req.auth?.user?.id) {
         sendJson(res, 403, { error: "无权访问此生成任务。" }); return;
       }
-      sendJson(res, 200, task);
+      if (task.request_signature) {
+        const { request_signature: _signature, ...publicTask } = task;
+        sendJson(res, 200, publicTask);
+      } else sendJson(res, 200, task);
     } catch (error) {
       sendJson(res, 500, { error: formatErrorMessage(error) });
     }
   }
 
+  function mediaToolRequestSignature(payload) {
+    return JSON.stringify([payload.video || payload.image, payload.scale || payload.profile, payload.source_node_id, payload.board_id]);
+  }
+
+  function matchesMediaToolRequest(task, payload) {
+    return task.request_signature === mediaToolRequestSignature(payload);
+  }
+
   async function runTask(taskId, payload) {
+    if (payload.workflowType === "klein-relight") return runKleinRelightTask(taskId, payload);
+    if (payload.workflowType === "kandinsky-video-sr") return runVideoSrTask(taskId, payload);
     if (payload.workflowType === "kandinsky-sr") {
       await runKandinskyTask(taskId, payload);
       return;
@@ -653,6 +780,106 @@ function createComfyWorkflowTaskService({
       message: "放大完成。",
       images,
       comfy: comfyUrl,
+    });
+  }
+
+  async function prepareMediaToolWorkflow(type, comfyUrl) {
+    const file = getWorkflowFile(type);
+    if (!file || !fs.existsSync(file)) throw new Error("当前宿主缺少任务工作流模板。");
+    const template = JSON.parse(fs.readFileSync(file, "utf8"));
+    const info = await comfyClient.fetchObjectInfo(comfyUrl);
+    if (type === "kandinsky-video-sr") return videoSr.prepareVideoSrWorkflow(template, info);
+    relight.assertKleinRelightCapabilities(template, info);
+    return template;
+  }
+
+  async function uploadOriginalMedia(taskId, comfyUrl, file, mime) {
+    const size = (await fs.promises.stat(file)).size;
+    if (!size || size > maxMediaUploadBytes) throw new Error("原件为空或超过宿主的媒体传输大小限制。");
+    const blob = await fs.openAsBlob(file, { type: mime });
+    const filename = makeUploadFilename(path.basename(file), makeUploadToken(taskId));
+    const uploaded = await comfyClient.uploadFile(comfyUrl, { blob, filename });
+    if (!uploaded?.name) throw new Error("ComfyUI 未返回上传文件名。");
+    return uploaded.subfolder ? `${uploaded.subfolder}/${uploaded.name}` : uploaded.name;
+  }
+
+  async function submitMediaTool(taskId, comfyUrl, workflow) {
+    updateWorkflowTask(taskId, { stage: "submit", message: "正在提交 ComfyUI 工作流…" });
+    const promptId = await comfyClient.submitPrompt(comfyUrl, workflow);
+    updateWorkflowTask(taskId, { stage: "generation", prompt_id: promptId, message: "ComfyUI 已接收任务，正在排队或执行…" });
+    const history = await comfyClient.waitForHistory(comfyUrl, promptId, state => updateWorkflowTask(taskId, state), { reportProgress: false });
+    return { promptId, history };
+  }
+
+  async function runKleinRelightTask(taskId, payload) {
+    const comfyUrl = comfyClient.normalizeUrl();
+    const profile = relight.KLEIN_RELIGHT_PROFILES[payload.profile];
+    if (!profile) throw new Error("溶图强度无效。");
+    updateWorkflowTask(taskId, { status: "running", message: "正在检查溶图工作流和原图…" });
+    const template = await prepareMediaToolWorkflow("klein-relight", comfyUrl);
+    const fileSize = (await fs.promises.stat(payload.originalFile)).size;
+    if (!fileSize || fileSize > maxMediaUploadBytes) throw new Error("原图为空或超过宿主的媒体传输大小限制。");
+    const source = getImageDimensionsFromBuffer(await fs.promises.readFile(payload.originalFile));
+    if (!source?.width || !source?.height) throw new Error("无法读取当前原图尺寸。");
+    const prefix = `klein_relight_${makeUploadToken(taskId)}`;
+    const seed = crypto.randomInt(0, 2 ** 32);
+    updateWorkflowTask(taskId, { stage: "upload", message: "正在上传原图到 ComfyUI…" });
+    const imageName = await uploadOriginalMedia(taskId, comfyUrl, payload.originalFile);
+    const workflow = relight.addKleinRelightGate(relight.buildKleinRelightWorkflow(template, {
+      profile: profile.id, seed, imageName, outputPrefix: prefix,
+    }));
+    const { promptId, history } = await submitMediaTool(taskId, comfyUrl, workflow);
+    const target = relight.extractRecognitionText(history, "63");
+    if (!history.outputs?.["19"]?.images?.length) {
+      throw Object.assign(new Error(!target || /\bunknown\b/i.test(target)
+        ? "未能识别可溶图的产品，已停止局部采样。"
+        : "产品定位未得到有效遮罩，或工作流未返回最终图片。"), { retrySafe: true });
+    }
+    const sample = await comfyClient.readHistoryImageDimensions(comfyUrl, history, "90004", getImageDimensionsFromBuffer);
+    if (!sample?.width || !sample?.height || Math.max(sample.width, sample.height) > 2048) {
+      throw new Error("无法验证溶图局部采样尺寸或采样长边超过 2048px。");
+    }
+    updateWorkflowTask(taskId, { stage: "save", message: "正在保存并核对原分辨率溶图结果…" });
+    const images = await comfyClient.saveHistoryImages(comfyUrl, history, `${prefix}_`, ["19"], { strictPreferred: true, lastOnly: true });
+    const output = images[0] && getImageReferenceDimensions(images[0]);
+    if (output?.width !== source.width || output?.height !== source.height) {
+      throw new Error("溶图输出尺寸与原始图片不一致，未写入画布。");
+    }
+    const owner = mediaTaskService.get(taskId)?.ownerUserId;
+    const asset = owner && await registerMedia(owner, { url: images[0], filename: path.basename(images[0]) }, "image/png", { source: "generated" });
+    updateWorkflowTask(taskId, { status: "success", progress: 100, message: "溶图完成。", images, asset_id: asset?.id,
+      tool_metadata: { workflowVersion: relight.KLEIN_RELIGHT_VERSION, promptId, profile: profile.id,
+        sourceAssetId: payload.source_asset_id, sourceNodeId: payload.source_node_id, prompt: template[profile.promptNode].inputs.value,
+        strengthModel: profile.strengthModel, steps: profile.steps, seed, source, sample, output },
+    });
+  }
+
+  async function runVideoSrTask(taskId, payload) {
+    const comfyUrl = comfyClient.normalizeUrl();
+    updateWorkflowTask(taskId, { status: "running", message: "正在检查视频放大工作流和源视频…" });
+    const template = await prepareMediaToolWorkflow("kandinsky-video-sr", comfyUrl);
+    const source = await probeVideo(payload.originalFile);
+    const target = videoSr.validateVideoSrSource(source, payload.scale);
+    const prefix = `kandinsky_video_sr_${makeUploadToken(taskId)}`;
+    updateWorkflowTask(taskId, { stage: "upload", message: "正在上传原视频到 ComfyUI…" });
+    const input = await uploadOriginalMedia(taskId, comfyUrl, payload.originalFile, "video/mp4");
+    const workflow = videoSr.buildVideoSrWorkflow(template, { scale: payload.scale, input, prefix: `video/${prefix}` });
+    const { promptId, history } = await submitMediaTool(taskId, comfyUrl, workflow);
+    updateWorkflowTask(taskId, { stage: "save", message: "正在保存视频并核对尺寸、帧率和音轨…" });
+    let output;
+    const videos = await comfyClient.saveHistoryVideos(comfyUrl, history, `${prefix}_`, ["24"], {
+      stream: true, maxBytes: maxMediaUploadBytes,
+      validate: async filename => {
+        output = await probeVideo(filename);
+        videoSr.validateVideoSrResult(source, output, target);
+      },
+    });
+    if (videos.length !== 1) throw new Error("ComfyUI 节点 24 未返回唯一的正式视频。");
+    const owner = mediaTaskService.get(taskId)?.ownerUserId;
+    const asset = owner && await registerMedia(owner, { url: videos[0], filename: path.basename(videos[0]) }, "video/mp4", { source: "generated" });
+    updateWorkflowTask(taskId, { status: "success", progress: 100, message: "视频放大完成。", videos, asset_id: asset?.id,
+      tool_metadata: { workflowVersion: videoSr.VERSION, promptId, scale: payload.scale,
+        sourceAssetId: payload.source_asset_id, sourceNodeId: payload.source_node_id, source, output, audioPreserved: output.audio.length > 0 },
     });
   }
 
@@ -1012,8 +1239,9 @@ function createComfyWorkflowTaskService({
 
   function freezeOutpaintGeometry(payload) {
     const input = payload?.geometry || {};
-    const prefix = String(payload.image || "").match(/^data:image\/png;base64,([A-Za-z0-9+/]{36})/i)?.[1];
-    const header = prefix ? Buffer.from(prefix, "base64") : Buffer.alloc(0);
+    const binary = Buffer.isBuffer(payload.image);
+    const prefix = !binary && String(payload.image || "").match(/^data:image\/png;base64,([A-Za-z0-9+/]{36})/i)?.[1];
+    const header = binary ? payload.image : prefix ? Buffer.from(prefix, "base64") : Buffer.alloc(0);
     if (header.length < 26 || header.toString("hex", 0, 8) !== "89504e470d0a1a0a"
       || header.toString("ascii", 12, 16) !== "IHDR" || header[25] !== 6) {
       throw new Error("扩图快照必须为带透明遮罩的 PNG，请重新打开扩图工具后提交。");
@@ -1055,6 +1283,10 @@ function createComfyWorkflowTaskService({
     if (![geometry.sourceWidth, geometry.sourceHeight, geometry.imageX, geometry.imageY, geometry.rotation].every(Number.isFinite)
       || geometry.sourceWidth < 1 || geometry.sourceHeight < 1) {
       throw new Error("原图尺寸与扩图边界不匹配，请重新打开扩图工具。");
+    }
+    if (4 * (geometry.sourceWidth * geometry.sourceHeight + outputWidth * outputHeight) > OUTPAINT_RASTER_BYTES
+      || 4 * outputWidth * outputHeight > OUTPAINT_OUTPUT_BYTES) {
+      throw new Error("原图和目标画布超过扩图像素内存预算，请缩小扩图范围后重试。");
     }
     const hasExtension = Object.values(geometry.padding).some(Boolean) || geometry.rotation % 90 !== 0;
     if (!hasExtension) throw new Error("当前没有扩图区域，请调整外框后再提交。");
@@ -1101,7 +1333,7 @@ function createComfyWorkflowTaskService({
     outpaint.inputs["遮罩"] = ["339", 1];
     outpaint.inputs["单位"] = "像素";
     for (const edge of ["左", "右", "上", "下"]) outpaint.inputs[edge] = 0;
-    outpaint.inputs["最大输出长边"] = OUTPAINT_LONG_EDGE;
+    outpaint.inputs["最大输出长边"] = Math.max(geometry.outputWidth, geometry.outputHeight);
     outpaint.inputs.gh_visual_ratio = "自由比例";
     delete outpaint.inputs.gh_visual_layout;
     mapped["337"].inputs["值"] = 2048;
@@ -1160,10 +1392,6 @@ function createComfyWorkflowTaskService({
   async function runOutpaintTask(taskId, payload) {
     const comfyUrl = comfyClient.normalizeUrl(payload.comfy_url);
     const geometry = freezeOutpaintGeometry(payload);
-    const longest = Math.max(geometry.outputWidth, geometry.outputHeight);
-    if (longest > OUTPAINT_LONG_EDGE) {
-      throw new Error(`当前构图为 ${geometry.outputWidth} × ${geometry.outputHeight}px，超过工作流 ${OUTPAINT_LONG_EDGE}px 长边上限。请调整扩图范围后重试，未上传图片。`);
-    }
     const workflowTemplate = JSON.parse(fs.readFileSync(workflowFiles.outpaint, "utf8"));
     const seed = Number(payload.seed || crypto.randomInt(1, 2147483647));
     const outputPrefix = `qwen_turbo_outpaint_${now()}_${taskId}`;
@@ -1176,19 +1404,43 @@ function createComfyWorkflowTaskService({
     }
     const missing = checkQwenOutpaintWorkflowCapabilities(workflow, objectInfo);
     if (missing.length) throw new Error(`当前 ComfyUI 缺少扩图节点或输入：${missing.join("、")}。未上传图片，也未提交任务。`);
+    const board = objectInfo[workflow["338"].class_type]?.input?.required;
+    const canvas = objectInfo.EmptyImage?.input?.required;
+    const bounds = [
+      [Math.max(geometry.outputWidth, geometry.outputHeight), board?.["最大输出长边"]?.[1]?.max],
+      [geometry.outputWidth, canvas?.width?.[1]?.max],
+      [geometry.outputHeight, canvas?.height?.[1]?.max],
+    ];
+    if (bounds.some(([value, max]) => Number.isFinite(max) && value > max)) {
+      throw new Error(`当前 ComfyUI 节点无法处理 ${geometry.outputWidth} × ${geometry.outputHeight}px 构图。未上传图片，也未提交任务。`);
+    }
     updateWorkflowTask(taskId, {
       status: "running",
       progress: 8,
+      stage: "upload",
       message: "工作流与扩图尺寸已核验，正在上传构图快照…",
       geometry,
       expected_dimensions: { width: geometry.outputWidth, height: geometry.outputHeight },
     });
-    const uploaded = await comfyClient.uploadDataUrl(comfyUrl, payload.image, `outpaint_${taskId}.png`);
+    let uploaded;
+    try {
+      const filename = `outpaint_${taskId}.png`;
+      uploaded = Buffer.isBuffer(payload.image)
+        ? await comfyClient.uploadFile(comfyUrl, { blob: new Blob([payload.image], { type: "image/png" }), filename })
+        : await comfyClient.uploadDataUrl(comfyUrl, payload.image, filename);
+    } catch (error) {
+      throw new Error(`上传扩图素材至 ComfyUI 失败：${formatErrorMessage(error)}`);
+    } finally {
+      delete payload.image;
+    }
     workflow["339"].inputs.image = uploaded.name;
-    updateWorkflowTask(taskId, { progress: 28, message: "正在提交 Qwen2.1 Turbo 扩图工作流…" });
-    const promptId = await comfyClient.submitPrompt(comfyUrl, workflow);
+    updateWorkflowTask(taskId, { stage: "submit", progress: 28, message: "正在提交 Qwen2.1 Turbo 扩图工作流…" });
+    let promptId;
+    try { promptId = await comfyClient.submitPrompt(comfyUrl, workflow); }
+    catch (error) { throw new Error(`无法确认 ComfyUI 是否接收扩图任务：${formatErrorMessage(error)}`); }
     updateWorkflowTask(taskId, {
       progress: 38,
+      stage: "generation",
       message: "ComfyUI 已接收 Qwen2.1 Turbo 扩图任务，正在处理…",
       prompt_id: promptId,
       seed,
@@ -1200,7 +1452,7 @@ function createComfyWorkflowTaskService({
       ...status,
       message: status.message || "ComfyUI 正在处理扩图，可能需要几分钟…",
     }));
-    updateWorkflowTask(taskId, { progress: 94, message: "扩图完成，正在保存结果…" });
+    updateWorkflowTask(taskId, { stage: "save", progress: 94, message: "扩图完成，正在保存结果…" });
     const images = await saveTaskImages(taskId, comfyUrl, history, `${outputPrefix}_`, ["331"], { strictPreferred: true, lastOnly: true, filenamePrefix: outputPrefix });
     if (!images.length) throw new Error("Qwen2.1 Turbo 扩图已完成，但没有找到保存节点 331 的输出图片。");
     const firstImage = images[0];

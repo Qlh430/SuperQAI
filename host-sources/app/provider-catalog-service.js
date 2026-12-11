@@ -1,6 +1,7 @@
 "use strict";
 
 const DefaultImageResolutionRules = require("./image-resolution-rules");
+const { imageParametersForModel } = require("./image-model-rules");
 const { summarizeProviderCatalogHealth } = require("./provider-catalog-health");
 
 function normalizeModelPrice(value) {
@@ -22,15 +23,18 @@ function catalogImagePresentation(model, imageCatalog) {
     throw new TypeError("Image catalog presentation requires the image model catalog.");
   }
   const jimeng = String(model?.providerProtocol || "").trim().toLowerCase() === "cli:jimeng";
+  const imageParameters = DefaultImageResolutionRules.normalizeImageParameterProfile(imageParametersForModel(model));
   return {
     providerProtocol: model.providerProtocol,
     providerHost: model.providerHost,
     modelProtocol: model.modelProtocol,
-    resolutions: imageCatalog.catalogImageResolutions(model, jimeng),
-    platform: jimeng ? "jimeng" : String(model.platform || ""),
+    modelProtocolRuntime: model.modelProtocolRuntime || model.modelProtocol,
+    resolutions: imageParameters?.resolutions || imageCatalog.catalogImageResolutions(model, jimeng),
+    ...(imageParameters ? { imageParameters } : {}),
+    platform: jimeng ? "jimeng" : imageCatalog.catalogImagePlatform(model),
     family: jimeng
       ? imageCatalog.normalizeJimengImageFamily("", model.modelId || model.id)
-      : String(model.family || ""),
+      : imageCatalog.normalizeImageModelFamily(model.family, model.modelId || model.id),
     price: normalizeModelPrice(model.price),
     parameterOverrides: model.parameterOverrides && typeof model.parameterOverrides === "object" && !Array.isArray(model.parameterOverrides)
       ? { ...model.parameterOverrides }
@@ -141,7 +145,7 @@ function createProviderCatalogService({
         latencyMs: health.latencyMs,
         lastUsedAt: health.lastUsedAt,
         healthRank: health.rank,
-        ...(capability === "image.generate" ? catalogImagePresentation(model, imageCatalog) : {}),
+        ...(["image.generate", "image.edit"].includes(capability) ? catalogImagePresentation(model, imageCatalog) : {}),
         ...(capability === "video.generate" ? catalogVideoPresentation(model, imageResolutionRules) : {}),
       };
     }).sort((left, right) => capability === "image.generate"

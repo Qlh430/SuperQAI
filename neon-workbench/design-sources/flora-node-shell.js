@@ -143,12 +143,14 @@
   const RUN_SELECTOR = ".canvas-node-run, .canvas-h3-run, .canvas-comfy-run, .canvas-api-video-run, .canvas-llm-run";
   const GENERATIVE_KINDS = new Set(["generator", "midjourney", "comfy", "video-api", "minimax-h3", "llm"]);
   const ASSET_KINDS = new Set(["upload", "video", "audio", "asset-video", "asset-audio", "asset-collection"]);
+  const VIDEO_TOOL_KINDS = new Set(["video", "asset-video", "video-api", "minimax-h3", "video-output"]);
 
   function getKind(node) {
     if (node?.classList.contains("canvas-node-audio-generator")) return "audio-generator";
     // 单图素材节点必须先判：节点目录会把 .canvas-node-asset-collection 命中成合集，
     // 那样抠图 / 裁剪 / 放大这些图片工具就不显示了。
     if (node?.classList.contains("canvas-node-asset-single-image")) return "upload";
+    if (node?.classList.contains("canvas-node-asset-single-video")) return "asset-video";
     const registered = root.AiOsCanvasNodeRegistry?.resolveKind?.(node);
     if (registered) return registered;
     const classes = node?.classList;
@@ -228,8 +230,10 @@
   function syncImagePreviewDimensions(node, preferSelection = false) {
     if (!node || (node.dataset.floraKind !== "generator" && !node.classList.contains("canvas-node-comfy"))) return;
     const size = node.querySelector(".canvas-node-size");
-    const raw = size?.value === "custom" ? node.dataset.canvasSize : size?.value || node.dataset.canvasSize || "";
-    const selected = String(raw).match(/^(\d+(?:\.\d+)?)\s*[:x]\s*(\d+(?:\.\d+)?)$/i);
+    const raw = node.classList.contains("canvas-node-comfy")
+      ? node.querySelector(".canvas-comfy-aspect")?.value || node.dataset.comfyAspectRatio || ""
+      : size?.value === "custom" ? node.dataset.canvasSize : size?.value || node.dataset.canvasSize || "";
+    const selected = String(raw).match(/^(\d+(?:\.\d+)?)\s*[:x]\s*(\d+(?:\.\d+)?)/i);
     const image = node.querySelector('.flora-node-result-area .canvas-node-result:not([hidden]) img');
     const source = image?.getAttribute("data-original-src") || image?.getAttribute("src") || "";
     const managed = image?.hasAttribute("data-canvas-original-src");
@@ -266,11 +270,10 @@
     state.raw = raw;
     state.source = source;
     state.intrinsic = intrinsic;
-    // Explicit choices shape the next generation immediately. A new result or
-    // decoded history image calibrates the surface to the actual pixels.
-    const ratio = same && !preferSelection ? state.ratio : selected && (preferSelection || selectionChanged && !newResult || !ready)
-      ? Number(selected[1]) / Number(selected[2])
-      : ready ? pixelWidth / pixelHeight
+    // Once a result exists, generation settings only describe future output.
+    // Keep the displayed surface tied to the current decoded image instead.
+    const ratio = ready ? pixelWidth / pixelHeight
+      : same && !preferSelection ? state.ratio
         : selected ? Number(selected[1]) / Number(selected[2]) : null;
     if (!(ratio > 0 && Number.isFinite(ratio))) return;
     state.ratio = ratio;
@@ -1152,7 +1155,7 @@
     syncShellLabel(node, META[getKind(node)]?.label || "节点");
     syncImageInformation(node);
     const audioResult = kind === "audio-generator" ? root.CanvasAudioGenerator?.serialize?.(node)?.result : null;
-    const resultSource = node.dataset.resultSrc || node.dataset.generationVideoSrc
+    const resultSource = node.dataset.resultSrc || node.dataset.generationVideoSrc || (kind === "video-output" && node.dataset.videoSrc)
       || audioResult?.url || audioResult?.src || "";
     const resultActions = shell.querySelectorAll('[data-flora-action="result-preview"], [data-flora-action="result-download"]');
     resultActions.forEach((button) => {
@@ -1172,6 +1175,10 @@
       const hasImage = Boolean(resultSource) || materialImage;
       imageTools.forEach((button) => { if (button.disabled !== !hasImage) button.disabled = !hasImage; });
     }
+    const relight = shell.querySelector('[data-flora-action="klein-relight"]');
+    if (relight) relight.disabled = !root.resolveCanvasKleinRelightSource?.(node);
+    const videoUpscale = shell.querySelector('[data-flora-action="video-upscale"]');
+    if (videoUpscale) videoUpscale.disabled = !root.resolveCanvasVideoToolSource?.(node);
     root.CanvasFeatureRegistry?.syncControls(shell);
   }
 
@@ -1401,6 +1408,7 @@
     ["outpaint", "扩图", "扩图", "expand"],
     ["angle", "换角度", "换角度", "rotate-3d"],
     ["redraw", "重绘", "局部重绘或移除图片区域", "brush"],
+    ["klein-relight", "溶图", "将产品自然融合到当前环境", "blend"],
   ]);
 
   function buildImageToolActions(node, toolbar, kind) {
@@ -1487,7 +1495,7 @@
     // Generated results download from the node toolbar. The old in-result
     // button sat in the same top-right corner as the history badge and covered
     // it. Keep this button hidden until the node actually holds a result.
-    if (GENERATIVE_KINDS.has(kind) || kind === "audio-generator") {
+    if (GENERATIVE_KINDS.has(kind) || kind === "audio-generator" || kind === "video-output") {
       // The image lightbox is the only preview surface, so 放大查看 belongs to
       // picture results. Downloads stay on every result node, including video
       // and audio, and the pair stays visible with a disabled state so the
@@ -1519,6 +1527,16 @@
         const imageTools = buildImageToolActions(node, toolbar, kind);
         imageTools.forEach((button) => { if (button.disabled) button.disabled = true; });
       }
+    }
+    if (VIDEO_TOOL_KINDS.has(kind)) {
+      const button = createAction("放大", "video-upscale", "视频放大", "expand");
+      const download = toolbar.querySelector('[data-flora-action="download"], [data-flora-action="result-download"]');
+      if (download) download.before(button);
+      else toolbar.append(button);
+      button.addEventListener("click", event => {
+        event.stopPropagation();
+        dispatchMediaAction(node, kind, "video-upscale", event.currentTarget);
+      });
     }
     const legacyRun = getLegacyAction(node, RUN_SELECTOR);
     const run = legacyRun ? createAction("运行", "run", "运行节点", "arrow-up") : null;
@@ -1700,7 +1718,7 @@
   function observe(node) {
     if (stateObservers.has(node)) return;
     const previewChanged = event => {
-      if (event.target.closest?.(".canvas-node-size, .canvas-node-model, .canvas-node-resolution, .canvas-custom-size-field")) {
+      if (event.target.closest?.(".canvas-node-size, .canvas-node-model, .canvas-node-resolution, .canvas-comfy-aspect, .canvas-custom-size-field")) {
         queueMicrotask(() => syncImagePreviewDimensions(node, true));
       }
     };
@@ -1715,6 +1733,7 @@
     };
     const observer = new MutationObserver((records) => {
       if (records.some((record) => record.type === "attributes" && record.attributeName === "class")) mirrorState(node);
+      if (records.some(record => record.type === "attributes" && record.attributeName !== "class")) syncLiveState(node);
       if (records.some((record) => record.type === "childList")) {
         let shell = node.querySelector(":scope > .flora-node-shell");
         // Legacy renderers replace node.innerHTML when media content changes.
@@ -1741,7 +1760,9 @@
         }
       }
     });
-    observer.observe(node, { attributes: true, attributeFilter: ["class"], childList: true });
+    observer.observe(node, { attributes: true, attributeFilter: ["class", "data-result-src",
+      "data-result-download-url", "data-image-src", "data-original-src", "data-generating",
+      "data-generation-video-src", "data-video-src", "data-video-active-id", "data-video-history", "data-asset-collection"], childList: true });
     stateObservers.set(node, observer);
   }
 

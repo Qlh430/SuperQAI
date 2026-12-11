@@ -88,4 +88,6 @@ for (const [width, height] of [[1600, 2400], [4096, 1080], [4101, 2879]]) {
     assertContained(geometry.resizeFrame(state, 'bottom-right', -1000, -700), '高分辨率图缩框后完整保留');
   }
 }
+const poster = geometry.setAspectRatio(geometry.createInitialGeometry(3936, 3936), 'source');
+assert.equal(geometry.snapshot(geometry.resizeFrame(poster, 'top-right', 1564, -1564)).outputWidth, 5500);
 console.log('扩图几何默认、比例、八控点、移动、旋转、复位通过。');

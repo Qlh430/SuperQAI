@@ -1,11 +1,14 @@
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
 const { spawn } = require('node:child_process');
 const { chromium } = require('playwright');
-const runtime = path.resolve(__dirname, '../AI-OS-Portable-1.0.5-win-x64/.ai-runtime/versions/1.0.5-win-x64/resources/app');
+const runtime = path.resolve(process.env.QA_RUNTIME_ROOT || path.join(__dirname, '../../AI-OS-Preview-Staging/video-hover-icon-centered-20261023-stage-r1/resources/app'));
 const output = path.resolve(__dirname, process.env.QA_OUTPUT_DIR || '../.design/image-tool-consistency-20261015');
+const comfyImagePath = process.env.QA_COMFY_IMAGE_PATH ? path.resolve(process.env.QA_COMFY_IMAGE_PATH) : '';
+const comfyResultUrl = comfyImagePath ? '/output/qa-comfy-existing.png' : '/output/qa-result.png';
 fs.mkdirSync(output, { recursive: true });
 const overrides = { 'script.js': 'script-before-save-bridge.js', 'canvas-asset-entry.js': 'canvas-asset-entry.js', 'background-removal-ui.js': 'background-removal-ui.js', 'flora-node-shell.js': 'flora-node-shell.js', 'flora-node-shell.css': 'flora-node-shell.css', 'flora-connection-interaction.js': 'flora-connection-interaction.js', 'neon-canvas-surface.css': 'neon-canvas-surface.css' };
 const server = http.createServer((req, res) => {
@@ -34,6 +37,7 @@ async function main() {
   fs.writeFileSync(path.join(output, 'test.pid'), String(process.pid));
   browser = await chromium.launch({ headless: true, executablePath: 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe' });
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+  page.setDefaultTimeout(Number(process.env.QA_TIMEOUT_MS || 30000));
   // Full-path compatibility only. Never set this in DOM/performance benchmarks.
   if (process.env.QA_COMPAT_FULL === '1') await page.addInitScript(() => {
     window.NeonCanvasPerformanceFlags = { ...(window.NeonCanvasPerformanceFlags || {}), representationManager: false, detailHydration: false, detailCulling: false };
@@ -51,8 +55,9 @@ async function main() {
   await page.goto('http://127.0.0.1:33199/', { waitUntil: 'domcontentloaded' });
   const png = await page.evaluate(() => { const c = document.createElement('canvas'); c.width = 800; c.height = 600; const ctx = c.getContext('2d'); ctx.fillStyle = '#775b40'; ctx.fillRect(0, 0, 800, 600); return c.toDataURL(); });
   for (const url of ['qa-source.png', 'qa-result.png', 'qa-second.png']) await page.route('**/' + url, r => r.fulfill({ contentType: 'image/png', body: Buffer.from(png.split(',')[1], 'base64') }));
-  await page.evaluate(async () => {
-    const modules = await AiOsModuleLoader.ensure(['canvas-runtime', 'canvas-node-generator']);
+  if (comfyImagePath) await page.route('**/qa-comfy-existing.png', route => route.fulfill({ path: comfyImagePath, contentType: 'image/png' }));
+  await page.evaluate(async comfyResultUrl => {
+    const modules = await AiOsModuleLoader.ensure(['canvas-runtime', 'canvas-node-generator', 'canvas-node-comfy']);
     if (modules?.ok === false) throw new Error(JSON.stringify(modules));
     await loadCanvasBoards(); canvasState.activeBoardId = 'qa-tools';
     const surface = document.createElement('div'); surface.id = 'neonEngineSurface';
@@ -63,10 +68,14 @@ async function main() {
     window.qaB = addCanvasImage('/output/qa-source.png', '另一张.png', { x: 750, y: 170 });
     window.qaGenerated = addCanvasImageGeneratorNode({ x: 1180, y: 170 }, { focus: false });
     updateCanvasGenerationResult(qaGenerated, { src: '/output/qa-result.png', savedUrl: '/output/qa-result.png', name: '生成结果.png' });
+    window.qaComfy = addCanvasComfyNode({ x: 950, y: 500 }, { focus: false });
+    updateCanvasGenerationResult(qaComfy, { src: comfyResultUrl, savedUrl: comfyResultUrl, name: 'ComfyUI 结果.png', assetId: 'qa-existing-comfy-asset' });
+    qaComfy.dataset.assetId = 'qa-existing-comfy-asset';
+    window.qaComfy = ensureCanvasNodeMounted(qaComfy.dataset.id);
     canvasState.scale = 1; canvasState.x = 0; canvasState.y = 0; applyCanvasTransformNow(); selectCanvasNode(qaA);
-  });
+  }, comfyResultUrl);
   await page.waitForFunction(() => qaA.querySelector('img')?.naturalWidth > 0);
-  await page.waitForFunction(() => qaGenerated.querySelector('.canvas-node-result img')?.naturalWidth > 0);
+  await page.waitForFunction(() => qaGenerated.dataset.resultSrc === '/output/qa-result.png');
   await check('节点工具栏只在单选时显示，多选无悬停或焦点例外', async () => {
     const states = await page.evaluate(async () => {
       const bars = () => [...document.querySelectorAll('#canvasPlane .flora-node-toolbar, #canvasPlane .canvas-group-tools')].filter(bar => getComputedStyle(bar).display !== 'none' && getComputedStyle(bar).visibility !== 'hidden').length;
@@ -115,7 +124,7 @@ async function main() {
     assert.equal(result.registered, true, JSON.stringify(result));
     await page.evaluate(() => closeCanvasImageToolInteractions());
   });
-  await check('生成结果图片的工具按钮可用且点击进入对应工具', async () => {
+  if (process.env.QA_ONLY_COMFY_IMAGE_TOOL_SOURCE !== '1') await check('生成结果图片的工具按钮可用且点击进入对应工具', async () => {
     const enabled = await page.evaluate(() => {
       selectCanvasNode(qaGenerated);
       window.CanvasFloraNodeShell.syncToolbar(qaGenerated);
@@ -134,6 +143,97 @@ async function main() {
     await page.waitForFunction(() => Boolean(document.querySelector('#canvasInlineCrop')));
     await page.evaluate(() => closeCanvasImageToolInteractions());
   });
+  await check('ComfyUI 结果节点的抠图和裁剪使用当前结果原图', async () => {
+    const source = await page.evaluate(() => {
+      window.qaComfy = ensureCanvasNodeMounted(qaComfy.dataset.id);
+      qaComfy.dataset.assetId = 'qa-existing-comfy-asset';
+      selectCanvasNode(qaComfy);
+      const resolved = getCanvasCropWorkbenchSource(qaComfy);
+      return resolved && { src: resolved.src, savedUrl: resolved.savedUrl, name: resolved.name, assetId: resolved.assetId || '' };
+    });
+    assert.deepEqual(source, {
+      src: comfyResultUrl,
+      savedUrl: comfyResultUrl,
+      name: 'ComfyUI 生成',
+      assetId: 'qa-existing-comfy-asset',
+    });
+
+    const cutoutInput = await page.evaluate(async () => {
+      window.qaComfy = ensureCanvasNodeMounted(qaComfy.dataset.id);
+      qaComfy.dataset.assetId = 'qa-existing-comfy-asset';
+      const ui = BackgroundRemovalUi;
+      let options;
+      window.BackgroundRemovalUi = { open: async value => { options = value; return true; }, close: () => {} };
+      try { await openCanvasCutoutWorkbench(qaComfy); }
+      finally { window.BackgroundRemovalUi = ui; }
+      return { source: options?.source, savedUrl: options?.savedUrl, name: options?.name, width: options?.width, height: options?.height };
+    });
+    assert.deepEqual(cutoutInput, {
+      source: comfyResultUrl,
+      savedUrl: comfyResultUrl,
+      name: 'ComfyUI 生成',
+      width: 0,
+      height: 0,
+    });
+    await page.evaluate(() => closeCanvasImageToolInteractions());
+
+    const cropOpened = await page.evaluate(() => {
+      window.qaComfy = ensureCanvasNodeMounted(qaComfy.dataset.id);
+      return openCanvasInlineCrop(qaComfy);
+    });
+    const crop = await page.evaluate(() => {
+      const image = document.querySelector('#canvasInlineCrop .canvas-inline-crop-source');
+      const stage = document.querySelector('#canvasInlineCrop [data-crop-stage]');
+      const view = document.querySelector('#canvasInlineCrop [data-crop-view]');
+      return {
+      exists: Boolean(document.querySelector('#canvasInlineCrop')),
+      source: image?.getAttribute('src') || '',
+      width: image?.naturalWidth || 0,
+      height: image?.naturalHeight || 0,
+      visibility: image ? getComputedStyle(image).visibility : '',
+      imageRect: image ? (() => { const r=image.getBoundingClientRect(); return {width:r.width,height:r.height,left:r.left,top:r.top}; })() : null,
+      stageRect: stage ? (() => { const r=stage.getBoundingClientRect(); return {width:r.width,height:r.height,left:r.left,top:r.top}; })() : null,
+      viewRect: view ? (() => { const r=view.getBoundingClientRect(); return {width:r.width,height:r.height,left:r.left,top:r.top}; })() : null,
+      nodeConnected: qaComfy.isConnected,
+      nodeStatus: qaComfy.querySelector('.canvas-node-status, .flora-node-status')?.textContent || '',
+      resolved: getCanvasCropWorkbenchSource(qaComfy),
+    }; });
+    assert.equal(cropOpened, true, JSON.stringify(crop));
+    assert.equal(crop.exists, true);
+    await page.waitForFunction(() => {
+      const image = document.querySelector('#canvasInlineCrop .canvas-inline-crop-source');
+      return image?.naturalWidth > 0 && image?.naturalHeight > 0;
+    });
+    const cropDimensions = await page.locator('#canvasInlineCrop .canvas-inline-crop-source').evaluate(image => [image.naturalWidth, image.naturalHeight]);
+    assert.equal(crop.source, comfyResultUrl);
+    const referenceDimensions = await page.evaluate(async url => {
+      const image = await loadImageElement(url);
+      return [image.naturalWidth, image.naturalHeight];
+    }, comfyResultUrl);
+    assert.deepEqual(cropDimensions, referenceDimensions);
+    const cropVisibility = crop.visibility;
+    assert.equal(cropVisibility, 'visible', '裁剪面板必须显示当前结果原图');
+    if (comfyImagePath) await page.screenshot({ path: path.join(output, 'comfy-crop-source.png') });
+    await page.evaluate(() => closeCanvasImageToolInteractions());
+    if (comfyImagePath) {
+      const evidence = {
+        sourceFile: path.basename(comfyImagePath),
+        sha256: crypto.createHash('sha256').update(fs.readFileSync(comfyImagePath)).digest('hex'),
+        sourceUrl: comfyResultUrl,
+        dimensions: referenceDimensions,
+        cutoutInput,
+        cropInput: { url: crop.source, dimensions: cropDimensions },
+      };
+      fs.writeFileSync(path.join(output, 'comfy-image-source-evidence.json'), JSON.stringify(evidence, null, 2));
+    }
+  });
+  if (process.env.QA_ONLY_COMFY_IMAGE_TOOL_SOURCE === '1') {
+    const report = { checks, failures, errors };
+    console.log(JSON.stringify(report, null, 2));
+    assert.deepEqual(errors, []);
+    assert.deepEqual(failures, []);
+    return;
+  }
   await check('扩图只显示扩图执行栏，不显示通用生成操作区', async () => {
     await page.evaluate(() => { closeCanvasImageToolInteractions(); selectCanvasNode(qaGenerated); });
     await page.locator('[data-flora-action="outpaint"]').last().click();
@@ -408,5 +508,5 @@ async function main() {
   const report = { checks, failures, errors }; fs.writeFileSync(path.join(output, process.env.QA_DEPLOYED === '1' ? 'deployed-report.json' : 'source-report.json'), JSON.stringify(report, null, 2));
   console.log(JSON.stringify(report, null, 2)); assert.deepEqual(errors, []); assert.deepEqual(failures, []);
 }
-main().catch(e => { console.error(e.message); process.exitCode = 1; }).finally(async () => { await browser?.close(); server.close(); });
+main().catch(e => { console.error(e.stack || e.message); process.exitCode = 1; }).finally(async () => { await browser?.close(); server.close(); });
 

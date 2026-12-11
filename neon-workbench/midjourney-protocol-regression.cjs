@@ -11,7 +11,8 @@ function loadRules() {
 }
 const moduleObject = { exports: {} };
 vm.runInNewContext(fs.readFileSync(path.join(source, 'media-protocol-adapters.js'), 'utf8'), {
-  require: name => name === './midjourney-parameter-rules' ? loadRules() : require(path.join(runtime, name)),
+  require: name => name.startsWith('node:') ? require(name)
+    : name === './midjourney-parameter-rules' ? loadRules() : require(path.join(runtime, name)),
   module: moduleObject, exports: moduleObject.exports, URL, AbortController, setTimeout, clearTimeout,
 });
 const adapters = moduleObject.exports.createMediaProtocolAdapters({ wait: async () => {} });

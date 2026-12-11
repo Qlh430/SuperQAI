@@ -249,6 +249,7 @@
       // 分辨率档跟着比例换算：同一个 2K，16:9 与 1:1 提交的 MP 不是一个数。
       syncComfyMegapixelOptions(node, aspectSelect, megapixelsSelect);
       updateCanvasComfyHint(node);
+      window.CanvasFloraNodeShell?.syncImagePreview?.(node, true);
       scheduleCanvasSave?.(node);
     });
 

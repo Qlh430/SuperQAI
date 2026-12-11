@@ -19,7 +19,7 @@
     "gemini-3.1-flash-image": ["1:1", "1:4", "1:8", "2:3", "3:2", "3:4", "4:1", "4:3", "4:5", "5:4", "8:1", "9:16", "16:9", "21:9"],
     default: ["1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9"],
   };
-  const RESOLUTION_ORDER = ["512", "1", "2", "4"];
+  const RESOLUTION_ORDER = ["512", "1", "2", "4", "8"];
   // Dreamina takes a ratio plus a quality flag. Its own ratios and its
   // per-model quality ladders are narrower than the generic OpenAI ladder, so
   // they are modelled explicitly instead of being validated as pixel sizes.
@@ -151,7 +151,7 @@
     const raw = String(value || "").trim().toLowerCase().replace(/px$/, "").replace(/k$/, "");
     if (raw === "auto") return "auto";
     if (raw === "0.5" || raw === "512") return "512";
-    if (OPENAI_LEVELS.includes(raw)) return raw;
+    if (RESOLUTION_ORDER.includes(raw)) return raw;
     return "";
   }
 
@@ -186,6 +186,52 @@
     const match = String(value || "").trim().toLowerCase().match(/^(\d{2,5})x(\d{2,5})$/);
     if (!match) return null;
     return { width: Number(match[1]), height: Number(match[2]) };
+  }
+
+  function normalizeImageParameterProfile(profile) {
+    if (!profile || !["ratio-resolution", "fixed-size", "custom-size"].includes(profile.mode)) return null;
+    const ratios = Array.isArray(profile.ratios)
+      ? [...new Set(profile.ratios.filter(value => typeof value === "string" && (value === "auto" || parseRatio(value))))]
+      : [];
+    const sizes = Array.isArray(profile.sizes)
+      ? [...new Set(profile.sizes.filter(value => typeof value === "string" && (value === "auto" || parsePixelSize(value))))]
+      : [];
+    const resolutions = Array.isArray(profile.resolutions)
+      ? [...new Set(profile.resolutions.map(normalizeResolutionLevel).filter(level => RESOLUTION_ORDER.includes(level)))]
+      : [];
+    const options = profile.mode === "ratio-resolution" ? ratios : sizes;
+    if (profile.mode === "ratio-resolution" && (!ratios.length || !resolutions.length)) return null;
+    if (profile.mode === "fixed-size" && !sizes.length) return null;
+    const requestedDefault = normalizeResolutionLevel(profile.defaultResolution);
+    return {
+      mode: profile.mode,
+      ratios,
+      sizes,
+      resolutions: profile.mode === "ratio-resolution" ? resolutions : [],
+      defaultSize: options.includes(profile.defaultSize) ? profile.defaultSize : options[0] || "custom",
+      defaultResolution: resolutions.includes(requestedDefault) ? requestedDefault : resolutions[0] || "",
+    };
+  }
+
+  const LEGACY_PIXEL_PRESETS = {
+    "1024x1024": ["1:1", "1"], "1536x1024": ["3:2", "1"], "1024x1536": ["2:3", "1"],
+    "2048x2048": ["1:1", "2"], "2048x1152": ["16:9", "2"], "1152x2048": ["9:16", "2"],
+    "3840x2160": ["16:9", "4"], "2160x3840": ["9:16", "4"],
+  };
+
+  function normalizeImageParameters(profile, size, resolution) {
+    const raw = String(size || "").trim().toLowerCase();
+    const labeled = raw.match(/^(1|2|4|8)k\s+(\d+:\d+)$/);
+    const legacy = LEGACY_PIXEL_PRESETS[raw] || (labeled ? [labeled[2], labeled[1]] : null);
+    const ratio = legacy?.[0] || raw || profile.defaultSize;
+    const supplied = String(resolution || "").trim().toLowerCase();
+    const explicit = normalizeResolutionLevel(supplied);
+    const chosen = explicit && explicit !== "auto" ? explicit : legacy?.[1] || profile.defaultResolution;
+    const conflict = legacy && explicit && explicit !== "auto" && explicit !== legacy[1];
+    return {
+      size: profile.ratios.includes(ratio) ? ratio : "",
+      resolution: !conflict && (!supplied || explicit) && profile.resolutions.includes(chosen) ? chosen : "",
+    };
   }
 
   function roundImageEdge(value) {
@@ -267,7 +313,7 @@
     const host = String(input.providerHost || "").trim().toLowerCase();
     // Dreamina is the third transport that takes a ratio plus a quality flag
     // instead of pixel dimensions.
-    return ["apimart", "cli:jimeng"].includes(protocol) || ["api.apimart.ai", "apib.ai"].includes(host);
+    return ["apimart", "apimart-image", "cli:jimeng"].includes(protocol) || ["api.apimart.ai", "apib.ai"].includes(host);
   }
 
   function getRatioResolutionCompatibility(input, choice, configured) {
@@ -365,11 +411,26 @@
   }
 
   function getCompatibility(input = {}) {
+    const profile = input.imageParameters;
+    if (profile?.mode === "ratio-resolution") {
+      const { size, resolution } = normalizeImageParameters(profile, input.ratio, input.resolution);
+      if (!size) return unsupportedResult("", "当前模型不支持此画幅，请重新选择比例。");
+      if (!resolution) return unsupportedResult("", "当前分辨率与旧尺寸冲突或已不可用，请重新选择分辨率。");
+      return { supported: true, requestedSize: size, level: resolution, reason: "", alternative: null, parameterMode: profile.mode };
+    }
+    if (profile?.mode === "fixed-size" || profile?.mode === "custom-size") {
+      const size = String(input.ratio || profile.defaultSize).trim().toLowerCase();
+      const pixels = parsePixelSize(size);
+      if (!profile.sizes.includes(size) && (profile.mode !== "custom-size" || !validateOpenAiDimensions(pixels?.width, pixels?.height).supported)) {
+        return unsupportedResult("", "当前模型不支持此像素尺寸，请检查宽高及总像素。");
+      }
+      return { supported: true, requestedSize: size, level: "auto", reason: "", alternative: null, parameterMode: profile.mode };
+    }
     const platform = String(input.platform || "").trim().toLowerCase();
     const choice = parseResolutionChoice(input.resolution || "1");
     const configured = normalizeConfiguredResolutions(input.configuredResolutions);
     if (!choice.value) return unsupportedResult("", "无法识别当前分辨率");
-    if (platform === "openai" && usesRatioResolutionTransport(input)) {
+    if (["openai", "google", "apimart"].includes(platform) && usesRatioResolutionTransport(input)) {
       return getRatioResolutionCompatibility(input, choice, configured);
     }
     if (platform === "openai") return getOpenAiCompatibility(input, choice, configured);
@@ -405,6 +466,11 @@
   }
 
   function getResolutionChoices(input = {}) {
+    if (input.imageParameters?.mode === "ratio-resolution") {
+      return input.imageParameters.resolutions.map(level => ({
+        value: level, label: formatResolutionLabel(level), level, disabled: false, reason: "",
+      }));
+    }
     const platform = String(input.platform || "").trim().toLowerCase();
     const family = normalizeFamily(input.family) || (platform === "google" ? "gemini-3.1-flash-image" : "");
     const ratio = String(input.ratio || "auto").trim().toLowerCase();
@@ -456,6 +522,8 @@
     getResolutionChoices,
     normalizeFamily,
     parseResolutionChoice,
+    normalizeImageParameterProfile,
+    normalizeImageParameters,
     validateOpenAiDimensions,
     videoResolutionsFor,
     videoDurationRangeFor,

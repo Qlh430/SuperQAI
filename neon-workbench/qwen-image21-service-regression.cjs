@@ -44,6 +44,13 @@ function buildService({ onSubmit, requestBody = {}, onResponse, workflowOverride
       uploadedInputs.push(dataUrl)
       return uploaded
     },
+    uploadFile: async (url, { blob, filename }) => {
+      const bytes = Buffer.from(await blob.arrayBuffer())
+      const name = `uploaded_${uploadedNames.length}_${filename}`
+      uploadedNames.push(name)
+      uploadedInputs.push(bytes)
+      return { name, url }
+    },
     submitPrompt: async (url, workflow) => {
       submitted.push(workflow)
       onSubmit?.(workflow)

@@ -46,6 +46,7 @@ export const canvasNodeClipboard = "canvas-node-clipboard"
 export const canvasImageInteraction = "canvas-image-interaction"
 export const canvasQwenOutpaintBackend = "canvas-qwen-outpaint-backend"
 export const canvasKandinskySrBackend = "canvas-kandinsky-sr-backend"
+export const providerProtocolExecutionBackend = "provider-protocol-execution-backend"
 export const stageOnlyComponents = [...stageOnlyPresetComponents, canvasImageViewer, canvasImageHistorySync, canvasReferenceSync, canvasImageParameters, h3CommerceSubmission, canvasFileImportValidation, canvasInlineOutpaint, naturalPhotoFidelity, naturalPhotoOutput, naturalPhotoBriefStatus, imagePromptMentions, agentPromptMentions, livePromptMentionPreviews, agentWorkflowRecovery, canvasWireVideoPrompt, canvasSelectionPromptCursor, canvasPhotoReferenceFeedback, canvasAgentPoster, canvasAgentCreativeBatch, canvasAgentCreativeBatchLayout, canvasAgentUpscale, canvasAgentCutout, canvasAgentOrganize, canvasAgentAudio, canvasTextResize, canvasAgentImageThumbnails, canvasAgentComposerInteraction, browserUuidCompatibility]
 const modules = Object.create(null)
 stageOnlyComponents.push(canvasReferencePickerPerformance)
@@ -229,6 +230,8 @@ modules[canvasAgentReferenceChip] = [
 ]
 modules[canvasImageParameters] = [
   ["design-sources/script-before-save-bridge.js", "script.js"],
+  ["../host-sources/app/canvas-generator-node-renderer.js", "canvas-generator-node-renderer.js"],
+  ["../host-sources/app/image-resolution-rules.js", "image-resolution-rules.js"],
   ...modulePairs(["flora-node-shell.js", "flora-generator-parameters.js"]),
 ]
 modules["canvas-asset-library"] = modulePairs(["canvas-asset-library.js", "neon-page-rebuild.css"])
@@ -237,7 +240,13 @@ modules["startup-gate"] = [
   ["design-sources/startup-overlay.css", "startup-overlay.css"],
 ]
 // Keep generator empty-state icon previews isolated from unrelated canvas fixes.
-modules["generator-empty-placeholder"] = modulePairs(["canvas-node-visuals.js", "flora-generator-composer.js", "flora-node-shell.css"])
+modules["generator-empty-placeholder"] = modulePairs([
+  "canvas-node-visuals.js",
+  "canvas-comfy-node-renderer.js",
+  "flora-generator-composer.js",
+  "flora-node-shell.css",
+  "flora-node-shell.js",
+])
 modules["image-visual-presets"] = [
   ...modulePairs(["flora-generator-composer.js", "flora-node-shell.css"]),
   ["../host-sources/app/styles.css", "styles.css"],
@@ -424,6 +433,8 @@ modules["skill-wizard-backend"] = [
 ]
 // Only fixed owner inputs may cross the workbench source root.
 const hostInputs = new Set(["../host-sources/app/canvas-note-node-renderer.js", "../host-sources/app/core/canvas-node-registry.js", "../host-sources/app/canvas-node-catalog.js", "../host-sources/app/styles.css", "../host-sources/app/canvas-agent-capabilities.js", "../host-sources/app/canvas-agent-tool-adapters.js", "../host-sources/app/canvas-agent-core.js", "../host-sources/app/module-manifest.js"])
+hostInputs.add("../host-sources/app/canvas-generator-node-renderer.js")
+hostInputs.add("../host-sources/app/image-resolution-rules.js")
 hostInputs.add("../host-sources/app/image-resource-manager.js")
 hostInputs.add("../host-sources/app/canvas-agent-ui.js")
 hostInputs.add("../host-sources/app/canvas-agent.css")
@@ -466,6 +477,12 @@ hostInputs.add("../host-sources/app/server-config.js")
 hostInputs.add("../host-sources/app/server.js")
 hostInputs.add("../host-sources/app/workflows/qwen2.1-turbo-outpaint.json")
 hostInputs.add("../host-sources/app/workflows/kandinsky-sr-2.0.json")
+hostInputs.add("../host-sources/app/workflows/kandinsky-video-sr-2.0.json")
+hostInputs.add("../host-sources/app/workflows/klein-adaptive-lighting-relight.json")
+hostInputs.add("../host-sources/app/media-video-metadata-service.js")
+for (const file of ["LICENSE.txt", "dist/cjs/index.cjs", "dist/cjs/MediaInfo.cjs", "dist/cjs/mediaInfoFactory.cjs",
+  "dist/cjs/MediaInfoModule.cjs", "dist/cjs/MediaInfoResult.cjs", "dist/cjs/error.cjs", "dist/cjs/typeGuard.cjs",
+  "dist/MediaInfoModule.wasm"]) hostInputs.add(`../host-sources/app/vendor/mediainfo.js/${file}`)
 for (const [input] of modules["media-naming"]) if (input.startsWith("../host-sources/app/")) hostInputs.add(input)
 for (const [input] of modules["release-host-sync"]) {
   if (input.startsWith("../host-sources/app/")) hostInputs.add(input)
@@ -519,20 +536,42 @@ modules[canvasNodeClipboard] = [["design-sources/script-before-save-bridge.js", 
 modules[canvasImageInteraction] = [
   ...modules[canvasNodeClipboard],
   ...modulePairs(["flora-node-shell.js", "canvas-representation-host.js", "canvas-node-visuals.js",
-    "canvas-scene-layer.js", "canvas-feature-registry.js", "canvas-features/tool-upscale.js", "flora-node-shell.css"]),
+    "canvas-scene-layer.js", "canvas-feature-registry.js", "canvas-features/tool-upscale.js", "flora-node-shell.css", "flora-generation-history.js"]),
   ["../host-sources/app/image-resource-manager.js", "image-resource-manager.js"],
+  ["../host-sources/app/video-history-rules.js", "video-history-rules.js"],
 ]
+hostInputs.add("../host-sources/app/video-history-rules.js")
 modules[canvasQwenOutpaintBackend] = [
   ...modulePairs(["comfy-workflow-task-service.js", "media-generation-http-api.js"]),
   ["../host-sources/app/server-config.js", "server-config.js"],
   ["../host-sources/app/workflows/qwen2.1-turbo-outpaint.json", "workflows/qwen2.1-turbo-outpaint.json"],
 ]
 modules[canvasKandinskySrBackend] = [
-  ...modulePairs(["comfy-workflow-task-service.js", "media-generation-http-api.js"]),
+  ...modulePairs(["comfy-workflow-task-service.js", "media-generation-http-api.js", "comfyui-client.js",
+    "klein-relight-workflow.cjs", "kandinsky-video-sr.cjs"]),
+  ["../host-sources/app/media-video-metadata-service.js", "media-video-metadata-service.js"],
+  ...["LICENSE.txt", "dist/cjs/index.cjs", "dist/cjs/MediaInfo.cjs", "dist/cjs/mediaInfoFactory.cjs",
+    "dist/cjs/MediaInfoModule.cjs", "dist/cjs/MediaInfoResult.cjs", "dist/cjs/error.cjs",
+    "dist/cjs/typeGuard.cjs", "dist/MediaInfoModule.wasm"].map(file =>
+    [`../host-sources/app/vendor/mediainfo.js/${file}`, `vendor/mediainfo.js/${file}`]),
   ["../host-sources/app/server-components/composition.js", "server-components/composition.js"],
   ["../host-sources/app/server-components/manifest.js", "server-components/manifest.js"],
   ["../host-sources/app/workflows/kandinsky-sr-2.0.json", "workflows/kandinsky-sr-2.0.json"],
+  ["../host-sources/app/workflows/kandinsky-video-sr-2.0.json", "workflows/kandinsky-video-sr-2.0.json"],
+  ["../host-sources/app/workflows/klein-adaptive-lighting-relight.json", "workflows/klein-adaptive-lighting-relight.json"],
 ]
+modules[providerProtocolExecutionBackend] = [
+  ...modules[canvasImageParameters].filter(([, target]) => target !== "image-resolution-rules.js"),
+  ...modulePairs(["provider-protocol-engine.js", "provider-protocol-registry.js", "provider-model-rules.js", "media-protocol-adapters.js"]),
+  ...["image-resolution-rules.js", "image-model-rules.js", "image-model-catalog.js", "provider-catalog-service.js", "provider-catalog-http-api.js",
+    "image-generation-service.js", "protocol-contracts.js", "protocol-center.js", "protocol-center-ui.js", "system-settings-ui.js",
+  ].map(name => [`../host-sources/app/${name}`, name]),
+  ["../host-sources/app/provider-store.js", "provider-store.js"],
+  ["../host-sources/app/server-components/composition.js", "server-components/composition.js"],
+]
+for (const [input] of modules[providerProtocolExecutionBackend]) {
+  if (input.startsWith("../host-sources/app/")) hostInputs.add(input)
+}
 modules["tool-upscale"].push(...modulePairs(["canvas-feature-registry.js"]))
 modules[canvasAgentUpscale] = [
   ...modules["tool-upscale"],
@@ -696,6 +735,7 @@ function updateCanvasInlineOutpaint(installed, source) {
   const standalone = /^outpaintForm\.addEventListener\("submit",[^]*?^\}\);/gm
   const comfyNodeRequest = /^      if \(mode === "outpaint"\) \{\r?\n(?:        if \(index === 0\) await requireCanvasQwenOutpaintBackend\(\);\r?\n)?        const expandedInput = [^]*?(?=^      \} else if \(mode === "outpaint2"\))/gm
   const names = ["runCanvasImageTool", "resolveCanvasImageToolSource", "serializeCanvasNode", "restoreCanvasBoardNode",
+    "waitForUpscaleTask", "mountCanvasImageGeneratingOverlay",
     "updateCanvasComfyHint", "createOutpaintAlphaInput"]
   return [editor, standalone, comfyNodeRequest, ...names.map(functionPattern)]
     .reduce((script, section) => script.replace(readSection(script, section),
@@ -1392,12 +1432,16 @@ export async function deployComponents({ source, runtime, names, build = true, t
       && !components.includes(canvasSelectionPromptCursor) && !components.includes(canvasPhotoReferenceFeedback)) {
       if (components.includes(canvasAgentUpscale)) {
         contents = Buffer.from(updateCanvasAgentUpscale(fs.readFileSync(to, "utf8"), contents.toString("utf8")))
-      } else if (components.includes(canvasImageParameters)) {
+      } else if (components.includes(canvasImageParameters) || components.includes(providerProtocolExecutionBackend)) {
         const installed = fs.readFileSync(to, "utf8")
         const original = contents.toString("utf8")
         const eol = installed.includes("\r\n") ? "\r\n" : "\n"
         const helper = functionPattern("usesCanvasImageResolutionTiers")
-        const sections = ["fillCanvasNodeResolutionSelect", "syncCanvasNodeResolutionState", "getCanvasOutputSize",
+        const sections = ["getCanvasCropWorkbenchSource", "refreshCanvasImageModelSelects", "fillCanvasNodeSizeSelect",
+          "restoreCanvasBoardNode", "commitCanvasClipboard", "restoreCanvasImageHistorySnapshot",
+          "getImageResolutionChoiceContext", "pickImageResolutionChoiceValue", "getCanvasNodeResolutionCompatibility", "getImageSizePresets",
+          "normalizeImageSizeChoiceForModel", "isOpenAIImageCustomSize", "supportsSeparateImageResolution",
+          "normalizeImageResolutionValue", "sortImageResolutionValues", "fillCanvasNodeResolutionSelect", "syncCanvasNodeResolutionState", "getCanvasOutputSize",
           "getCanvasImageResolution", "getCanvasImageQuality", "getCanvasImageProtocolParams",
           "createCanvasImageJobTerminalError", "runCanvasImageEditRequest"]
         let updated = installed
@@ -1405,7 +1449,9 @@ export async function deployComponents({ source, runtime, names, build = true, t
           updated = updated.replace(readSection(updated, helper), () => readSection(original, helper).replace(/\r?\n/g, eol))
         }
         for (const name of sections) {
-          const section = functionPattern(name)
+          const section = name === "getCanvasCropWorkbenchSource"
+            ? /^function getCanvasCropWorkbenchSource[\s\S]*?(?=^\/\/ AI 抠图工作台)/gm
+            : functionPattern(name)
           const replacement = readSection(original, section).replace(/\r?\n/g, eol)
           const addHelper = name === "fillCanvasNodeResolutionSelect" && !updated.match(helper)
           const prefix = addHelper ? readSection(original, helper).replace(/\r?\n/g, eol) + eol + eol : ""
@@ -1623,6 +1669,9 @@ export async function deployComponents({ source, runtime, names, build = true, t
   if (components.includes(canvasKandinskySrBackend)) backend.add("workflows/kandinsky-sr-2.0.json")
   for (const name of components.filter(name => name.endsWith('-backend'))) {
     for (const file of componentTargets([name])) backend.add(file)
+  }
+  if (components.includes(providerProtocolExecutionBackend)) {
+    for (const file of componentTargets([providerProtocolExecutionBackend])) backend.add(file)
   }
   return { components, changed: [...plan.keys()], backupDir, restartRequired: [...plan.keys()].some(file => backend.has(file) || file.startsWith('desktop/')) }
 }

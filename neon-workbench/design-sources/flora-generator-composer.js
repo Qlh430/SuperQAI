@@ -108,7 +108,7 @@
           const button = Array.from(group.querySelectorAll(".canvas-engine-option[data-engine]"))
             .find((candidate) => candidate.dataset.engine === picker.value);
           if (button && !button.disabled) button.click();
-          else picker.value = group.dataset.engine || "api";
+          if (picker.isConnected) picker.value = group.dataset.engine || "api";
         };
         for (const type of ["pointerdown", "click", "dblclick"]) picker.addEventListener(type, stopPointer);
         picker.addEventListener("change", change);
@@ -1154,7 +1154,7 @@
       const positioned = mentions.filter(item => item.referencePosition);
       const clipboardRefs = state.node.dataset.photoFidelity ? [] : findPromptClipboardReferences(text);
       const groups = positioned.length || clipboardRefs.length ? promptReferenceGroups(state.node, part) : {};
-      const slotFor = item => groups[item.type]?.[(item.referencePosition || item.position) - 1];
+      const slotFor = item => root.getCanvasPositionedPromptSlot(state.node, item, groups[item.type]);
       const bound = new Set(mentions.map(item => item.offset));
       const missing = clipboardRefs.filter(item => !bound.has(item.offset) && !slotFor(item));
       const unsupported = missing.filter(item => !root.CanvasReferenceBridge.promptCompatibility({
@@ -1179,7 +1179,7 @@
       mentions.forEach((item, index) => {
         if (!item.referencePosition) return;
         const chip = chips[index];
-        const slot = groups[item.type]?.[item.referencePosition - 1];
+        const slot = root.getCanvasPositionedPromptSlot(state.node, item, groups[item.type]);
         chip.classList.toggle("is-invalid-reference", !slot);
         chip.title = slot?.name || `${item.label} 的素材位置已失效`;
         setPromptReferencePreview(chip.querySelector(".flora-prompt-mention-icon"), item.type, slot);
@@ -2722,7 +2722,15 @@
     releaseGlobalListeners();
   }
 
+  function resetForEngineSwitch(node) {
+    const state = mounted.get(node);
+    const modelSelect = state?.modelSelect;
+    unmount(node);
+    root.releaseCanvasImageModelPicker?.(modelSelect);
+    unmountEnginePickers(node);
+  }
+
   root.FloraGeneratorComposer = Object.freeze({ mount, sync, syncViewport, unmount, mountEnginePicker, unmountEnginePickers,
-    findPromptClipboardReferences, exportPromptClipboardText, formatPromptReferenceLabel, setPromptReferencePreview, createPromptReferenceChip,
+    resetForEngineSwitch, findPromptClipboardReferences, exportPromptClipboardText, formatPromptReferenceLabel, setPromptReferencePreview, createPromptReferenceChip,
     createAgentReferencePicker });
 })(typeof window !== "undefined" ? window : globalThis);

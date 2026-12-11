@@ -1,5 +1,7 @@
 "use strict";
 const path = require("node:path");
+const { createMediaVideoMetadataService } = require("../media-video-metadata-service");
+const videoMetadata = createMediaVideoMetadataService();
 
 /**
  * Server component composition root.
@@ -399,6 +401,8 @@ const getComfyWorkflowTaskService = createLazyValue(() => createComfyWorkflowTas
     ttp: UPSCALE_WORKFLOW_FILE,
     seedvr2: UPSCALE2_WORKFLOW_FILE,
     kandinskySr: path.join(WORKFLOW_DIR, "kandinsky-sr-2.0.json"),
+    kleinRelight: path.join(WORKFLOW_DIR, "klein-adaptive-lighting-relight.json"),
+    kandinskyVideoSr: path.join(WORKFLOW_DIR, "kandinsky-video-sr-2.0.json"),
     shoeSwap: SHOE_SWAP_WORKFLOW_FILE,
     outpaint: OUTPAINT_WORKFLOW_FILE,
     runninghubOutpaint: RUNNINGHUB_OUTPAINT_WORKFLOW_FILE,
@@ -412,6 +416,12 @@ const getComfyWorkflowTaskService = createLazyValue(() => createComfyWorkflowTas
   comfyClient: getComfyClient(),
   comfyBackgroundRemoval: ComfyBackgroundRemoval,
   getImageReferenceDimensions,
+  getImageDimensionsFromBuffer,
+  maxMediaUploadBytes: MAX_MEDIA_UPLOAD_BYTES,
+  resolveOriginalVideo: (userId, source) => resolveMediaToolOriginal(userId, source, /\.(mp4|mov|webm|mkv|m4v)$/i),
+  resolveOriginalImage: (userId, source) => resolveMediaToolOriginal(userId, source, /\.(png|jpe?g|webp|avif|gif|bmp|tiff?)$/i),
+  probeVideo: file => videoMetadata.inspect(file),
+  checkVideoMetadata: () => videoMetadata.checkReady(),
   runRunningHubOutpaintTask: (taskId, payload) => getRunningHubOutpaintService().runOutpaintTask(taskId, payload),
   readJson,
   sendJson,
@@ -421,6 +431,19 @@ const getComfyWorkflowTaskService = createLazyValue(() => createComfyWorkflowTas
   crypto,
   fs,
 }));
+async function resolveMediaToolOriginal(userId, source, allowedExtension) {
+  if (!userId) throw Object.assign(new Error("请登录后再提交媒体工具任务。"), { statusCode: 401 });
+  if (typeof source !== "string" || !/^\/output\/[^?#]+$/i.test(source)) {
+    throw Object.assign(new Error("请选用画布中已保存的媒体原件。"), { statusCode: 400 });
+  }
+  const original = thumbnailStore.sourceForThumbnail(source) || source;
+  const media = canonicalOutputMedia(original);
+  if (!media || !allowedExtension.test(media.refId)) {
+    throw Object.assign(new Error("当前媒体原件不存在或格式不受支持。"), { statusCode: 404 });
+  }
+  const access = await assertOutputMediaRead(userId, media.url);
+  return { file: staticHttpApi.resolveOutputPath(media.url), assetId: access.resource.id };
+}
 const getRunningHubOutpaintService = createLazyValue(() => createRunningHubOutpaintService({
   registerOutput: async (taskId, url) => {
     const owner = mediaTaskService.get(taskId)?.ownerUserId;
