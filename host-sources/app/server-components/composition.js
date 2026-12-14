@@ -331,6 +331,9 @@ const preferencesHttpApi = createPreferencesHttpApi({
 const staticHttpApi = createStaticHttpApi({
   publicDir: PUBLIC_DIR,
   outputDir: OUTPUT_DIR,
+  resolveManagedMedia: mediaFileService.resolveManaged,
+  resolveLegacyMedia: mediaFileService.resolveLegacy,
+  resolveManagedThumbnail: url => thumbnailStore.resolveManagedUrlPath(url),
   mimeTypes: mediaFileService.mimeTypes,
   authDisabled: AI_OS_AUTH_DISABLED,
   getAuthDisabledUser: () => authDisabledUser,
@@ -348,6 +351,7 @@ const curatedAssets = require("../curated-asset-service").createCuratedAssetServ
 });
 const canvasProjectService = createCanvasProjectService({ db: systemDb });
 const assetLibrary = createAssetLibraryService({ db: systemDb, resourceAccess, projectService: canvasProjectService });
+const importManaged = mediaFileService.managedImporter(systemDb, assetLibrary);
 const backupService = createBackupService({ db: systemDb, dataDir: DATA_DIR, backupDir: BACKUP_DIR });
 const systemHttpApi = createSystemHttpApi({
   dataDir: DATA_DIR,
@@ -380,6 +384,7 @@ const getComfyService = createLazyValue(() => createComfyService({
   },
 }));
 const getComfyClient = createLazyValue(() => createComfyUiClient({
+  persistGenerated: importManaged.generated,
   getDefaultUrl: () => getComfyService().resolveUrl(),
   fetchImpl: fetch,
   imageReferenceToFile,
@@ -445,6 +450,9 @@ async function resolveMediaToolOriginal(userId, source, allowedExtension) {
   return { file: staticHttpApi.resolveOutputPath(media.url), assetId: access.resource.id };
 }
 const getRunningHubOutpaintService = createLazyValue(() => createRunningHubOutpaintService({
+  persistOutput: (taskId, input, name, type, options) => importManaged.pluginSink({
+    ownerUserId: mediaTaskService.get(taskId)?.ownerUserId, taskId, origin: "runninghub-outpaint",
+  })({ body: input, filename: name, mimeType: type, index: options.index, signal: options.signal }),
   registerOutput: async (taskId, url) => {
     const owner = mediaTaskService.get(taskId)?.ownerUserId;
     if (owner) await assetLibrary.registerMedia(owner, { url, filename: path.basename(url) }, "image/png", { source: "generated" });
@@ -571,6 +579,7 @@ const createBackgroundRemovalHttpApiComponent = () => {
   const { createBackgroundRemovalService } = require("../background-removal-service");
   const service = createBackgroundRemovalService({ dataDir: DATA_DIR, fetchImpl: fetch });
   return createBackgroundRemovalHttpApi({
+    persistGenerated: importManaged.generated,
     service,
     readJson,
     sendJson,
@@ -625,8 +634,11 @@ const createProviderHttpApiComponent = () => createProviderHttpApi({
   qwenTtsTaskService: require("../qwen-tts-task-service.cjs").createQwenTtsTaskService({
     workflow: JSON.parse(fs.readFileSync(path.join(__dirname, "../workflows/qwen-tts-three-in-one.json"), "utf8")),
     comfyClient: getComfyClient(),
-    readReferenceAudio: require("../qwen-tts-reference.cjs").createQwenTtsReferenceReader({ outputDir: OUTPUT_DIR, assertOutputMediaRead, canonicalOutputMedia, fs }),
+    readReferenceAudio: require("../qwen-tts-reference.cjs").createQwenTtsReferenceReader({
+      outputDir: OUTPUT_DIR, assertOutputMediaRead, canonicalOutputMedia, resolveManagedMedia: mediaFileService.resolveManaged, fs,
+    }),
     persistAudio: require("../audio-output-persistence").createAudioOutputPersistence({
+      persistGenerated: importManaged.generated,
       outputDir: OUTPUT_DIR, fs, crypto,
       registerMedia: (userId, saved, contentType) => assetLibrary.registerMedia(userId, saved, contentType, { source: "generated" }),
     }),
@@ -634,6 +646,7 @@ const createProviderHttpApiComponent = () => createProviderHttpApi({
   /* NEON_QWEN_TTS_END */
   /* NEON_AUDIO_OUTPUT_PERSISTENCE_START */
   persistGeneratedAudio: require("../audio-output-persistence").createAudioOutputPersistence({
+    persistGenerated: importManaged.generated,
     outputDir: OUTPUT_DIR, fs, crypto,
     registerMedia: (userId, saved, contentType) => assetLibrary.registerMedia(userId, saved, contentType, { source: "generated" }),
   }),
@@ -641,6 +654,7 @@ const createProviderHttpApiComponent = () => createProviderHttpApi({
     workflow: JSON.parse(fs.readFileSync(path.join(__dirname, "../workflows/ace-step-music.json"), "utf8")),
     comfyClient: getComfyClient(),
     persistAudio: require("../audio-output-persistence").createAudioOutputPersistence({
+      persistGenerated: importManaged.generated,
       outputDir: OUTPUT_DIR, fs, crypto,
       registerMedia: (userId, saved, contentType) => assetLibrary.registerMedia(userId, saved, contentType, { source: "generated" }),
     }),
@@ -748,6 +762,7 @@ const createResourceHttpApiComponent = () => createResourceHttpApi({
   resolveStats: resolveResourceStats,
 });
 const createLegacyAssetLibraryHttpApiComponent = () => createAssetLibraryHttpApi({
+  importManaged,
   assetLibrary,
   readJson,
   sendJson,
@@ -764,6 +779,7 @@ const createAssetLibraryHttpApiComponent = () => {
   return { handle: async (req, res) => await curated.handle(req, res) || legacy.handle(req, res) };
 };
 const createMediaHttpApiComponent = () => createMediaHttpApi({
+  importManaged,
   uploadTmpDir: UPLOAD_TMP_DIR,
   maxRequestBytes: MAX_REQUEST_BYTES,
   maxMediaUploadBytes: MAX_MEDIA_UPLOAD_BYTES,
@@ -850,6 +866,7 @@ const createCanvasAgentHttpApiComponent = () => createCanvasAgentHttpApi({
 });
 const thumbnailStore = createThumbnailStore({
   outputDir: OUTPUT_DIR,
+  managedThumbnail: mediaFileService.managedThumbnail,
   dataFile: THUMBNAIL_REGISTRY_FILE,
   maxBytes: 2 * 1024 * 1024,
 });
@@ -874,6 +891,7 @@ const createThumbnailHttpApiComponent = () => {
   });
 };
 const getImageSyncService = createLazyValue(() => createImageSyncService({
+  persistGenerated: importManaged.generated,
   outputDir: OUTPUT_DIR,
   maxImageBytes: MAX_SYNC_IMAGE_BYTES,
   inspectBuffer: getImageDimensionsFromBuffer,
@@ -902,6 +920,8 @@ const createImageJobHttpApiComponent = () => {
     execute: async (payload, context) => {
       const response = await getImageGenerationService().execute(payload, {
         signal: context.signal,
+        ownerUserId: context.ownerUserId,
+        taskId: context.jobId,
         preserveRemoteOnSyncFailure: true,
         preserveAmbiguousSubmissionFailure: true,
         onTaskSubmitted: (remoteTask) => context.report("running", { remoteTask }),
@@ -923,13 +943,17 @@ const createImageJobHttpApiComponent = () => {
       prompt: "恢复已提交的图片任务",
     }, {
       signal: context.signal,
+      ownerUserId: context.ownerUserId,
+      taskId: context.jobId,
       resumeTask: remoteTask,
       preserveRemoteOnSyncFailure: true,
       preserveAmbiguousSubmissionFailure: true,
       onRemoteResult: (body) => context.report("syncing", { remoteResult: compactImageJobResponse(body) }),
     }), context),
     recover: async (result, context) => {
-      const synchronized = await getImageSyncService().recover(result?.data || [], { signal: context.signal });
+      const synchronized = await getImageSyncService().recover(result?.data || [], {
+        signal: context.signal, ownerUserId: context.ownerUserId, taskId: context.jobId,
+      });
       return registerJobOutputs({
         status: 200,
         body: compactImageJobResponse({
@@ -979,8 +1003,8 @@ const getApiVideoTaskService = createLazyValue(() => createApiVideoTaskService({
   mediaProviderBridge: getMediaProviderBridge(),
   updateTask: updateUpscaleTask,
   isVideoMediaUrl,
-  saveRemoteVideo: (remoteUrl, prefix) => saveRemoteVideo(remoteUrl, prefix, {
-    timeoutMs: COMFY_DOWNLOAD_TIMEOUT_MS,
+  saveRemoteVideo: (remoteUrl, prefix, options) => saveRemoteVideo(remoteUrl, prefix, {
+    timeoutMs: COMFY_DOWNLOAD_TIMEOUT_MS, ...options,
   }),
   registerVideoOutput,
   waitForAbortableDelay,
@@ -1004,8 +1028,8 @@ const createMediaGenerationHttpApiComponent = () => {
     imageReferenceToFile,
     cleanupTasks: cleanupUpscaleTasks,
     isVideoMediaUrl,
-    saveRemoteVideo: (remoteUrl, prefix) => saveRemoteVideo(remoteUrl, prefix, {
-      timeoutMs: COMFY_DOWNLOAD_TIMEOUT_MS,
+    saveRemoteVideo: (remoteUrl, prefix, options) => saveRemoteVideo(remoteUrl, prefix, {
+      timeoutMs: COMFY_DOWNLOAD_TIMEOUT_MS, ...options,
     }),
     registerVideoOutput,
     providerExecutionHttpStatus,

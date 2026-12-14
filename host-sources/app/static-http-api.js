@@ -20,6 +20,9 @@ function createStaticHttpApi({
   publicUser,
   requireAuth,
   assertOutputMediaRead,
+  resolveManagedMedia,
+  resolveLegacyMedia,
+  resolveManagedThumbnail,
   sendJson,
   sendAuthError,
   cacheMode = process.env.AI_OS_STATIC_CACHE_MODE || "production",
@@ -50,11 +53,32 @@ function createStaticHttpApi({
     } catch {
       return "";
     }
+    if (relative.split("/").some(part => !part || part.startsWith(".") || /[:\x00-\x1f]|[. ]$/.test(part))) return "";
+    if (/^store-[a-f0-9-]{36}\.[a-z0-9]+$/.test(relative)) return resolveManagedMedia?.(`/output/${relative}`) || "";
+    if (!relative.includes("/")) {
+      const legacy = resolveLegacyMedia?.(`/output/${relative}`);
+      if (legacy !== undefined) return legacy;
+    }
+    if (relative.startsWith("thumbnails/")) {
+      const managed = resolveManagedThumbnail?.(`/output/${relative}`);
+      if (managed !== undefined) return managed;
+    }
     const filePath = path.resolve(resolvedOutputDir, relative);
     const prefix = `${resolvedOutputDir}${path.sep}`;
     if (!filePath.startsWith(prefix)) return "";
     try {
-      if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) return filePath;
+      if (fs.lstatSync(resolvedOutputDir).isSymbolicLink()) return "";
+      if (fs.existsSync(filePath)) {
+        let current = resolvedOutputDir;
+        for (const part of relative.split("/")) {
+          current = path.join(current, part);
+          if (fs.lstatSync(current).isSymbolicLink()) return "";
+        }
+        const stat = fs.statSync(filePath);
+        if (stat.isFile() && stat.nlink === 1) return filePath;
+        return "";
+      }
+      if (relative.startsWith("managed-")) return "";
     } catch {
       return "";
     }
@@ -138,6 +162,8 @@ function createStaticHttpApi({
       const ext = path.extname(filePath);
       serveFile(req, res, filePath, stats, {
         "Content-Type": mimeTypes[ext] || "application/octet-stream",
+        "Content-Security-Policy": "sandbox",
+        "X-Content-Type-Options": "nosniff",
         "Cache-Control": "private, no-store",
         Vary: "Cookie",
       });
@@ -237,12 +263,12 @@ function createStaticHttpApi({
         ? { user: publicUser(getAuthDisabledUser()), sessionId: "authentication-disabled" }
         : await requireAuth(req, res);
       if (!auth) return true;
-      await assertOutputMediaRead(auth.user.id, requestPath);
+      const access = await assertOutputMediaRead(auth.user.id, requestPath);
       if (req.method !== "GET") {
         sendJson(res, 405, { error: "Method not allowed" });
         return true;
       }
-      serveOutput(requestPath, res, req);
+      serveOutput(access?.authorizedUrl || requestPath, res, req);
     } catch (error) {
       sendAuthError(res, error);
     }

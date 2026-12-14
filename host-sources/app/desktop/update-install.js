@@ -120,8 +120,64 @@ function restoreDatabases(data, snapshot) {
 function requiredInstallSpace(root) {
   return databaseBytes(inside(root, "data")) + UPDATE_SPACE_MARGIN;
 }
+
+// The installed helper owns the switch. Older helpers only snapshot SQLite.
+// Complete the recoverable pair before this program starts any data writers.
+function protectStorageUpgrade(root, candidate, id) {
+  const tx = transaction(root);
+  if (tx.id !== id || tx.candidate !== candidate || tx.phase !== "starting")
+    throw Error("升级事务与当前程序不匹配。");
+  const data = inside(root, "data");
+  const dbPath = inside(data, "system.sqlite");
+  const { createBackupService, databaseSchema } = require("../backup-service");
+  const schema = databaseSchema(dbPath);
+  if (schema >= 6) return;
+  const previous = runtimeReleaseName(tx.previous).replace(/-win-x64$/, "");
+  const target = runtimeReleaseName(candidate).replace(/-win-x64$/, "");
+  const rollback = inside(root, `.ai-runtime/rollback/${id}/database`);
+  const manifest = readJson(inside(rollback, "manifest.json"));
+  const databases = DATABASE_FILES.filter(name => fs.existsSync(inside(data, name)));
+  if (manifest.format !== 1 || !Array.isArray(manifest.files) || databases.length !== manifest.files.length ||
+      databases.some(name => !manifest.files.includes(name) || !fs.statSync(inside(rollback, name)).isFile()))
+    throw Error("升级助手的数据库快照不完整。");
+  const backupDir = inside(data, "backups");
+  const service = createBackupService({ db: { dbPath }, dataDir: data, backupDir });
+  const upgrade = { previous, target, id, hasCanvas: databases.includes("canvas.db") };
+  const snapshot = service.createSnapshot({ upgrade, checkSpace: bytes =>
+    assertAvailableSpace(bytes + requiredInstallSpace(root), portableFreeBytes(root)) });
+  const result = service.verifySnapshot(snapshot.path);
+  if (!result.ok || !result.manifest.completeData || result.manifest.schemaVersion !== schema ||
+      result.manifest.upgrade?.id !== id || result.filesChecked !== snapshot.files.length)
+    throw Error("升级前完整备份校验失败，已停止迁移。");
+  for (const name of databases) {
+    const file = name === "system.sqlite" ? name : "data/" + name;
+    if (hashFile(inside(rollback, name)) !== snapshot.files.find(entry => entry.path === file)?.sha256)
+      throw Error("升级前两次数据库快照不一致，已停止迁移。");
+  }
+  return snapshot;
+}
+function assertCompatibleSchema(data, directory) {
+  const file = path.join(data, "system.sqlite");
+  if (!fs.existsSync(file)) return;
+  const { DatabaseSync } = require("node:sqlite");
+  const db = new DatabaseSync(file, { readOnly: true, timeout: 5000 });
+  let version;
+  try {
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_meta'").get()) return;
+    version = db.prepare("SELECT version FROM schema_meta WHERE singleton=1").get()?.version;
+  } finally { db.close(); }
+  if (!Number.isSafeInteger(version)) throw Error("无法确认数据库版本，已停止切换。");
+  if (version < 6) return;
+  const source = fs.readFileSync(inside(directory, "resources/app/system-db.js"), "utf8");
+  const supported = Number(/^const SCHEMA_VERSION\s*=\s*(\d+)\s*;/m.exec(source)?.[1]);
+  if (!(supported >= version)) throw Error("目标程序与当前数据库不兼容。请先停服并完整备份，再用旧版配套快照在独立目录恢复。");
+}
+if (require.main === module && process.env.AI_OS_UPDATE_ID) {
+  protectStorageUpgrade(process.argv[2], process.argv[3], process.env.AI_OS_UPDATE_ID);
+}
 function prepareInstall(root, candidate, options = {}) {
   const directory = validateRuntime(root, candidate);
+  assertCompatibleSchema(inside(root, "data"), directory);
   require("./update-validation").verifyNativeCompatibility(directory, readJson(inside(directory, "resources/app/ai-os-components.json")));
   assertAvailableSpace(requiredInstallSpace(root), portableFreeBytes(root));
   const previous = runtimeName(fs.readFileSync(inside(root, ".ai-runtime/.active-runtime"), "utf8").trim());
@@ -196,6 +252,7 @@ async function performInstall(root, hooks) {
       const snapshotRelative = `.ai-runtime/rollback/${tx.id}/database`;
       if (fs.existsSync(inside(root, snapshotRelative))) removeInside(root, snapshotRelative);
       assertAvailableSpace(requiredInstallSpace(root), portableFreeBytes(root));
+      assertCompatibleSchema(inside(root, "data"), validateRuntime(root, tx.candidate));
       snapshotDatabases(inside(root, "data"), inside(root, snapshotRelative));
       save("snapshotted");
       componentState.beginComponentTransition(root, tx);
@@ -249,4 +306,4 @@ function writeCandidateStatus(root, candidate, state, values = {}) {
   atomicWrite(inside(root, `.ai-runtime/updates/${id}-${state}.json`), { id, candidate, pid:process.pid, ...values });
   return true;
 }
-module.exports = { REQUIRED_RUNTIME_FILES, COMPONENT_ROLLBACK_MARKER, UPDATE_SPACE_MARGIN, runtimeReleaseName, validateRuntime, prepareInstall, performInstall, writeCandidateStatus, assertAvailableSpace, portableFreeBytes, snapshotDatabases, restoreDatabases, requiredInstallSpace };
+module.exports = { REQUIRED_RUNTIME_FILES, COMPONENT_ROLLBACK_MARKER, UPDATE_SPACE_MARGIN, runtimeReleaseName, validateRuntime, prepareInstall, performInstall, writeCandidateStatus, assertAvailableSpace, portableFreeBytes, snapshotDatabases, restoreDatabases, requiredInstallSpace, assertCompatibleSchema, protectStorageUpgrade };

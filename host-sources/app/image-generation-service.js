@@ -225,7 +225,7 @@ function createImageGenerationService({
       const remoteBody = { ...data, model: responseModel };
       options.onRemoteResult?.(remoteBody);
       try {
-        const savedImages = await saveGeneratedImages(data, { signal });
+        const savedImages = await saveGeneratedImages(data, { signal, ownerUserId: options.ownerUserId, taskId: options.taskId });
         return { status: 200, body: { ...data, model: responseModel, saved_images: savedImages } };
       } catch (error) {
         if (!options.preserveRemoteOnSyncFailure) throw error;

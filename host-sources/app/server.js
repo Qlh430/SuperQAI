@@ -10,7 +10,6 @@ const ImageResolutionRules = require("./image-resolution-rules");
 const CanvasImageModelRouting = require("./image-model-routing");
 const { createThumbnailStore } = require("./image-thumbnail-store");
 const { createServerThumbnailService } = require("./server-image-thumbnails");
-const { collectOutputMediaUrls, deleteUnreferencedOutputMedia } = require("./canvas-media-cleanup");
 const { createProxyAwareFetch } = require("./outbound-fetch");
 const { createOutboundRoutePolicy, normalizeRouteMode } = require("./outbound-route-policy");
 const { createOutboundRouteStateStore } = require("./outbound-route-state");
@@ -24,7 +23,7 @@ const { createSystemDb } = require("./system-db");
 const { createCanvasProjectService } = require("./canvas-project-service");
 const { createCanvasCollabHub } = require("./canvas-collab-hub");
 const { createAssetLibraryService, outputMediaRef } = require("./asset-library-service");
-const { collectMediaReferences } = require("./canvas-media-references");
+const { collectMediaReferences, mediaReferenceKey } = require("./canvas-media-references");
 const { createAuthService, publicUser } = require("./auth-service");
 const { createAuthHttpApi } = require("./auth-http-api");
 const { createPreferencesHttpApi } = require("./preferences-http-api");
@@ -322,11 +321,17 @@ const {
   hasVisionMessage,
 } = chatMessageService;
 const mediaTaskService = createMediaTaskService({ filePath: API_VIDEO_TASKS_FILE, fs });
+const mediaRequest = new (require("node:async_hooks").AsyncLocalStorage)();
 const mediaFileService = createMediaFileService({
+  authorizeLocal: async (url) => {
+    const id = mediaRequest.getStore();
+    if (id) await assertOutputMediaRead(id, url);
+  },
   outputDir: OUTPUT_DIR,
   publicDir: PUBLIC_DIR,
   fetchImpl: fetch,
   maxRequestBytes: MAX_REQUEST_BYTES,
+  maxMediaBytes: MAX_MEDIA_UPLOAD_BYTES,
   crypto,
   fs,
 });
@@ -659,6 +664,12 @@ const server = http.createServer(async (req, res) => {
       : await requireAuth(req, res);
     if (!auth) return;
     req.auth = auth;
+    const expectedAccount = req.headers["x-bendo-account"];
+    if (expectedAccount && expectedAccount !== auth.user.id) {
+      sendJson(res, 409, { code: "account_changed", error: "登录账户已切换，请重新打开工作台。" },
+        { "Cache-Control": "no-store", "X-BenDo-Session": "changed" });
+      return;
+    }
     if (auth.user.mustChangePassword) {
       sendJson(res, 403, {
         error: "首次登录需要先修改临时密码，改密后即可正常使用。",
@@ -675,7 +686,7 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-if (await serverComponents.handle(req, res)) return;
+  if (await mediaRequest.run(req.auth?.user?.id, () => serverComponents.handle(req, res))) return;
 
   if (req.method === "POST" && req.url === "/api/canvas/media/cleanup") {
     await handleCanvasGalleryMediaCleanup(req, res);
@@ -860,11 +871,21 @@ async function readResourcePreviewBoards() {
   return index;
 }
 
-function getLegacyOwnerUserId(fallbackUserId) {
-  return systemDb.listUsers().find((user) => user.role === "superadmin")?.id || fallbackUserId;
+function getLegacyOwnerUserId() {
+  const admins = systemDb.listUsers().filter(user => user.role === "superadmin");
+  return admins.length === 1 ? admins[0].id : null;
 }
 
 function canonicalOutputMedia(url) {
+  const logical = mediaReferenceKey(url);
+  if (/^\/output\/store-[a-f0-9-]{36}\.[a-z0-9]+$/.test(logical))
+    return systemDb.getResourceByRef("output_media", logical) ? { refId: logical, url: logical } : null;
+  if (thumbnailStore.sourceForThumbnail(url)) return { refId: url, url };
+  if (logical && !logical.slice(8).includes("/")) {
+    const requested = decodeURIComponent(url.split(/[?#]/, 1)[0]);
+    if (mediaFileService.resolveLegacy(requested) !== undefined)
+      return { refId: requested, url: "/output/" + encodeURIComponent(requested.slice(8)) };
+  }
   const filePath = staticHttpApi.resolveOutputPath(url);
   if (!filePath || !fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) return null;
   const relative = path.relative(fs.realpathSync.native(OUTPUT_DIR), fs.realpathSync.native(filePath));
@@ -878,22 +899,39 @@ async function assertOutputMediaRead(userId, url, visited = new Set()) {
   if (!media || visited.has(media.refId)) throw Object.assign(new Error("图片或媒体文件不存在。"), { code: "not_found", statusCode: 404 });
   visited.add(media.refId);
   const original = thumbnailStore.sourceForThumbnail(media.refId);
-  if (original?.startsWith("/output/")) return assertOutputMediaRead(userId, original, visited);
+  if (original?.startsWith("/output/")) {
+    const grant = await assertOutputMediaRead(userId, original, visited);
+    return { ...grant, authorizedUrl: media.url };
+  }
+  if (!systemDb.getResourceByRef("output_media", media.refId) &&
+      (/^\/output\/(?:managed-|store-|thumbnails\/)/.test(media.refId) || userId !== getLegacyOwnerUserId())) {
+    throw Object.assign(new Error("媒体归属尚未确认。"), { code: "forbidden", statusCode: 403 });
+  }
   const resource = await ensureReferencedResource(userId, {
     type: /\.(mp4|webm|mov|mkv|m4v)$/i.test(media.refId) ? "video" : /\.(mp3|wav|m4a|aac|flac|ogg|opus)$/i.test(media.refId) ? "audio" : "image",
     title: path.basename(media.refId), refType: "output_media", refId: media.refId, metadata: { url: media.url },
   });
-  try { return await resourceAccess.assertRead(userId, resource.id); } catch (error) {
+  async function authorized(grant) {
+    if ((media.refId.startsWith("/output/store-") || mediaFileService.resolveLegacy(media.refId) !== undefined) &&
+        !mediaFileService.resolveManaged(media.refId)) {
+      if (!(await mediaFileService.verifyManaged(media.refId))) {
+        throw Object.assign(new Error("媒体原件缺失或完整性检查失败。"), { code: "not_found", statusCode: 404 });
+      }
+    }
+    return { ...grant, authorizedUrl: media.url };
+  }
+  try { return await authorized(await resourceAccess.assertRead(userId, resource.id)); } catch (error) {
     if (!["forbidden", "share_password_required"].includes(error.code)) throw error;
     // Persisted node membership is indexed. Recheck the share on every read so
     // removing a node or revoking a share immediately revokes media access.
     const boards = await getCanvasStorage().repository.invoke("boardsReferencingMedia", { source: media.url });
     for (const board of boards) {
       const canvasResource = systemDb.getResourceByRef("canvas", board.id);
-      if (!canvasResource) continue;
+      // A recipient's own saved reference cannot extend the sender's grant.
+      if (!canvasResource || canvasResource.ownerUserId !== resource.ownerUserId) continue;
       try {
         await resourceAccess.assertRead(userId, canvasResource.id);
-        return { resource, permission: "read", capabilities: { read: true } };
+        return await authorized({ resource, permission: "read", capabilities: { read: true } });
       } catch (boardError) {
         if (!["forbidden", "share_password_required", "resource_not_found"].includes(boardError.code)) throw boardError;
       }
@@ -940,7 +978,7 @@ async function ensureReferencedResource(currentUserId, input, { currentUserOwnsN
     }
     return resource;
   }
-  let ownerUserId = currentUserOwnsNew ? currentUserId : getLegacyOwnerUserId(currentUserId);
+  let ownerUserId = currentUserOwnsNew ? currentUserId : getLegacyOwnerUserId();
   if (refType === "canvas" && !currentUserOwnsNew) {
     const { repository, migrator } = getCanvasStorage();
     let board;
@@ -953,6 +991,7 @@ async function ensureReferencedResource(currentUserId, input, { currentUserOwnsN
     // create response. A read must never register an unsaved canvas for admin.
     ownerUserId = systemDb.getCanvasProject(board.projectId)?.ownerUserId || ownerUserId;
   }
+  if (!ownerUserId) throw Object.assign(new Error("资源归属尚未确认。"), { code: "owner_unknown", statusCode: 403 });
   resource = await resourceAccess.registerResource({
     ...input,
     ownerUserId,
@@ -969,7 +1008,7 @@ function getUserDataDirectory(userId) {
 
 function getUserHistoryFile(userId, legacyFile) {
   const userFile = path.join(getUserDataDirectory(userId), path.basename(legacyFile));
-  if (!fs.existsSync(userFile) && userId === getLegacyOwnerUserId(userId) && fs.existsSync(legacyFile)) {
+  if (!fs.existsSync(userFile) && userId === getLegacyOwnerUserId() && fs.existsSync(legacyFile)) {
     fs.copyFileSync(legacyFile, userFile);
   }
   return userFile;
@@ -1040,54 +1079,16 @@ async function registerVideoOutput(userId, url) {
   return assetLibrary.registerMedia(userId, { url, filename: path.basename(refId) }, "video/mp4", { source: "generated" });
 }
 
-async function collectReferencedCanvasOutputUrls() {
-  const { repository } = getCanvasStorage();
-  const referencedUrls = new Set();
-  const boards = await repository.listBoards();
-  for (const board of boards) {
-    const boardId = String(board?.id || "");
-    if (!boardId) continue;
-    let cursor = "";
-    do {
-      const page = await repository.exportBoardPage({
-        boardId,
-        entity: "nodes",
-        cursor,
-        limit: 500,
-      });
-      collectOutputMediaUrls(page.items, { outputDir: OUTPUT_DIR }, referencedUrls);
-      cursor = String(page.nextCursor || "");
-    } while (cursor);
-  }
-  return referencedUrls;
-}
-
+// Gallery removal releases references only. The caller cannot prove ownership
+// or rule out jobs, backups and legacy references by supplying a URL.
 async function handleCanvasGalleryMediaCleanup(req, res) {
   try {
     const payload = await readJson(req);
-    const candidateUrls = Array.isArray(payload?.candidateUrls)
-      ? payload.candidateUrls.slice(0, 250).map(String)
-      : [];
-    const referencedUrls = await collectReferencedCanvasOutputUrls();
-    /* NEON_REGISTERED_MEDIA_RETENTION */
-    for (const resource of systemDb.listAllResources()) {
-      if (resource.deletedAt) continue;
-      collectOutputMediaUrls([resource.refType === 'output_media' ? resource.refId : null, resource.metadata], { outputDir: OUTPUT_DIR }, referencedUrls);
-    }
-    const result = deleteUnreferencedOutputMedia({
-      candidateUrls,
-      referencedUrls,
-      outputDir: OUTPUT_DIR,
-      thumbnailStore,
-    });
-    sendJson(res, 200, {
-      ...result,
-      deletedCount: result.deletedUrls.length,
-      retainedCount: result.retainedUrls.length,
-    });
-  } catch (error) {
-    sendJson(res, 500, { error: String(error?.message || error || "图集图片清理失败") });
-  }
+    const retainedUrls = [...collectMediaReferences((Array.isArray(payload?.candidateUrls)
+      ? payload.candidateUrls : []).slice(0, 250)).values()];
+    sendJson(res, 200, { deletedUrls: [], missingUrls: [], ignoredUrls: [], retainedUrls,
+      deletedCount: 0, retainedCount: retainedUrls.length, previewOnly: true });
+  } catch { sendJson(res, 400, { error: "无法读取媒体清理候选。" }); }
 }
 
 function getOutboundMachineId() {
@@ -1208,7 +1209,9 @@ function formatErrorMessage(error) {
 }
 
 async function saveGeneratedImages(data, options = {}) {
-  const result = await getImageSyncService().syncResponse(data, options);
+  const result = await getImageSyncService().syncResponse(data, {
+    ...options, ownerUserId: options.ownerUserId || mediaRequest.getStore(),
+  });
   return result.savedImages;
 }
 

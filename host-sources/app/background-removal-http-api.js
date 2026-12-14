@@ -25,6 +25,7 @@ function createBackgroundRemovalHttpApi({
   sendJson,
   imageReferenceToFile,
   saveBinaryImage,
+  persistGenerated,
   registerSavedMedia,
   formatErrorMessage = (error) => String(error?.message || error || ""),
 } = {}) {
@@ -118,7 +119,9 @@ function createBackgroundRemovalHttpApi({
           settings: payload.settings,
         });
         const name = String(payload.name || "抠图").replace(/\.(png|jpe?g|webp|bmp)$/i, "") + "-抠图.png";
-        const saved = saveBinaryImage(result.buffer, name, "image/png");
+        const saved = persistGenerated
+          ? await persistGenerated(req.auth?.user?.id, result.buffer, name, "image/png", { origin: "background-removal" })
+          : saveBinaryImage(result.buffer, name, "image/png");
         const asset = await registerSavedMedia(req, saved, "image/png");
         sendJson(res, 200, {
           ok: true,

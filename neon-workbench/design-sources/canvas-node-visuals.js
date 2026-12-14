@@ -220,17 +220,100 @@
     if (!source || !runtime.document) return null;
     if (posters.has(source)) return posters.get(source).image;
     if (posterQueue.length >= 32) return null;
-    if (posters.size >= 64) { const old=[...posters].find(([,entry])=>entry.state!=='loading'); if(old)posters.delete(old[0]);else return null; }
+    if (posters.size >= 64) { const old=[...posters].find(([,entry])=>entry.state!=='loading'); if(old)evictPoster(old);else return null; }
     const entry={state:'loading',image:null};posters.set(source,entry);posterQueue.push({source,entry,epoch:posterEpoch});drainPosters();return null;
   }
   function drainPosters() {
-    while(posterJobs.size<2&&posterQueue.length){
-      const task=posterQueue.shift(),video=document.createElement('video');let timer,ended=false;
-      const finish=()=>{if(ended)return;ended=true;clearTimeout(timer);video.removeEventListener('loadeddata',loaded);video.removeEventListener('error',failed);video.pause();video.removeAttribute('src');video.load();posterJobs.delete(finish);drainPosters();};
-      const failed=()=>{task.entry.state='unavailable';finish();};
-      const loaded=()=>{try{if(task.epoch===posterEpoch&&video.videoWidth){const canvas=document.createElement('canvas'),fit=Math.min(1,1440/Math.max(video.videoWidth,video.videoHeight));canvas.width=Math.max(1,Math.round(video.videoWidth*fit));canvas.height=Math.max(1,Math.round(video.videoHeight*fit));canvas.getContext('2d').drawImage(video,0,0,canvas.width,canvas.height);const pixels=canvas.width*canvas.height;while(posters.size>1&&posterPixels+pixels>MAX_POSTER_PIXELS){const old=[...posters].find(([key,entry])=>key!==task.source&&entry.state!=='loading');if(!old)break;posterPixels-=old[1].pixels||0;posters.delete(old[0]);}if(pixels<=MAX_POSTER_PIXELS&&posterPixels+pixels<=MAX_POSTER_PIXELS){task.entry.image=canvas;task.entry.pixels=pixels;posterPixels+=pixels;task.entry.state='ready';globalThis.scheduleCanvasSceneRender?.();}else task.entry.state='unavailable';}}catch{task.entry.state='unavailable';}if(!task.entry.image)task.entry.state='unavailable';finish();};
-      posterJobs.add(finish);video.muted=true;video.playsInline=true;video.preload='auto';video.crossOrigin='anonymous';video.addEventListener('loadeddata',loaded);video.addEventListener('error',failed);timer=setTimeout(failed,8000);video.src=task.source;video.load();
+    while (posterJobs.size < 2 && posterQueue.length) {
+      const task = posterQueue.shift();
+      const controller = new AbortController();
+      const cancel = () => controller.abort();
+      posterJobs.add(cancel);
+      const timer = setTimeout(cancel, 20000);
+      loadPoster(task, controller.signal).catch(() => {
+        if (!task.entry.image) task.entry.state = 'unavailable';
+      }).finally(() => {
+        clearTimeout(timer);
+        posterJobs.delete(cancel);
+        drainPosters();
+      });
     }
+  }
+
+  async function loadPoster(task, signal) {
+    const size = 1440;
+    const url = new URL(task.source, location.href);
+    const local = url.origin === location.origin && url.pathname.startsWith('/output/');
+    const endpoint = '/api/image-thumbnails/poster?' + new URLSearchParams({source: url.pathname, ms: '0', size});
+    let image, id;
+    if (local) {
+      while (!signal.aborted) {
+        const response = await fetch(endpoint, {signal, cache: 'no-store'});
+        if (response.status === 403 || response.status === 401) throw new Error('视频授权失效。');
+        if (!response.ok) break;
+        if (response.status === 202) {
+          await new Promise(resolve => setTimeout(resolve, 250));
+          continue;
+        }
+        if (response.headers.get('content-type') === 'image/webp') {
+          image = await createImageBitmap(await response.blob());
+        } else id = (await response.json()).id;
+        break;
+      }
+    }
+    signal.throwIfAborted();
+    if (!image) {
+      const video = document.createElement('video');
+      video.muted = true;
+      video.playsInline = true;
+      video.preload = 'auto';
+      video.crossOrigin = 'anonymous';
+      try {
+        await new Promise((resolve, reject) => {
+          video.onloadeddata = resolve;
+          video.onerror = reject;
+          signal.addEventListener('abort', reject, {once: true});
+          video.src = task.source;
+          video.load();
+        });
+        signal.throwIfAborted();
+        image = document.createElement('canvas');
+        const fit = Math.min(1, size / Math.max(video.videoWidth, video.videoHeight));
+        image.width = Math.max(1, Math.round(video.videoWidth * fit));
+        image.height = Math.max(1, Math.round(video.videoHeight * fit));
+        image.getContext('2d').drawImage(video, 0, 0, image.width, image.height);
+      } finally {
+        video.onloadeddata = video.onerror = null;
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
+      }
+    }
+    if (signal.aborted || task.epoch !== posterEpoch) { image.close?.(); return; }
+    const pixels = image.width * image.height;
+    while (posters.size > 1 && posterPixels + pixels > MAX_POSTER_PIXELS) {
+      const old = [...posters].find(([key, entry]) => key !== task.source && entry.state !== 'loading');
+      if (!old) break;
+      evictPoster(old);
+    }
+    if (posterPixels + pixels > MAX_POSTER_PIXELS) {
+      image.close?.();
+      task.entry.state = 'unavailable';
+      return;
+    }
+    Object.assign(task.entry, {image, pixels, state: 'ready'});
+    posterPixels += pixels;
+    globalThis.scheduleCanvasSceneRender?.();
+    if (id) {
+      const blob = await new Promise(resolve => image.toBlob(resolve, 'image/webp', 0.9));
+      if (blob) await fetch(endpoint, {method: 'POST', headers: {'X-Poster-Id': id}, body: blob, signal});
+    }
+  }
+
+  function evictPoster([key, entry]) {
+    posterPixels -= entry.pixels || 0;
+    entry.image?.close?.();
+    posters.delete(key);
   }
   function resolveImageSurface(visual, geometry, {resolveTexture, node, cachedOnly} = {}) {
     if (!geometry || !visual?.source || !['image','image-generator'].includes(visual.renderer)) return null;
@@ -421,5 +504,5 @@
     });
     return imagePlaceholderPaths;
   }
-  return Object.freeze({ textLayoutVersion:2, project, paint, resolveImageSurface, layoutText, layoutRichText, list:()=>[...renderers.keys()], clear(){layouts.clear();textLayoutIndex.clear();waves.clear();posterEpoch++;posterQueue.length=0;for(const cancel of [...posterJobs])cancel();posters.clear();posterPixels=0;layoutHits=layoutMisses=paintCount=0;},diagnostics:()=>({layoutEntries:layouts.size,layoutLimit:LIMIT,layoutHits,layoutMisses,waveformEntries:waves.size,waveformLimit:256,posterEntries:posters.size,posterLimit:64,posterPixels,posterPixelLimit:MAX_POSTER_PIXELS,posterJobs:posterJobs.size,posterQueue:posterQueue.length,paintCount}) });
+  return Object.freeze({ textLayoutVersion:2, project, paint, resolveImageSurface, layoutText, layoutRichText, list:()=>[...renderers.keys()], clear(){layouts.clear();textLayoutIndex.clear();waves.clear();posterEpoch++;posterQueue.length=0;for(const cancel of [...posterJobs])cancel();for(const item of posters)evictPoster(item);posterPixels=0;layoutHits=layoutMisses=paintCount=0;},diagnostics:()=>({layoutEntries:layouts.size,layoutLimit:LIMIT,layoutHits,layoutMisses,waveformEntries:waves.size,waveformLimit:256,posterEntries:posters.size,posterLimit:64,posterPixels,posterPixelLimit:MAX_POSTER_PIXELS,posterJobs:posterJobs.size,posterQueue:posterQueue.length,paintCount}) });
 });

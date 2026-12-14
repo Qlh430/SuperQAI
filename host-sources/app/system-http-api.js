@@ -120,7 +120,8 @@ function createSystemHttpApi({
       }
       if (requestPath === "/api/admin/backup" && req.method === "POST") {
         const payload = await readJson(req);
-        const snapshot = backupService.createSnapshot({ includeMedia: payload.includeMedia !== false });
+        const snapshot = await require("./canvas-media-lifecycle").withMediaMutation(() =>
+          backupService.createSnapshot({ includeMedia: payload.includeMedia !== false }));
         appendAudit({
           actorUserId: admin.user.id,
           action: "admin.backup_created",

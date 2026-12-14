@@ -18,6 +18,7 @@ function decodeRouteId(value) {
 
 function createAssetLibraryHttpApi({
   assetLibrary,
+  importManaged,
   readJson,
   sendJson,
   readBodyBuffer,
@@ -71,6 +72,19 @@ function createAssetLibraryHttpApi({
         sendJson(res, 200, result, { "Cache-Control": "no-store" });
         return true;
       }
+      if (requestPath === "/api/assets/import/reuse" && req.method === "POST" && importManaged?.reuse) {
+        const { sha256, bytes, projectId, boardId, kind } = await readJson(req, 1024);
+        if (boardId && !projectId) throw Object.assign(new Error("缺少画布所属项目。"), { statusCode: 400 });
+        const saved = await importManaged.reuse(userId, sha256, bytes);
+        let asset = saved ? await assetLibrary.getAssetByUrl(userId, saved.url) : null;
+        if (asset && kind && asset.kind !== kind) asset = null;
+        if (asset && projectId) {
+          await assetLibrary.recordUse(userId, asset.id, { projectId, boardId });
+          asset = await assetLibrary.getAsset(userId, asset.id);
+        }
+        sendJson(res, 200, asset ? { match: true, ...saved, asset } : { match: false }, { "Cache-Control": "no-store" });
+        return true;
+      }
       if (requestPath === "/api/assets/import" && req.method === "POST") {
         const declaredType = String(req.headers["content-type"] || "application/octet-stream");
         const filename = decodeHeaderFilename(req.headers["x-file-name"]) || "asset-media";
@@ -79,14 +93,13 @@ function createAssetLibraryHttpApi({
           sendJson(res, 400, { error: "Only image, video, and audio files are supported.", code: "invalid_asset_media" });
           return true;
         }
-        const buffer = await readBodyBuffer(req);
-        if (buffer.length > uploadLimit) {
-          throw Object.assign(
-            new Error(`Upload is too large. Current media limit is ${Math.round(uploadLimit / 1024 / 1024)}MB.`),
-            { code: "asset_too_large", statusCode: 413 },
-          );
+        let saved;
+        if (importManaged) saved = await importManaged(req, req, filename, mimeType, { limit: uploadLimit });
+        else {
+          const buffer = await readBodyBuffer(req, uploadLimit);
+          if (buffer.length > uploadLimit) throw Object.assign(new Error("上传文件超过媒体大小限制。"), { code: "asset_too_large", statusCode: 413 });
+          saved = saveBinaryMedia(buffer, filename, mimeType);
         }
-        const saved = saveBinaryMedia(buffer, filename, mimeType);
         const asset = await assetLibrary.registerMedia(userId, saved, mimeType, {
           originalName: filename,
           projectId: requestUrl.searchParams.get("projectId") || "",

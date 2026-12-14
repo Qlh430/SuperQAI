@@ -4,6 +4,42 @@
   if (!desktop) return;
   let frame = null;
   let accountId = "";
+  const channel = typeof BroadcastChannel === "function" ? new BroadcastChannel("bendo-session-change") : null;
+  let expired = false;
+  function expireWorkspace() {
+    if (expired || !accountId) return;
+    expired = true;
+    revision++;
+    frame?.remove();
+    document.body.hidden = true;
+    sessionStorage.removeItem("neon-reuse");
+    sessionStorage.removeItem("neon-pending-host-action");
+    location.reload();
+  }
+  const hostFetch = window.fetch.bind(window);
+  async function checkAccount() {
+    if (!accountId || expired) return;
+    try {
+      const response = await hostFetch("/api/auth/session", { cache: "no-store" });
+      if (response.status === 401 || (response.ok && (await response.json()).user?.id !== accountId)) expireWorkspace();
+    } catch { /* A disconnected host does not imply a different login. */ }
+  }
+  if (channel) channel.onmessage = checkAccount;
+  addEventListener("focus", checkAccount);
+  addEventListener("pageshow", checkAccount);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) void checkAccount(); });
+  window.fetch = async (input, init) => {
+    const url = new URL(input?.url || input, location.href);
+    if (!accountId || url.origin !== location.origin || !url.pathname.startsWith("/api/") || url.pathname.startsWith("/api/auth/")) {
+      return hostFetch(input, init);
+    }
+    const headers = new Headers(init?.headers || input?.headers);
+    headers.set("X-BenDo-Account", accountId);
+    const response = await hostFetch(input, { ...init, headers });
+    if (response.headers.get("X-BenDo-Session") === "changed") expireWorkspace();
+    if (expired) throw new DOMException("账户已切换，请重新打开工作台。", "AbortError");
+    return response;
+  };
   let pending = false;
   let surface = null;
   let returnButton = null;
@@ -135,6 +171,8 @@
     }
     if (!frame) {
       accountId = session.user.id;
+      window.BenDoAccountId = accountId;
+      channel?.postMessage("check");
       frame = document.createElement("iframe");
       frame.id = "aiOsNeonFrame";
       frame.title = "BenDo Neon 工作台";
@@ -204,7 +242,7 @@
     }
     if (event.data?.type !== "neon:action") return;
     const { action, params } = event.data;
-    if (action === "logout" || action === "sessionExpired") { location.reload(); return; }
+    if (action === "logout" || action === "sessionExpired") { channel?.postMessage("check"); location.reload(); return; }
     if (action === "closeSkillSquare") { closeSkillDialog(String(params?.requestId || "")); return; }
     if (action === "useCanvasSkill") {
       const current = skillDialog;

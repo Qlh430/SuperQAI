@@ -33,6 +33,52 @@ function createThumbnailHttpApi({
     throw new TypeError("Thumbnail HTTP API requires HTTP helpers.");
   }
 
+  const pendingPosters = new Map();
+  async function videoPoster(req, res, requestUrl, userId) {
+    const params = requestUrl.searchParams;
+    const source = params.get("source") || "";
+    const size = Number(params.get("size") || 1440);
+    const time = Number(params.get("ms") || 0);
+    if (!source.startsWith("/output/") || !["GET", "POST"].includes(req.method))
+      return sendJson(res, 400, { error: "请使用已入库的视频。" });
+    const access = await assertOutputMediaRead(userId, source);
+    const cache = thumbnailStore.poster(access.resource.refId, time, size);
+    const headers = { "Cache-Control": "private, no-store" };
+    if (!cache) return sendJson(res, 200, { localOnly: true }, headers);
+    const owner = access.resource.ownerUserId === userId;
+    if (req.method === "GET") {
+      const data = cache.read();
+      if (data) {
+        res.writeHead(200, { ...headers, "Content-Type": "image/webp", "Content-Length": data.length });
+        return res.end(data);
+      }
+      if (!owner) return sendJson(res, 200, { localOnly: true }, headers);
+      const now = Date.now();
+      for (const [key, entry] of pendingPosters) if (entry.until <= now) pendingPosters.delete(key);
+      if (pendingPosters.has(cache.key)) return sendJson(res, 202, { pending: true }, headers);
+      if (pendingPosters.size >= 64) return sendJson(res, 200, { localOnly: true }, headers);
+      const id = require("node:crypto").randomUUID();
+      pendingPosters.set(cache.key, { id, source, until: now + 10000 });
+      return sendJson(res, 200, { id }, headers);
+    }
+    const pending = pendingPosters.get(cache.key);
+    if (!owner || !pending || pending.id !== req.headers["x-poster-id"] || pending.source !== source ||
+        pending.writing || pending.until <= Date.now()) return sendJson(res, 409, { error: "封面任务已结束。" }, headers);
+    pending.writing = true;
+    try {
+      const buffer = await readBodyBuffer(req, 4 * 1024 * 1024);
+      const image = require("sharp")(buffer, { limitInputPixels: size * size });
+      const metadata = await image.metadata();
+      if (metadata.format !== "webp" || metadata.width > size || metadata.height > size) throw new Error("视频封面规格错误。");
+      const encoded = await image.webp({ quality: 76 }).toBuffer();
+      await assertOutputMediaRead(userId, source);
+      if (pendingPosters.get(cache.key) === pending) cache.save(encoded);
+      sendJson(res, 200, { saved: true }, headers);
+    } finally {
+      if (pendingPosters.get(cache.key) === pending) pendingPosters.delete(cache.key);
+    }
+  }
+
   async function handle(req, res) {
     if (!requestPathname(req).startsWith("/api/image-thumbnails")) return false;
     const userId = req?.auth?.user?.id;
@@ -44,6 +90,10 @@ function createThumbnailHttpApi({
         });
       }
       const requestUrl = new URL(req.url, "http://localhost");
+      if (requestUrl.pathname === "/api/image-thumbnails/poster") {
+        await videoPoster(req, res, requestUrl, userId);
+        return true;
+      }
       if (req.method === "GET") {
         const source = requestUrl.searchParams.get("source") || "";
         if (!source) {

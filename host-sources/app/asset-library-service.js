@@ -97,10 +97,11 @@ function createAssetLibraryService({ db, resourceAccess, projectService, now = (
     const share = shareFor(resource.id);
     const owner = db.getUserById(resource.ownerUserId);
     const engagement = db.getAssetEngagement(resource.id, userId);
-    const projectIds = [...new Set(db.listAssetProjectLinks(resource.id).map((link) => link.projectId))];
+    const projectIds = [...new Set(db.listAssetProjectLinks(resource.id)
+      .filter(link => db.getCanvasProject(link.projectId)?.ownerUserId === userId).map(link => link.projectId))];
     const mine = resource.ownerUserId === userId;
     const actor = db.getUserById(userId);
-    const alias = db.listCuratedAssets().find(item => item.ownerUserId === userId && item.resourceId === resource.id);
+    const alias = (db.curatedForResource?.(resource.id, userId) ?? db.listCuratedAssets()).find(item => item.ownerUserId === userId && item.resourceId === resource.id);
     const rawName = alias?.name || resource.title || resource.metadata?.filename || `${kind} 素材`;
     const name = generatedDisplayName(resource, rawName);
     return {
@@ -195,7 +196,7 @@ function createAssetLibraryService({ db, resourceAccess, projectService, now = (
     return getAsset(userId, resource.id);
   }
 
-  async function registerMedia(userId, saved = {}, mimeType, context = {}) {
+  function registerRecord(userId, saved = {}, mimeType, context = {}) {
     const kind = detectAssetKind({ type: "file", metadata: { mimeType } });
     const url = String(saved.url || "").trim();
     if (!kind || !url) throw assetError("invalid_asset_media", "Only image, video, and audio assets are supported.", 400);
@@ -203,7 +204,7 @@ function createAssetLibraryService({ db, resourceAccess, projectService, now = (
     if (db.getUserById(userId)?.status !== "active") throw assetError("unauthorized", "请先登录有效账户。", 401);
     // Allocation and insertion share one SQLite write transaction. Never await
     // inside it: duplicate callbacks and other server writers must see one ID.
-    const resource = db.runInTransaction(() => {
+    return db.runInTransaction(() => {
       const existing = db.getResourceByRef("output_media", refId);
       if (existing) {
         if (existing.ownerUserId !== userId) throw assetError("forbidden", "该素材属于其他账户。", 403);
@@ -227,9 +228,13 @@ function createAssetLibraryService({ db, resourceAccess, projectService, now = (
         title,
         refType: "output_media",
         refId,
-        metadata: { url, filename: saved.filename || null, mimeType: mimeType || null, source: context.source || "upload", ...naming },
+        metadata: { url, filename: saved.filename || null, mimeType: mimeType || null, source: context.source || "upload", ...naming, ...context.storage },
       });
     });
+  }
+
+  async function registerMedia(userId, saved, mimeType, context = {}) {
+    const resource = registerRecord(userId, saved, mimeType, context);
     if (context.projectId) await recordUse(userId, resource.id, context);
     return getAsset(userId, resource.id);
   }
@@ -238,6 +243,11 @@ function createAssetLibraryService({ db, resourceAccess, projectService, now = (
     const access = await resourceAccess.assertRead(userId, resourceId);
     requireMediaResource(access.resource);
     const project = projectService.requireOwnerProject(userId, input.projectId);
+    if (input.boardId) {
+      const board = db.getResourceByRef("canvas", String(input.boardId));
+      if (!board || board.deletedAt || board.ownerUserId !== userId || board.workspaceId !== project.id)
+        throw assetError("invalid_asset_board", "画布与当前项目不匹配。", 403);
+    }
     return db.linkAssetProject({ resourceId, projectId: project.id, boardId: String(input.boardId || "") });
   }
 
@@ -282,6 +292,7 @@ function createAssetLibraryService({ db, resourceAccess, projectService, now = (
 
   return {
     registerMedia,
+    registerRecord,
     listAssets,
     getAsset,
     getAssetByUrl,

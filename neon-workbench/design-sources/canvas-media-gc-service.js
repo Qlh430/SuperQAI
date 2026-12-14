@@ -3,7 +3,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { mediaReferenceKey, collectMediaReferences } = require("./canvas-media-references");
 const { withMediaMutation } = require("./canvas-media-lifecycle");
-function createCanvasMediaGcService({ outputDir, db, getCanvasStorage, thumbnailStore } = {}) {
+function createCanvasMediaGcService({ outputDir, db, getCanvasStorage, thumbnailStore, previewOnly = true } = {}) {
   const root = path.resolve(outputDir);
   function rememberCandidates({ userId, candidates = [] }) {
     const key = "canvas_media_cleanup_pending:" + userId;
@@ -41,10 +41,21 @@ function createCanvasMediaGcService({ outputDir, db, getCanvasStorage, thumbnail
         const shared = share && share.visibility !== "private" && (!share.expiresAt || Date.parse(share.expiresAt) > Date.now());
         if (history || shared) collectMediaReferences(resource, preserved);
       }
-      const deleted = [], retained = [];
+      // The live runtime cannot prove there are no Agent, in-flight or
+      // recovery references. Keep files and pending candidates until it can.
+      for (const resource of resources) {
+        if (resource.refType !== "output_media" || db.listAssetProjectLinks?.(resource.id).length)
+          collectMediaReferences(resource, preserved);
+      }
+      const deleted = [], retained = [], review = [];
       for (const [key, source] of collectMediaReferences(requested)) {
         const originals = resources.filter(resource => resource.refType === "output_media" && mediaReferenceKey(resource.refId) === key);
         if (!source.startsWith("/output/") || preserved.has(key) || !originals.length || originals.some(resource => resource.ownerUserId !== userId)) { retained.push(key); continue; }
+        if (previewOnly || originals.some(item => item.metadata?.storageMode === "managed" || db.mediaObject?.(item.id))) {
+          review.push(key);
+          retained.push(key);
+          continue;
+        }
         const file = path.resolve(root, key.slice(8));
         const relative = path.relative(root, file);
         if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) throw new Error("媒体路径越界，已保留文件。");
@@ -62,8 +73,11 @@ function createCanvasMediaGcService({ outputDir, db, getCanvasStorage, thumbnail
         else if (thumbnailStore?.remove) await thumbnailStore.remove(source);
         deleted.push(key);
       }
-      db.setSetting?.(pendingKey, []);
-      return { deleted, retained };
+      if (previewOnly) {
+        if (requested.length) db.appendAudit?.({ actorUserId: userId, action: "media.cleanup_preview",
+          targetType: "media", details: { retained: retained.length, review: review.length } });
+      } else db.setSetting?.(pendingKey, []);
+      return { deleted, retained, review, previewOnly };
     });
   }
   return { captureBoard, cleanupMedia, rememberCandidates };

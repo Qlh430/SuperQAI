@@ -146,8 +146,21 @@ function createCuratedAssetService({ db, resourceAccess, resolveAuthorizedMedia 
     if (!["mine", "public", "shared"].includes(scope)) throw assetError("invalid_asset_scope", "素材库范围无效。");
     const search = String(query.search || query.query || "").trim().toLocaleLowerCase("zh-CN");
     const visible = db.listCuratedAssets().filter(asset => curatedAssetCanRead(asset, userId, nowMs()) && db.getResource(asset.resourceId) && !db.getResource(asset.resourceId).deletedAt && (scope === "mine" ? asset.ownerUserId === userId : scope === "public" ? asset.visibility === "all" : asset.ownerUserId !== userId && asset.visibility === "users"));
-    const matched = visible.filter(asset => (!query.categoryId || asset.categoryId === query.categoryId) && (!query.folderId || asset.folderId === query.folderId) && (!search || `${generatedDisplayName(db.getResource(asset.resourceId), asset.name)}\n${db.getUserById(asset.ownerUserId)?.displayName || ""}`.toLocaleLowerCase("zh-CN").includes(search)) && (!query.kind || query.kind === "all" || mediaKind(db.getResource(asset.resourceId)) === query.kind));
-    const ownerIds = new Set([userId, ...visible.map(asset => asset.ownerUserId)]);
+    // A saved alias is not a permanent copy of a share grant.
+    const authorized = [];
+    for (const item of visible) {
+      if (db.getResource(item.resourceId).ownerUserId !== item.ownerUserId) {
+        if (item.ownerUserId !== userId) continue;
+        try { await resourceAccess.assertRead(userId, item.resourceId); }
+        catch (error) {
+          if (["forbidden", "resource_not_found", "share_password_required"].includes(error.code)) continue;
+          throw error;
+        }
+      }
+      authorized.push(item);
+    }
+    const matched = authorized.filter(asset => (!query.categoryId || asset.categoryId === query.categoryId) && (!query.folderId || asset.folderId === query.folderId) && (!search || `${generatedDisplayName(db.getResource(asset.resourceId), asset.name)}\n${db.getUserById(asset.ownerUserId)?.displayName || ""}`.toLocaleLowerCase("zh-CN").includes(search)) && (!query.kind || query.kind === "all" || mediaKind(db.getResource(asset.resourceId)) === query.kind));
+    const ownerIds = new Set([userId, ...authorized.map(asset => asset.ownerUserId)]);
     const categoryMap = new Map(), folderMap = new Map();
     for (const ownerId of ownerIds) {
       for (const item of categories(ownerId)) if (!categoryMap.has(item.id)) categoryMap.set(item.id, item);
@@ -187,6 +200,7 @@ function createCuratedAssetService({ db, resourceAccess, resolveAuthorizedMedia 
   }
   async function update(userId, assetId, input = {}) {
     const asset = owned(userId,assetId);
+    await resourceAccess.assertRead(userId, asset.resourceId);
     const changes = { ...classification(userId,input,asset), name: input.name === undefined ? asset.name : requiredName(input.name) };
     const saved = db.runInTransaction(() => {
       const resource = db.getResource(asset.resourceId);
@@ -199,6 +213,8 @@ function createCuratedAssetService({ db, resourceAccess, resolveAuthorizedMedia 
   async function remove(userId,assetId) { owned(userId,assetId); return { deleted: db.deleteCuratedAsset(assetId) }; }
   async function share(userId,assetId,input = {}) {
     const asset = owned(userId,assetId);
+    if (db.getResource(asset.resourceId)?.ownerUserId !== userId)
+      throw assetError("forbidden", "只有原素材所有者可以设置共享。", 403);
     const visibility = String(input.visibility || "private");
     if (!["private","all","users"].includes(visibility)) throw assetError("invalid_asset_visibility", "共享范围无效。");
     const userIds = visibility === "users" ? [...new Set((Array.isArray(input.userIds) ? input.userIds : []).map(String).filter(Boolean))] : [];

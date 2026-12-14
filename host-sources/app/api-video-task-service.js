@@ -99,8 +99,8 @@ function createApiVideoTaskService({
       }
       updateTask(taskId, { progress: 94, message: "视频生成完成，正在保存到本地..." });
       const videos = [];
-      for (const remoteUrl of remoteUrls.slice(0, 4)) {
-        const saved = await saveRemoteVideo(remoteUrl, `api_video_${Date.now()}_`);
+      for (const [index, remoteUrl] of remoteUrls.slice(0, 4).entries()) {
+        const saved = await saveRemoteVideo(remoteUrl, `api_video_${Date.now()}_`, { ownerUserId: context.userId, taskId, index });
         if (saved && !videos.includes(saved)) videos.push(saved);
       }
       if (!videos.length) throw new Error("视频已生成，但没有可用的本地文件。");

@@ -161,7 +161,8 @@
       } catch (error) {
         if (!active()) break;
         const message = `${file.name || '文件'}：${error.message || '导入失败，请重试'}`;
-        host.nodeStatus(node, `导入失败：${error.message || '请重试'}`); failures.push(message);
+        host.nodeStatus(node, error.name === 'AbortError' ? '已取消导入' : `导入失败：${error.message || '请重试'}`);
+        failures.push(message);
       }
       const size = host.size(node); rowHeight = Math.max(rowHeight, size.height);
       column++; x += size.width + 72;

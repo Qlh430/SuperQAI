@@ -75,9 +75,9 @@ function createComfyWorkflowTaskService({
     ? cleanupTasks
     : () => mediaTaskService.cleanupExpired();
 
-  async function saveTaskImages(taskId, ...args) {
-    const images = await comfyClient.saveHistoryImages(...args);
+  async function saveTaskImages(taskId, comfyUrl, history, prefix, preferredIds, options = {}) {
     const owner = mediaTaskService.get(taskId)?.ownerUserId;
+    const images = await comfyClient.saveHistoryImages(comfyUrl, history, prefix, preferredIds, { ...options, taskId, ownerUserId: owner });
     if (owner && registerMedia) for (const image of images) {
       const url = typeof image === "string" ? image : image.url || image.local_url;
       if (url?.startsWith("/output/")) await registerMedia(owner, { url, filename: path.basename(url) }, "image/png", { source: "generated" });
@@ -840,7 +840,9 @@ function createComfyWorkflowTaskService({
       throw new Error("无法验证溶图局部采样尺寸或采样长边超过 2048px。");
     }
     updateWorkflowTask(taskId, { stage: "save", message: "正在保存并核对原分辨率溶图结果…" });
-    const images = await comfyClient.saveHistoryImages(comfyUrl, history, `${prefix}_`, ["19"], { strictPreferred: true, lastOnly: true });
+    const images = await comfyClient.saveHistoryImages(comfyUrl, history, `${prefix}_`, ["19"], {
+      strictPreferred: true, lastOnly: true, taskId, ownerUserId: mediaTaskService.get(taskId)?.ownerUserId,
+    });
     const output = images[0] && getImageReferenceDimensions(images[0]);
     if (output?.width !== source.width || output?.height !== source.height) {
       throw new Error("溶图输出尺寸与原始图片不一致，未写入画布。");
@@ -868,6 +870,7 @@ function createComfyWorkflowTaskService({
     updateWorkflowTask(taskId, { stage: "save", message: "正在保存视频并核对尺寸、帧率和音轨…" });
     let output;
     const videos = await comfyClient.saveHistoryVideos(comfyUrl, history, `${prefix}_`, ["24"], {
+      taskId, ownerUserId: mediaTaskService.get(taskId)?.ownerUserId,
       stream: true, maxBytes: maxMediaUploadBytes,
       validate: async filename => {
         output = await probeVideo(filename);

@@ -8,8 +8,8 @@ function hostModule(name) {
   const module = { exports: {} }
   const source = process.env.H3_CLIENT_SOURCE || path.join(__dirname, 'design-sources')
   vm.runInNewContext(fs.readFileSync(path.join(source, name), 'utf8'), {
-    module, exports: module.exports, require, console, Buffer, URL, URLSearchParams,
-    AbortController, setTimeout, clearTimeout, FormData,
+    module, exports: module.exports, require, console, Buffer, URL, URLSearchParams, __dirname: source,
+    AbortController, AbortSignal, setTimeout, clearTimeout, FormData,
   }, { filename: name })
   return module.exports
 }
@@ -119,7 +119,7 @@ test('完整H3服务下载失败保留原prompt并标记中文失败，不登记
   let finish
   const finished = new Promise(resolve => { finish = resolve })
   const service = createMinimaxH3TaskService({
-    mediaTaskService: { set: (id, task) => tasks.set(id, task) },
+    mediaTaskService: { set: (id, task) => tasks.set(id, task), get: id => tasks.get(id) },
     updateTask: (id, patch) => { tasks.set(id, { ...tasks.get(id), ...patch }); if (patch.status === 'failed') finish() },
     cleanupTasks() {}, workflowFile: path.join(__dirname, 'design-sources/workflows/minimax-h3-video.json'),
     normalizeRequest: normalizeMinimaxH3Request, prepareWorkflow: prepareMinimaxH3Workflow,

@@ -7,6 +7,7 @@ const path = require("node:path");
 function createRunningHubOutpaintService({
   updateTask,
   registerOutput,
+  persistOutput,
   imageReferenceToFile,
   fetchImpl,
   normalizeOutpaintPadding,
@@ -201,14 +202,22 @@ function createRunningHubOutpaintService({
     return urls;
   }
 
-  async function saveOutputImages(data, prefix) {
+  async function saveOutputImages(data, prefix, taskId) {
     const urls = extractImageUrls(data);
     const saved = [];
     for (const [index, url] of urls.entries()) {
-      const response = await fetchWithTimeout(url, {}, 120_000);
+      const signal = AbortSignal.timeout(120_000);
+      const response = persistOutput && taskId
+        ? await fetchImpl(url, { signal })
+        : await fetchWithTimeout(url, {}, 120_000);
       if (!response.ok) continue;
       const contentType = response.headers.get("content-type") || "image/png";
       const extension = extensionFromContentType(contentType) || extensionFromUrl(url) || "png";
+      if (persistOutput && taskId) {
+        const item = await persistOutput(taskId, response.body, `${prefix}.${extension}`, contentType, { index, signal });
+        saved.push(item.url);
+        continue;
+      }
       const filename = `${prefix}${index + 1}_${crypto.randomBytes(4).toString("hex")}.${extension}`;
       fs.writeFileSync(path.join(outputDir, filename), Buffer.from(await response.arrayBuffer()));
       saved.push(`/output/${filename}`);
@@ -256,7 +265,7 @@ function createRunningHubOutpaintService({
     });
     updateTask(taskId, { progress: 94, message: "RunningHub 已完成，正在保存扩图结果..." });
 
-    const images = await saveOutputImages(outputs, `runninghub_outpaint_${now()}_`);
+    const images = await saveOutputImages(outputs, `runninghub_outpaint_${now()}_`, taskId);
     if (!images.length) throw new Error("RunningHub completed, but no output image was found.");
     if (registerOutput) for (const url of images) await registerOutput(taskId, url);
 

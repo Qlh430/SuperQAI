@@ -4,6 +4,7 @@ AI-OS-Portable-1.0.5-win-x64/data/
 AI-OS-Portable-1.0.5-win-x64/versions/
 AI-OS-Portable-1.0.5-win-x64/*.exe
 AI-OS-Portable-1.0.5-win-x64/*.json
+host-sources/app/node_modules/
 
 # Frontend dependencies and build output
 neon-workbench/node_modules/
@@ -39,3 +40,6 @@ neon-workbench/acceptance/*.json
 *.log
 *.tmp
 codex-clipboard-*
+
+# Local storage QA contains database snapshots, media and private manifests
+/.planning/storage-407/

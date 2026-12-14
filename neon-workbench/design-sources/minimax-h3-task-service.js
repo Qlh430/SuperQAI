@@ -79,6 +79,7 @@ function createMinimaxH3TaskService({
         megapixels: payload.megapixels,
         steps: payload.steps,
         duration: payload.duration,
+        options: { ownerUserId: req.auth?.user?.id },
         refImageSize: payload.ref_image_size,
         seed: payload.seed,
         providerId: payload.providerId || payload.provider_id || getDefaultProviderId(),
@@ -166,7 +167,7 @@ function createMinimaxH3TaskService({
     }, ownerUserId);
   }
 
-  async function executeComfyVideoProvider({ provider, input = {}, params = {} } = {}) {
+  async function executeComfyVideoProvider({ provider, input = {}, params = {}, options = {} } = {}) {
     if ((params.commerce_mode !== undefined && params.commerce_mode !== false)
       || Object.hasOwn(params, "commerce_prompt_b") || params.mode === "commerce") {
       throw new Error("H3 带货必须使用专用生成接口。");
@@ -188,7 +189,7 @@ function createMinimaxH3TaskService({
       ref_image_size: params.refImageSize,
       seed: params.seed,
     });
-    return enqueueTask(crypto.randomUUID(), { ...normalized, comfyUrl: provider.baseUrl });
+    return enqueueTask(crypto.randomUUID(), { ...normalized, comfyUrl: provider.baseUrl }, options.ownerUserId);
   }
 
   function enqueueTask(taskId, request, ownerUserId) {
@@ -298,7 +299,9 @@ function createMinimaxH3TaskService({
       message: status.message || "MiniMax H3 正在生成视频，可能需要几分钟...",
     }));
     updateTask(taskId, { progress: 94, message: "视频生成完成，正在保存到本地..." });
-    const videos = await comfyClient.saveHistoryVideos(comfyUrl, history, `minimax_h3_${now()}_`, outputIds);
+    const videos = await comfyClient.saveHistoryVideos(comfyUrl, history, `minimax_h3_${now()}_`, outputIds, {
+      taskId, ownerUserId: mediaTaskService.get(taskId)?.ownerUserId,
+    });
     if (!videos.length) {
       const observed = Object.keys(history?.outputs || {}).join("、") || "无";
       throw new Error(`ComfyUI 已完成，但未找到可保存的视频。保存节点：${outputIds.join("、")}；返回节点：${observed}。`);

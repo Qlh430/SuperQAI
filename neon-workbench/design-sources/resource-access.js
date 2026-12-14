@@ -116,7 +116,7 @@ function createResourceAccess({ db, now = () => new Date(), unlockTtlMs = DEFAUL
       capabilities: { ...permissionCapabilities(inherited.permission), share: false, delete: false },
       sharedViaProject: true, projectId: inherited.projectId, projectOwnerDisplayName: inherited.projectOwnerDisplayName,
     } : null;
-    const curated = typeof db.listCuratedAssets === "function" && db.listCuratedAssets().some(asset => asset.resourceId === resource.id && (asset.ownerUserId === userId || ((!asset.expiresAt || Date.parse(asset.expiresAt) > nowMs()) && (asset.visibility === "all" || (asset.visibility === "users" && asset.userIds?.includes(userId))))));
+    const curated = (db.curatedForResource?.(resource.id) ?? db.listCuratedAssets?.() ?? []).some(asset => asset.resourceId === resource.id && asset.ownerUserId === resource.ownerUserId && (asset.ownerUserId === userId || ((!asset.expiresAt || Date.parse(asset.expiresAt) > nowMs()) && (asset.visibility === "all" || (asset.visibility === "users" && asset.userIds?.includes(userId))))));
     const curatedAccess = curated ? { resource, share: null, permission: "read", capabilities: permissionCapabilities("read") } : null;
     const fallback = inheritedAccess || curatedAccess;
     const share = db.getShareForResource(resource.id);
@@ -178,7 +178,7 @@ function createResourceAccess({ db, now = () => new Date(), unlockTtlMs = DEFAUL
       if (asset.ownerUserId !== userId && asset.expiresAt && Date.parse(asset.expiresAt) <= nowMs()) continue;
       if (!(asset.ownerUserId === userId || asset.visibility === "all" || (asset.visibility === "users" && asset.userIds?.includes(userId)))) continue;
       const resource = db.getResource(asset.resourceId);
-      if (resource && !resource.deletedAt && (!type || resource.type === type)) resources.set(resource.id, resource);
+      if (resource && resource.ownerUserId === asset.ownerUserId && !resource.deletedAt && (!type || resource.type === type)) resources.set(resource.id, resource);
     }
     const prefix = `${String(userId)}:`;
     for (const [key, unlocked] of unlocks) {
@@ -243,6 +243,13 @@ function createResourceAccess({ db, now = () => new Date(), unlockTtlMs = DEFAUL
   async function updateResource(userId, resourceId, patch = {}) {
     const access = await assertWrite(userId, resourceId);
     if (access.resource.refType === "output_media" && access.resource.ownerUserId !== userId) throw accessError("forbidden", "只有素材所有者可以修改原素材信息。");
+    if (access.resource.refType === "output_media" && patch.metadata !== undefined) {
+      // The host owns location, content identity and lifecycle fields.
+      patch = { ...patch, metadata: { ...patch.metadata, ...access.resource.metadata } };
+      for (const field of ["url", "filename", "mimeType", "source", "storageId", "contentHash", "thumbnailUrl", "historyHiddenFor"]) {
+        if (!(field in access.resource.metadata)) delete patch.metadata[field];
+      }
+    }
     if (access.resource.refType === "output_media" && patch.title !== undefined) {
       const title = String(patch.title || "").replace(/\s+/g, " ").trim().slice(0, 120);
       if (!title) throw accessError("invalid_asset_name", "请填写素材名称。", 400);
@@ -279,7 +286,7 @@ function createResourceAccess({ db, now = () => new Date(), unlockTtlMs = DEFAUL
       db.updateResource(resource.id, { metadata: { ...resource.metadata, historyHiddenFor: [...new Set([...(Array.isArray(resource.metadata?.historyHiddenFor) ? resource.metadata.historyHiddenFor : []), userId])] } });
       return true;
     }
-    if (typeof db.listCuratedAssets === "function" && db.listCuratedAssets().some(asset => asset.resourceId === resource.id)) {
+    if ((db.curatedForResource?.(resource.id) ?? db.listCuratedAssets?.() ?? []).some(asset => asset.resourceId === resource.id)) {
       throw accessError("resource_in_use", "该资源仍被素材库引用，请先移除素材库条目。", 409);
     }
     const deleted = db.deleteResource(resourceId);

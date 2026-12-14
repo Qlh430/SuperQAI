@@ -9,6 +9,7 @@ import { AssetPreview } from "@/components/asset-preview"
 import { request } from "@/lib/api"
 import type { LibraryData, Resource } from "@/lib/api"
 import { openAssetRegistration } from "@/lib/asset-library"
+import { uploadMedia } from "@/lib/managed-media-upload"
 
 type DirectoryEdit = { kind: "categories" | "folders"; id?: string; name: string }
 export function Assets({ reloadKey, refresh, notify }: { reloadKey: number; refresh: () => Promise<void>; notify: (s: string) => void }) {
@@ -26,6 +27,9 @@ export function Assets({ reloadKey, refresh, notify }: { reloadKey: number; refr
   const [dialogError, setDialogError] = useState("")
   const [confirm, setConfirm] = useState(false)
   const fileInput = useRef<HTMLInputElement>(null)
+  const importJob = useRef<AbortController | null>(null)
+  const [progress, setProgress] = useState("")
+  useEffect(() => () => importJob.current?.abort(), [])
   const load = async (signal?: AbortSignal) => {
     setLoading(true); setError("")
     try {
@@ -39,15 +43,17 @@ export function Assets({ reloadKey, refresh, notify }: { reloadKey: number; refr
   const preview = scoped.find(entry => entry.asset?.id === previewId) || null
   const upload = async (file: File) => {
     setSaving(true)
+    const controller = importJob.current = new AbortController()
+    setProgress("正在准备")
     try {
-      const response = await fetch("/api/assets/import", { method: "POST", credentials: "same-origin", headers: { "Content-Type": file.type || "application/octet-stream", "X-File-Name": encodeURIComponent(file.name) }, body: file })
-      const result = await response.json()
-      if (!response.ok) throw new Error(typeof result.error === "string" && /[\u4e00-\u9fff]/.test(result.error) ? result.error : "素材上传失败，请重试。")
+      const result = await uploadMedia(file, "asset", controller.signal, setProgress)
+      importJob.current = null
+      setProgress("")
       const resourceId = result.asset?.id || result.asset?.resourceId
       if (!resourceId) throw new Error("上传结果缺少媒体引用，请刷新历史记录后重试入库。")
       await refresh()
       openAssetRegistration([{ resourceId, ...(result.url ? { media: { url: result.url, kind: file.type.split("/")[0], title: file.name } } : {}), name: file.name, categoryId: category || undefined, folderId: folder || undefined }])
-    } catch (e) { notify((e as Error).message) } finally { setSaving(false); if (fileInput.current) fileInput.current.value = "" }
+    } catch (e) { notify((e as Error).message) } finally { importJob.current = null; setProgress(""); setSaving(false); if (fileInput.current) fileInput.current.value = "" }
   }
   const updateDirectory = async (event: React.FormEvent) => {
     event.preventDefault(); if (!edit) return; setSaving(true); setDialogError("")
@@ -58,7 +64,9 @@ export function Assets({ reloadKey, refresh, notify }: { reloadKey: number; refr
     try { await request(`/api/asset-library/${edit.kind}/${encodeURIComponent(edit.id)}`, "DELETE"); setEdit(null); setCategory(""); setFolder(""); await load(); notify("已移除目录，媒体文件仍保留。") } catch (e) { setDialogError((e as Error).message) } finally { setSaving(false) }
   }
   const editDirectory = (value: DirectoryEdit) => { setEdit(value); setConfirm(false); setDialogError("") }
-  return <><Heading title="资产库" description="主动收藏并分类的图片、视频和音频，可在创作中反复使用。" action={<Button size="lg" disabled={saving} onClick={() => fileInput.current?.click()}><Plus className="size-4" />{saving ? "上传中…" : "导入资产"}</Button>} /><input ref={fileInput} type="file" accept="image/*,video/*,audio/*" hidden onChange={e => { if (e.target.files?.[0]) void upload(e.target.files[0]) }} />
+  return <><Heading title="资产库" description="主动收藏并分类的图片、视频和音频，可在创作中反复使用。" action={progress
+    ? <Button size="lg" variant="outline" onClick={() => importJob.current?.abort()}>{progress} · 取消</Button>
+    : <Button size="lg" disabled={saving} onClick={() => fileInput.current?.click()}><Plus className="size-4" />导入资产</Button>} /><input ref={fileInput} type="file" accept="image/*,video/*,audio/*" hidden onChange={e => { if (e.target.files?.[0]) void upload(e.target.files[0]) }} />
     <div className="neon-asset-library-layout"><aside className="neon-asset-directory"><div className="mb-3 text-xs font-semibold text-primary">资产目录</div><div className="grid gap-1">{[{ id: "mine", label: "我的资产", icon: UserRound }, { id: "public", label: "共享精选", icon: Globe2 }, { id: "shared", label: "共享给我", icon: UsersRound }].map(item => <SidebarItem key={item.id} icon={<item.icon />} label={item.label} aria-label={item.label} active={scope === item.id} aria-pressed={scope === item.id} count={(scopes[item.id] || []).length} className="min-h-11" onClick={() => { setScope(item.id); setCategory(""); setFolder("") }} />)}</div>
       {scope === "mine" && <><div className="my-5 h-px bg-border" /><div className="mb-2 flex items-center justify-between"><span className="text-xs text-muted-foreground">分类与文件夹</span><Button variant="ghost" size="icon" aria-label="新建分类" title="新建分类" onClick={() => editDirectory({ kind: "categories", name: "" })}><Plus className="size-4" /></Button></div><SidebarItem label="全部资产" icon={<Folder />} active={!category} className="min-h-11" onClick={() => { setCategory(""); setFolder("") }} />{data.categories.map(item => <div key={item.id}><div className="flex min-w-0 items-center"><SidebarItem className="min-h-11 min-w-0 flex-1" label={item.name} icon={<Folder />} active={category === item.id && !folder} onClick={() => { setCategory(item.id); setFolder("") }} /><Button variant="ghost" size="icon" title={`管理分类 ${item.name}`} aria-label={`管理分类 ${item.name}`} onClick={() => editDirectory({ kind: "categories", id: item.id, name: item.name })}><MoreHorizontal className="size-4" /></Button></div>{category === item.id && <div className="pl-4">{data.folders.filter(f => f.categoryId === item.id).map(f => <div key={f.id} className="flex min-w-0 items-center"><SidebarItem className="min-h-11 min-w-0 flex-1" label={f.name} icon={<Folder />} active={folder === f.id} onClick={() => setFolder(f.id)} /><Button variant="ghost" size="icon" title={`管理文件夹 ${f.name}`} aria-label={`管理文件夹 ${f.name}`} onClick={() => editDirectory({ kind: "folders", id: f.id, name: f.name })}><MoreHorizontal className="size-4" /></Button></div>)}<Button variant="ghost" className="min-h-11" onClick={() => editDirectory({ kind: "folders", name: "" })}><Plus className="size-4" />新建文件夹</Button></div>}</div>)}</>}
     </aside><section className="min-w-0"><div className="mb-5 flex flex-wrap items-center gap-3"><SearchBox value={query} onChange={setQuery} placeholder="搜索资产名称" /><p className="text-xs text-muted-foreground">{visible.length} 个资产</p></div>{loading ? <Busy /> : error ? <ErrorPanel message={error} onRetry={() => void load()} /> : visible.length ? <div className="neon-asset-masonry">{visible.map(entry => <MediaCard key={entry.asset!.id} entry={entry} description={scope === "mine" ? data.categories.find(c => c.id === entry.asset?.categoryId)?.name || "未分类" : `来自 ${entry.asset?.ownerDisplayName || "其他账户"}`} onClick={() => setPreviewId(entry.asset!.id)} />)}</div> : <Empty icon={<Folder />} title={query ? "没有匹配的资产" : "这里还没有资产"} description={scope === "mine" ? "从画布或历史记录选择成品加入资产库，也可以直接导入。" : scope === "public" ? "所有账户主动发布的精选资产会出现在这里。" : "别人单独分享给你的资产会出现在这里。"} />}</section></div>

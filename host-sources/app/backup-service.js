@@ -7,8 +7,25 @@ const { DatabaseSync } = require("node:sqlite");
 
 const BACKUP_FORMAT_VERSION = 1;
 
+function databaseSchema(file) {
+  const connection = new DatabaseSync(file, { readOnly: true });
+  try {
+    if (!connection.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_meta'").get()) return 0;
+    const version = connection.prepare("SELECT version FROM schema_meta WHERE singleton=1").get()?.version;
+    if (!Number.isSafeInteger(version)) throw new Error("数据库版本信息不完整。");
+    return version;
+  } finally { connection.close(); }
+}
+
 function hashFile(filePath) {
-  return crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
+  const hash = crypto.createHash("sha256");
+  const buffer = Buffer.allocUnsafe(1024 * 1024);
+  const fd = fs.openSync(filePath, "r");
+  try {
+    let length;
+    while ((length = fs.readSync(fd, buffer, 0, buffer.length, null))) hash.update(buffer.subarray(0, length));
+    return hash.digest("hex");
+  } finally { fs.closeSync(fd); }
 }
 
 function safeTimestamp(date) {
@@ -36,7 +53,8 @@ function isInside(parent, candidate) {
 
 function copyTree(source, destination, filter) {
   if (!filter(source)) return;
-  const stat = fs.statSync(source);
+  const stat = fs.lstatSync(source);
+  if (stat.isSymbolicLink()) throw new Error("备份目录包含链接，请检查数据路径。");
   if (stat.isDirectory()) {
     fs.mkdirSync(destination, { recursive: true });
     for (const entry of fs.readdirSync(source)) {
@@ -65,7 +83,15 @@ function createBackupService({ db, dataDir, backupDir, clock = () => new Date() 
     return date;
   }
 
-  function createSnapshot({ includeMedia = true, kind = "snapshot", includeFiles } = {}) {
+  function snapshotDatabase(sourcePath, destination) {
+    if (fs.lstatSync(sourcePath).isSymbolicLink()) throw new Error("数据库路径不能为链接。");
+    const source = new DatabaseSync(sourcePath, { readOnly: true, timeout: 5000 });
+    try {
+      source.prepare("VACUUM INTO ?").run(destination);
+    } finally { source.close(); }
+  }
+
+  function createSnapshot({ includeMedia = true, kind = "snapshot", includeFiles, upgrade, checkSpace } = {}) {
     const createdAt = currentDate();
     const prefix = kind === "pre-restore" ? "pre-restore" : "snapshot";
     let snapshotPath = path.join(resolvedBackupDir, `${prefix}-${safeTimestamp(createdAt)}`);
@@ -74,40 +100,84 @@ function createBackupService({ db, dataDir, backupDir, clock = () => new Date() 
     fs.mkdirSync(snapshotPath, { recursive: false });
 
     const snapshotDbPath = path.join(snapshotPath, "system.sqlite");
-    const source = new DatabaseSync(db.dbPath, { timeout: 5000 });
-    try {
-      const escaped = snapshotDbPath.replace(/'/g, "''");
-      source.exec(`VACUUM INTO '${escaped}'`);
-    } finally {
-      source.close();
-    }
 
     const dataSnapshotPath = path.join(snapshotPath, "data");
-    copyTree(resolvedDataDir, dataSnapshotPath, (sourcePath) => {
-        const resolved = path.resolve(sourcePath);
-        if (isInside(resolvedBackupDir, resolved)) return false;
-        const relative = path.relative(resolvedDataDir, resolved).replace(/\\/g, "/");
-        if (!relative) return true;
-        if (relative === ".env" || relative.startsWith("tmp/") || relative.startsWith("cache/")) return false;
-        if (/^system\.sqlite(?:-(?:wal|shm))?$/i.test(relative)) return false;
-        if (includeFiles) {
-          const selected = new Set(includeFiles);
-          return selected.has(relative) || [...selected].some(file => file.startsWith(`${relative}/`));
-        }
-        if (!includeMedia && (relative.startsWith("media/") || relative.startsWith("output/"))) return false;
-        return true;
-    });
+    const canvas = path.join(resolvedDataDir, "canvas.db");
+    const includeCanvas = (!includeFiles || includeFiles.includes("canvas.db")) && fs.existsSync(canvas);
+    const includePath = sourcePath => {
+      const resolved = path.resolve(sourcePath);
+      if (isInside(resolvedBackupDir, resolved)) return false;
+      const relative = path.relative(resolvedDataDir, resolved).replace(/\\/g, "/");
+      if (!relative) return true;
+      if (upgrade && /^\.logs(?:\/|$)/.test(relative)) return false;
+      if (relative === ".env" || relative.startsWith("tmp/") || relative.startsWith("cache/")) return false;
+      if (/^users\/[^/]+\/(?:temp|cache)(?:\/|$)/.test(relative)) return false;
+      if (/^(?:system\.sqlite|canvas\.db)(?:-(?:wal|shm|journal))?$/i.test(relative) || /^(?:\.tmp|\.desktop)(?:\/|$)/.test(relative) || /^output\/\..+\.part$/.test(relative)) return false;
+      if (includeFiles) {
+        const selected = new Set(includeFiles);
+        return selected.has(relative) || [...selected].some(file => file.startsWith(`${relative}/`));
+      }
+      if (!includeMedia && (relative.startsWith("media/") || relative.startsWith("output/") ||
+          /^users\/[^/]+\/(?:originals|thumbnails)(?:\/|$)/.test(relative))) return false;
+      return true;
+    };
+    if (upgrade) {
+      let size = 0;
+      const count = file => {
+        if (!includePath(file)) return;
+        const stat = fs.lstatSync(file);
+        if (stat.isSymbolicLink()) throw new Error("升级备份目录包含链接。");
+        if (stat.isDirectory()) {
+          for (const name of fs.readdirSync(file)) count(path.join(file, name));
+        } else if (stat.isFile()) size += stat.size;
+      };
+      count(resolvedDataDir);
+      checkSpace(size);
+    }
+    // Check both databases across the same copy window. Never publish a manifest
+    // for a mixed revision if another connection committed during the snapshot.
+    const guards = [];
+    try {
+      for (const source of includeCanvas ? [db.dbPath, canvas] : [db.dbPath]) {
+        if (fs.lstatSync(source).isSymbolicLink()) throw new Error("数据库路径不能为链接。");
+        const connection = new DatabaseSync(source, { readOnly: true, timeout: 5000 });
+        guards.push({ connection });
+        guards.at(-1).version = connection.prepare("PRAGMA data_version").get().data_version;
+      }
+      snapshotDatabase(db.dbPath, snapshotDbPath);
+      if (includeCanvas) {
+        fs.mkdirSync(dataSnapshotPath, { recursive: true });
+        snapshotDatabase(canvas, path.join(dataSnapshotPath, "canvas.db"));
+      }
+      copyTree(resolvedDataDir, dataSnapshotPath, includePath);
 
+      for (const { connection, version } of guards) {
+        if (connection.prepare("PRAGMA data_version").get().data_version !== version)
+          throw new Error("备份期间数据库发生变更，未生成有效快照。请在任务完成后重试。");
+      }
+    } finally {
+      for (const { connection } of guards) connection.close();
+    }
     const files = [snapshotDbPath, ...listFiles(dataSnapshotPath)].map((filePath) => ({
       path: path.relative(snapshotPath, filePath).replace(/\\/g, "/"),
       bytes: fs.statSync(filePath).size,
       sha256: hashFile(filePath),
     }));
+    if (upgrade) {
+      for (const file of files) {
+        if (file.path.startsWith("data/") && file.path !== "data/canvas.db" &&
+            hashFile(path.join(resolvedDataDir, file.path.slice(5))) !== file.sha256)
+          throw new Error("升级备份与源文件不一致。");
+      }
+    }
     const manifest = {
       formatVersion: BACKUP_FORMAT_VERSION,
       kind: prefix,
       createdAt: createdAt.toISOString(),
       includeMedia: Boolean(includeMedia),
+      completeData: Boolean(includeMedia && !includeFiles),
+      schemaVersion: databaseSchema(snapshotDbPath),
+      ...(upgrade && { upgrade }),
       files,
     };
     fs.writeFileSync(path.join(snapshotPath, "manifest.json"), JSON.stringify(manifest, null, 2), "utf8");
@@ -125,6 +195,16 @@ function createBackupService({ db, dataDir, backupDir, clock = () => new Date() 
       manifest = JSON.parse(fs.readFileSync(path.join(resolvedSnapshot, "manifest.json"), "utf8"));
     } catch {
       return { ok: false, databaseOk: false, filesChecked: 0, errors: ["Snapshot manifest is missing or invalid."] };
+    }
+    if (!Array.isArray(manifest.files) || !manifest.files.some(file => file.path === "system.sqlite"))
+      return { ok: false, databaseOk: false, filesChecked: 0, errors: ["缺少系统数据库清单。"] };
+    if (manifest.upgrade) {
+      const paths = new Set(manifest.files.map(file => file.path));
+      const actual = listFiles(path.join(resolvedSnapshot, "data"));
+      if (actual.length + 1 !== paths.size || paths.size !== manifest.files.length ||
+          actual.some(file => !paths.has(path.relative(resolvedSnapshot, file).replaceAll("\\", "/"))) ||
+          (manifest.upgrade.hasCanvas && !paths.has("data/canvas.db")))
+        errors.push("升级快照文件清单不完整。");
     }
     let filesChecked = 0;
     for (const file of Array.isArray(manifest.files) ? manifest.files : []) {
@@ -146,6 +226,12 @@ function createBackupService({ db, dataDir, backupDir, clock = () => new Date() 
       const row = snapshotDb.prepare("PRAGMA quick_check").get();
       databaseOk = String(row?.quick_check || Object.values(row || {})[0] || "") === "ok";
       if (!databaseOk) errors.push("Snapshot database quick check failed.");
+      if (manifest.files.some(file => file.path === "data/canvas.db")) {
+        const canvas = new DatabaseSync(path.join(resolvedSnapshot, "data", "canvas.db"), { readOnly: true });
+        try {
+          if (canvas.prepare("PRAGMA quick_check").get().quick_check !== "ok") errors.push("画布快照完整性校验失败。");
+        } finally { canvas.close(); }
+      }
       const providerTable = snapshotDb.prepare(`
         SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'providers'
       `).get();
@@ -195,6 +281,38 @@ function createBackupService({ db, dataDir, backupDir, clock = () => new Date() 
       .sort((left, right) => String(right.createdAt).localeCompare(String(left.createdAt)));
   }
 
+  // Offline only. Materialize a verified program/data pair beside the active data.
+  // Never switch pointers or overwrite the user's current data directory.
+  function prepareVersionRestore(snapshotPath, destination, schemaVersion) {
+    const target = path.resolve(destination);
+    if (fs.existsSync(target) || isInside(resolvedDataDir, target) || isInside(resolvedBackupDir, target))
+      throw new Error("版本恢复必须使用数据与备份目录之外的新目录。");
+    const { ok, manifest } = verifySnapshot(snapshotPath);
+    if (!ok || !manifest.completeData || !manifest.includeMedia ||
+        !manifest.files.some(entry => entry.path === "system.sqlite") ||
+        databaseSchema(path.join(snapshotPath, "system.sqlite")) !== schemaVersion ||
+        manifest.schemaVersion !== schemaVersion) throw new Error("请选择与程序版本匹配的完整数据快照。");
+    const parent = fs.realpathSync(path.dirname(target));
+    if (isInside(fs.realpathSync(resolvedDataDir), parent) || isInside(fs.realpathSync(resolvedBackupDir), parent))
+      throw new Error("版本恢复目录不能指向当前数据或备份。");
+    const staging = fs.mkdtempSync(path.join(parent, ".restore-"));
+    for (const entry of manifest.files) {
+      const name = entry.path === "system.sqlite" ? entry.path : entry.path.slice(5);
+      if (entry.path !== "system.sqlite" && (!entry.path.startsWith("data/") || /^system\.sqlite/i.test(name)) ||
+          /[\\:]/.test(name) || name.split("/").some(part => !part || part === "." || part === "..") ||
+          /^canvas\.db-(wal|shm|journal)$/i.test(name)) throw new Error("快照包含异常路径。");
+      const from = path.join(snapshotPath, entry.path);
+      const to = path.join(staging, name);
+      if (!isInside(fs.realpathSync(resolvedBackupDir), fs.realpathSync(from)) || !fs.lstatSync(from).isFile())
+        throw new Error("备份文件路径异常。");
+      fs.mkdirSync(path.dirname(to), { recursive: true });
+      fs.copyFileSync(from, to, fs.constants.COPYFILE_EXCL);
+      if (hashFile(to) !== entry.sha256) throw new Error("恢复副本校验失败。");
+    }
+    fs.renameSync(staging, target);
+    return { dataDir: target, schemaVersion, files: manifest.files.length };
+  }
+
   function restoreSnapshot(snapshotPath) {
     const verification = verifySnapshot(snapshotPath);
     if (!verification.ok) {
@@ -202,16 +320,50 @@ function createBackupService({ db, dataDir, backupDir, clock = () => new Date() 
       error.code = "invalid_snapshot";
       throw error;
     }
-    const safetySnapshot = createSnapshot({ includeMedia: true, kind: "pre-restore" });
-    db.close();
+    if (databaseSchema(db.dbPath) !== databaseSchema(path.join(snapshotPath, "system.sqlite")))
+      throw new Error("禁止跨数据库版本直接覆盖。请停服、保存当前完整快照，并在独立目录恢复配套版本。");
+    // Never overlay a live canvas WAL with a standalone snapshot.
+    if (fs.existsSync(path.join(snapshotPath, "data", "canvas.db")) &&
+        ["-wal", "-shm", "-journal"].some(suffix => fs.existsSync(path.join(resolvedDataDir, "canvas.db" + suffix))))
+      throw new Error("请先关闭画布数据库并核验日志，再离线恢复。");
     const resolvedSnapshot = path.resolve(snapshotPath);
-    fs.copyFileSync(path.join(resolvedSnapshot, "system.sqlite"), db.dbPath);
-    for (const suffix of ["-wal", "-shm"]) {
-      const sidecar = `${db.dbPath}${suffix}`;
-      if (fs.existsSync(sidecar)) fs.rmSync(sidecar, { force: true });
+    const entries = verification.manifest.files;
+    if (!entries.some(file => file.path === "system.sqlite")) throw new Error("缺少系统数据库清单。");
+    const targets = [];
+    for (const { path: name } of entries) {
+      if (name === "system.sqlite") continue;
+      if (!name.startsWith("data/") || /[\\:]/.test(name) ||
+          /^data\/(?:system\.sqlite|canvas\.db-(?:wal|shm|journal))/i.test(name))
+        throw new Error("快照含不安全路径或独立数据库日志，请先离线核验。");
+      let target = resolvedDataDir;
+      for (const part of name.slice(5).split("/")) {
+        if (!part || part === "." || part === "..") throw new Error("无效的恢复路径。");
+        target = path.join(target, part);
+        if (fs.existsSync(target)) {
+          const stat = fs.lstatSync(target);
+          if (stat.isSymbolicLink() || (stat.isFile() && stat.nlink !== 1))
+            throw new Error("恢复目标不能为链接。");
+        }
+      }
+      if (isInside(resolvedBackupDir, target)) throw new Error("不可覆盖备份目录。");
+      targets.push([path.join(resolvedSnapshot, name), target]);
     }
-    const snapshotData = path.join(resolvedSnapshot, "data");
-    if (fs.existsSync(snapshotData)) fs.cpSync(snapshotData, resolvedDataDir, { recursive: true, force: true });
+    const safetySnapshot = createSnapshot({ includeMedia: true, kind: "pre-restore" });
+    if (!verifySnapshot(safetySnapshot.path).ok) throw new Error("恢复前快照校验失败。");
+    db.close();
+    for (const file of [db.dbPath, path.join(resolvedDataDir, "canvas.db")]) {
+      for (const suffix of ["-wal", "-journal"]) {
+        const sidecar = file + suffix;
+        if (fs.existsSync(sidecar) && fs.statSync(sidecar).size) throw new Error("数据库仍有未合并日志，已停止恢复。");
+      }
+    }
+    // Only copy checked entries. A read-only SQLite verification can itself
+    // create transient sidecars which must never be restored.
+    fs.copyFileSync(path.join(resolvedSnapshot, "system.sqlite"), db.dbPath);
+    for (const [source, target] of targets) {
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.copyFileSync(source, target);
+    }
     return { ok: true, requiresRestart: true, restoredFrom: resolvedSnapshot, safetySnapshot: safetySnapshot.path };
   }
 
@@ -220,6 +372,7 @@ function createBackupService({ db, dataDir, backupDir, clock = () => new Date() 
     listSnapshots,
     verifySnapshot,
     restoreSnapshot,
+    prepareVersionRestore,
   };
 }
 
@@ -227,4 +380,5 @@ module.exports = {
   BACKUP_FORMAT_VERSION,
   createBackupService,
   hashFile,
+  databaseSchema,
 };

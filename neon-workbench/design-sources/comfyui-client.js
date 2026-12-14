@@ -16,6 +16,7 @@ function createComfyUiClient({
   fetchImpl,
   imageReferenceToFile,
   outputDir,
+  persistGenerated,
   inspectHistory,
   collectVideoOutputs,
   formatErrorMessage,
@@ -245,11 +246,17 @@ function createComfyUiClient({
     return `${normalizeUrl(comfyUrl)}/view?${params.toString()}`;
   }
 
-  async function saveImage(comfyUrl, image, prefix) {
-    const response = await fetchImpl(viewUrl(comfyUrl, image));
+  async function saveImage(comfyUrl, image, prefix, options) {
+    const signal = AbortSignal.timeout(downloadTimeoutMs);
+    const response = await fetchImpl(viewUrl(comfyUrl, image), { signal });
     if (!response.ok) return "";
     const contentType = response.headers.get("content-type") || "image/png";
     const extension = extensionFromContentType(contentType) || extensionFromUrl(image.filename) || "png";
+    if (persistGenerated && options.ownerUserId) {
+      const saved = await persistGenerated(options.ownerUserId, response.body,
+        `${prefix}.${extension}`, contentType, { ...options, signal, origin: "comfy-image" });
+      return saved.url;
+    }
     const filename = `${prefix}${crypto.randomBytes(4).toString("hex")}.${extension}`;
     fs.writeFileSync(path.join(outputDir, filename), Buffer.from(await response.arrayBuffer()));
     return `/output/${filename}`;
@@ -287,8 +294,8 @@ function createComfyUiClient({
     if (options.lastOnly && candidates.length > 1) candidates = candidates.slice(-1);
 
     const urls = [];
-    for (const image of candidates) {
-      const saved = await saveImage(comfyUrl, image, prefix);
+    for (const [index, image] of candidates.entries()) {
+      const saved = await saveImage(comfyUrl, image, prefix, { ...options, index });
       if (saved && !urls.includes(saved)) urls.push(saved);
     }
     return urls;
@@ -296,6 +303,35 @@ function createComfyUiClient({
 
   async function saveHistoryVideos(comfyUrl, history, prefix, preferredOutputIds = [], options = {}) {
     const candidates = collectVideoOutputs(history, preferredOutputIds);
+    if (persistGenerated && options.ownerUserId) {
+      if (options.stream && candidates.length !== 1) return [];
+      const urls = [];
+      for (const [index, entry] of candidates.entries()) {
+        const signal = AbortSignal.timeout(downloadTimeoutMs);
+        const response = await fetchImpl(viewUrl(comfyUrl, entry), { signal });
+        if (!response.ok || !response.body) throw new Error(`下载 ComfyUI 视频失败：HTTP ${response.status}。`);
+        const contentType = String(response.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+        if (contentType && !["video/mp4", "application/mp4", "application/octet-stream", "binary/octet-stream"].includes(contentType)) {
+          throw new Error("保存节点未输出 MP4 视频。");
+        }
+        const saved = await persistGenerated(options.ownerUserId, response.body, `${prefix}.mp4`, "video/mp4", {
+          signal, limit: options.maxBytes, index, taskId: options.taskId, origin: "comfy-video",
+          validate: async file => {
+            const handle = await fs.promises.open(file, "r");
+            const header = Buffer.alloc(12);
+            try {
+              const { bytesRead } = await handle.read(header);
+              if (bytesRead < 12 || !["ftyp", "styp"].includes(header.toString("ascii", 4, 8))) {
+                throw new Error("保存节点未输出有效 MP4。");
+              }
+            } finally { await handle.close(); }
+            await options.validate?.(file);
+          },
+        });
+        urls.push(saved.url);
+      }
+      return urls;
+    }
     if (options.stream) {
       if (candidates.length !== 1) return [];
       const entry = candidates[0];

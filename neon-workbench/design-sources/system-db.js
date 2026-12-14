@@ -5,7 +5,7 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 const { DatabaseSync } = require("node:sqlite");
 
-const SCHEMA_VERSION = 5;
+const SCHEMA_VERSION = 6;
 const USER_ROLES = new Set(["superadmin", "user"]);
 const USER_STATUSES = new Set(["active", "disabled"]);
 const SHARE_VISIBILITIES = new Set(["private", "all", "users", "password"]);
@@ -116,7 +116,13 @@ function createSystemDb({ dbPath, clock = () => new Date() } = {}) {
   }
 
   function migrate() {
-    assertOpen();
+    return transaction(migrateSchema);
+  }
+
+  function migrateSchema() {
+    const previous = database.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_meta'").get()
+      ? database.prepare("SELECT version FROM schema_meta WHERE singleton=1").get()?.version || 0 : 0;
+    if (previous > SCHEMA_VERSION) throw new Error("数据库版本较新，请使用匹配的程序。");
     database.exec(`
       CREATE TABLE IF NOT EXISTS schema_meta (
         singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -190,6 +196,43 @@ function createSystemDb({ dbPath, clock = () => new Date() } = {}) {
       CREATE UNIQUE INDEX IF NOT EXISTS resources_ref_idx
         ON resources(ref_type, ref_id)
         WHERE ref_type IS NOT NULL AND ref_id IS NOT NULL;
+
+      CREATE TABLE IF NOT EXISTS managed_media (
+        owner_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+        sha256 TEXT NOT NULL CHECK(length(sha256)=64),
+        resource_id TEXT NOT NULL UNIQUE REFERENCES resources(id) ON DELETE RESTRICT,
+        bytes INTEGER NOT NULL CHECK(bytes>0),
+        PRIMARY KEY(owner_user_id, sha256)
+      );
+
+      CREATE TABLE IF NOT EXISTS media_objects (
+        storage_id TEXT PRIMARY KEY,
+        owner_user_id TEXT NOT NULL REFERENCES users(id),
+        sha256 TEXT NOT NULL CHECK(length(sha256)=64),
+        bytes INTEGER NOT NULL CHECK(bytes>0),
+        kind TEXT NOT NULL CHECK(kind IN ('image','video','audio')),
+        extension TEXT NOT NULL,
+        layout INTEGER NOT NULL CHECK(layout IN (1,2)),
+        fingerprint TEXT NOT NULL,
+        verified_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS media_bindings (
+        resource_id TEXT PRIMARY KEY REFERENCES resources(id),
+        storage_id TEXT NOT NULL REFERENCES media_objects(storage_id),
+        task_key TEXT UNIQUE
+      );
+      CREATE INDEX IF NOT EXISTS media_bindings_storage_idx ON media_bindings(storage_id);
+      CREATE TABLE IF NOT EXISTS media_legacy_sources (
+        storage_id TEXT PRIMARY KEY REFERENCES media_objects(storage_id),
+        resource_id TEXT NOT NULL UNIQUE REFERENCES resources(id)
+      );
+      CREATE TABLE IF NOT EXISTS media_pending (
+        storage_id TEXT PRIMARY KEY, owner_user_id TEXT NOT NULL REFERENCES users(id),
+        created_at TEXT NOT NULL, state TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS media_migrations (
+        version INTEGER PRIMARY KEY, from_version INTEGER NOT NULL, applied_at TEXT NOT NULL
+      );
 
       CREATE TABLE IF NOT EXISTS canvas_projects (
         id TEXT PRIMARY KEY,
@@ -321,6 +364,10 @@ function createSystemDb({ dbPath, clock = () => new Date() } = {}) {
       INSERT INTO schema_meta(singleton, version) VALUES (1, ?)
       ON CONFLICT(singleton) DO UPDATE SET version = excluded.version
     `).run(SCHEMA_VERSION);
+    // Probe the columns even on an already initialised development database.
+    database.prepare("SELECT owner_user_id,sha256,resource_id,bytes FROM managed_media LIMIT 0").all();
+    database.prepare("SELECT o.layout,o.fingerprint,o.verified_at,b.task_key FROM media_objects o JOIN media_bindings b USING(storage_id) LIMIT 0").all();
+    database.prepare("INSERT OR IGNORE INTO media_migrations VALUES(?,?,?)").run(SCHEMA_VERSION, previous, nowIso());
     return { schemaVersion: SCHEMA_VERSION };
   }
 
@@ -753,6 +800,90 @@ function createSystemDb({ dbPath, clock = () => new Date() } = {}) {
   function listCuratedAssets() {
     assertOpen();
     return database.prepare("SELECT record_json FROM curated_assets ORDER BY id").all().map(row => parseJson(row.record_json, {}));
+  }
+
+  function curatedForResource(resourceId, ownerUserId) {
+    const rows = ownerUserId === undefined
+      ? database.prepare("SELECT record_json FROM curated_assets WHERE resource_id=?").all(resourceId)
+      : database.prepare("SELECT record_json FROM curated_assets WHERE resource_id=? AND owner_user_id=?").all(resourceId, ownerUserId);
+    return rows.map(row => parseJson(row.record_json, {}));
+  }
+
+  function mediaObject(resourceId) {
+    return database.prepare(`SELECT o.*, anchor.ref_id AS legacy_ref
+      FROM media_bindings b JOIN media_objects o USING(storage_id)
+      LEFT JOIN media_legacy_sources l USING(storage_id)
+      LEFT JOIN resources anchor ON anchor.id=l.resource_id AND anchor.owner_user_id=o.owner_user_id
+      WHERE b.resource_id=?`).get(resourceId);
+  }
+
+  function bindLegacyGroup(ids, object) {
+    return transaction(() => {
+      const records = ids.map(getResource);
+      if (!records.length || object.layout !== 1 || records.some(row => !row || row.deletedAt ||
+          row.ownerUserId !== object.owner_user_id || row.type !== object.kind || row.refType !== "output_media")) {
+        throw new Error("历史原件归属或类型不一致。");
+      }
+      const current = managedMedia(object.owner_user_id, object.sha256);
+      if (current) {
+        const existing = mediaObject(current.id);
+        if (!existing?.legacy_ref || !ids.every(id => mediaObject(id)?.storage_id === existing.storage_id))
+          throw new Error("已有其他存储绑定，请人工核对。");
+        return existing.storage_id;
+      }
+      for (const id of ids) bindMedia(id, object);
+      database.prepare("INSERT INTO media_legacy_sources VALUES(?,?)").run(object.storage_id, ids[0]);
+      indexManagedMedia(object.owner_user_id, object.sha256, ids[0], object.bytes);
+      return object.storage_id;
+    });
+  }
+
+  function bindMedia(resourceId, obj, taskKey) {
+    database.prepare("INSERT OR IGNORE INTO media_objects VALUES(?,?,?,?,?,?,?,?,?)")
+      .run(obj.storage_id, obj.owner_user_id, obj.sha256, obj.bytes, obj.kind, obj.extension, obj.layout, obj.fingerprint, obj.verified_at);
+    database.prepare("INSERT INTO media_bindings VALUES(?,?,?)").run(resourceId, obj.storage_id, taskKey || null);
+    const bound = mediaObject(resourceId);
+    if (!bound || bound.owner_user_id !== obj.owner_user_id || bound.sha256 !== obj.sha256)
+      throw new Error("存储对象归属或摘要冲突。");
+  }
+
+  function mediaTaskResult(key) {
+    const row = database.prepare("SELECT resource_id FROM media_bindings WHERE task_key=?").get(key);
+    return row && getResource(row.resource_id);
+  }
+
+  function markMediaVerified(id, fingerprint, time) {
+    database.prepare("UPDATE media_objects SET fingerprint=?,verified_at=? WHERE storage_id=?").run(fingerprint,time,id);
+  }
+
+  function startMediaWrite(id, owner) {
+    database.prepare("INSERT INTO media_pending VALUES(?,?,?,'writing')").run(id,owner,nowIso());
+  }
+
+  function finishMediaWrite(id) {
+    database.prepare("DELETE FROM media_pending WHERE storage_id=?").run(id);
+  }
+
+  function flagInterruptedMedia() {
+    // Preserve unconfirmed files. An interrupted rename may have committed to disk only.
+    return database.prepare("UPDATE media_pending SET state='review' WHERE state='writing'").run().changes;
+  }
+
+  function managedMedia(owner, hash) {
+    const primary = database.prepare(`SELECT r.* FROM managed_media m JOIN resources r
+      ON r.id=m.resource_id AND r.owner_user_id=m.owner_user_id
+      WHERE m.owner_user_id=? AND m.sha256=? AND r.ref_type='output_media' AND r.deleted_at IS NULL`).get(owner, hash);
+    if (primary) return mapResource(primary);
+    return mapResource(database.prepare(`SELECT r.* FROM media_objects o JOIN media_bindings b USING(storage_id)
+      JOIN resources r ON r.id=b.resource_id AND r.owner_user_id=o.owner_user_id
+      WHERE o.owner_user_id=? AND o.sha256=? AND r.ref_type='output_media' AND r.deleted_at IS NULL
+      ORDER BY o.verified_at DESC,r.id LIMIT 1`).get(owner, hash));
+  }
+
+  function indexManagedMedia(owner, hash, id, bytes) {
+    database.prepare(`INSERT INTO managed_media(owner_user_id,sha256,resource_id,bytes) VALUES (?,?,?,?)
+      ON CONFLICT(owner_user_id,sha256) DO UPDATE SET resource_id=excluded.resource_id,bytes=excluded.bytes`)
+      .run(owner, hash, id, bytes);
   }
 
   function getCuratedAsset(id) {
@@ -1328,6 +1459,11 @@ function createSystemDb({ dbPath, clock = () => new Date() } = {}) {
     listAllResources,
     listCuratedAssets,
     getCuratedAsset,
+    curatedForResource,
+    managedMedia,
+    indexManagedMedia,
+    mediaObject, bindMedia, bindLegacyGroup, mediaTaskResult, markMediaVerified,
+    startMediaWrite, finishMediaWrite, flagInterruptedMedia,
     saveCuratedAsset,
     deleteCuratedAsset,
     listCuratedCategories: ownerUserId => curatedClassification("curated_categories", ownerUserId),

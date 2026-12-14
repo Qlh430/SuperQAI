@@ -88,6 +88,7 @@ function createApiVideoHttpService({
         ...(duration === undefined ? {} : { duration }),
         ...(inputImages.length ? { inputImages } : {}),
         options: {
+          ownerUserId: req.auth.user.id,
           onTaskSubmitted: (task) => { submission = task; },
         },
       });
@@ -101,8 +102,8 @@ function createApiVideoHttpService({
           return;
         }
         const videos = [];
-        for (const remoteUrl of direct.slice(0, 4)) {
-          const saved = await saveRemoteVideo(remoteUrl, `api_video_${now()}_`);
+        for (const [index, remoteUrl] of direct.slice(0, 4).entries()) {
+          const saved = await saveRemoteVideo(remoteUrl, `api_video_${now()}_`, { ownerUserId: req.auth.user.id, index });
           if (saved && !videos.includes(saved)) videos.push(saved);
         }
         if (!videos.length) throw new Error("视频已生成，但没有可用的本地文件。");

@@ -1,4 +1,5 @@
 import { createId } from "@/lib/id"
+import { uploadMedia } from "@/lib/managed-media-upload"
 import { useEffect, useRef, useState } from "react"
 import { Download, ImagePlus, MessageSquare, Plus, Send, Settings2, Square, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
@@ -37,13 +38,10 @@ function takeReuse() {
   if (!stored) return null
   try { return JSON.parse(stored) as RecordItem } catch { return null }
 }
-export async function uploadImage(file: File) {
+export async function uploadImage(file: File, signal?: AbortSignal, progress?: (text: string) => void) {
   if (!file.type.startsWith("image/")) throw new Error("请选择图片文件。")
   if (file.size > 6 * 1024 * 1024) throw new Error("当前导入支持 6 兆字节 以内图片，请压缩后再试。")
-  const response = await fetch("/api/upload-image", { method: "POST", credentials: "same-origin", headers: { "Content-Type": file.type, "X-File-Name": encodeURIComponent(file.name) }, body: file })
-  const data = await response.json().catch(() => ({}))
-  if (!response.ok) throw new Error("图片上传失败，请重试。")
-  const url = data.url || data.local_url || data.path
+  const { url } = await uploadMedia(file, "image", signal, progress)
   if (!url) throw new Error("上传服务没有返回图片地址。")
   return String(url)
 }
@@ -58,6 +56,8 @@ export function ImageWorkspace({ onSettings, notify, onComplete }: Props) {
   const [images, setImages] = useState<Output[]>([])
   const [pending, setPending] = useState(false)
   const [uploading, setUploading] = useState(false)
+  const transfer = useRef<AbortController | null>(null)
+  const [progress, setProgress] = useState("")
   const [error, setError] = useState("")
   const [preview, setPreview] = useState<Output | null>(null)
   const [runPrompt, setRunPrompt] = useState("")
@@ -92,7 +92,21 @@ export function ImageWorkspace({ onSettings, notify, onComplete }: Props) {
     <form onSubmit={generate} className="flex min-w-0 flex-col gap-6 border-b border-border p-5 sm:p-8 lg:overflow-y-auto lg:border-b-0 lg:border-r">
       <div><h1 className="text-2xl font-semibold">把想法变成图片</h1><p className="mt-2 text-sm leading-6 text-muted-foreground">填写画面描述并添加参考图，生成结果会保存到历史记录。</p></div>
       <label className="block text-sm font-medium">画面描述<Textarea className="mt-3 min-h-44 text-sm leading-6" placeholder="描述主体、场景、光线和你想要的风格…" value={prompt} onChange={e => setPrompt(e.target.value)} required disabled={pending} /></label>
-      <div><div className="mb-3 flex items-center justify-between"><h2 className="text-sm font-medium">参考图片 <span className="font-normal text-muted-foreground">可选</span></h2><Button type="button" variant="ghost" size="sm" disabled={pending || uploading || refs.length >= 4} onClick={() => files.current?.click()}><Plus className="size-4" />添加</Button></div><input hidden ref={files} type="file" accept="image/*" onChange={async e => { const file = e.target.files?.[0]; if (!file) return; setUploading(true); try { const url = await uploadImage(file); setRefs(old => [...old, url]) } catch (err) { notify((err as Error).message) } finally { setUploading(false); if (files.current) files.current.value = "" } }} />
+      <div><div className="mb-3 flex items-center justify-between"><h2 className="text-sm font-medium">参考图片 <span className="font-normal text-muted-foreground">可选</span></h2>
+        {uploading ? <Button type="button" variant="ghost" size="sm" onClick={() => transfer.current?.abort()}>{progress} · 取消</Button> :
+          <Button type="button" variant="ghost" size="sm" disabled={pending || refs.length >= 4} onClick={() => files.current?.click()}><Plus className="size-4" />添加</Button>}
+      </div><input hidden ref={files} type="file" accept="image/*" onChange={async e => {
+        const file = e.target.files?.[0]
+        if (!file) return
+        transfer.current = new AbortController()
+        setUploading(true)
+        setProgress("正在准备")
+        try {
+          const url = await uploadImage(file, transfer.current.signal, setProgress)
+          setRefs(old => [...old, url])
+        } catch (err) { notify((err as Error).message) }
+        finally { setUploading(false); if (files.current) files.current.value = "" }
+      }} />
         {refs.length ? <div className="grid grid-cols-4 gap-2">{refs.map((url, i) => <div key={`${url}-${i}`} className="relative"><img src={url} alt={`参考图 ${i + 1}`} className="aspect-square w-full rounded-lg object-cover" /><Button type="button" size="icon" variant="secondary" className="absolute right-0 top-0 size-11" title={`移除参考图 ${i + 1}`} aria-label={`移除参考图 ${i + 1}`} disabled={pending} onClick={() => setRefs(old => old.filter((_, index) => index !== i))}><X className="size-3" /></Button></div>)}</div> : <p className="rounded-lg border border-dashed border-border px-4 py-5 text-xs leading-5 text-muted-foreground">{uploading ? "上传中…" : "最多 4 张，每张不超过 6 兆字节。是否支持参考图取决于所选模型。"}</p>}
       </div>
       <label className="block text-sm font-medium">生成模型<NativeSelect className="mt-3 w-full" aria-label="生成模型" value={model} disabled={pending || loading} onChange={e => setModel(e.target.value)}><option value="">{loading ? "正在加载模型…" : "自动选择可用模型"}</option>{modelUnavailable && <option value={model} disabled>原模型不可用，请重新选择</option>}{models.map(m => <option key={m.id} value={m.id}>{m.displayName || m.id}</option>)}</NativeSelect></label>

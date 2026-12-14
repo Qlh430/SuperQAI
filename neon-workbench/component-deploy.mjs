@@ -112,7 +112,12 @@ modules["h3-commerce-inputs"] = [
   ["design-sources/script-before-save-bridge.js", "script.js"],
 ]
 modules[h3CommerceSubmission] = [["design-sources/script-before-save-bridge.js", "script.js"]]
-modules["canvas-file-import"] = modulePairs(["canvas-file-import.js"])
+const mediaUploadFiles = modulePairs(["managed-media-upload.js", "media-hash-worker.js"])
+modules["canvas-file-import"] = [
+  ...modulePairs(["canvas-file-import.js", "canvas-asset-library.js", "canvas-node-visuals.js"]),
+  ...mediaUploadFiles,
+  ["design-sources/script-before-save-bridge.js", "script.js"],
+]
 modules[canvasFileImportValidation] = [
   ["design-sources/script-before-save-bridge.js", "script.js"],
   ...modulePairs(["canvas-file-import.js", "canvas-asset-library.js", "flora-node-shell.css"]),
@@ -182,7 +187,7 @@ modules["h3-commerce-backend"] = [
 modules.chat = modulePairs(["provider-protocol-engine.js", "chat-http-api.js"])
 modules["chat-backend"] = modules.chat
 modules.naming = [["dist/workbench.js", "neon-workbench.js"], ["host-bridge.js", "neon-host-bridge.js"]]
-modules["workbench-frontend"] = [...modules.naming, ["dist/neon-workbench.css", "neon-workbench.css"]]
+modules["workbench-frontend"] = [...modules.naming, ...mediaUploadFiles, ["dist/neon-workbench.css", "neon-workbench.css"]]
 modules["brand-display"] = [
   ["design-sources/desktop-startup.html", "desktop/startup.html"],
   ["design-sources/desktop-shell-before-bridge.js", "desktop-shell.js"],
@@ -395,6 +400,11 @@ modules["skill-management-backend"] = [
   ["../host-sources/app/server.js", "server.js"],
 ]
 modules["release-host-sync"] = [
+  "media-file-service.js", "media-http-api.js", "asset-library-http-api.js", "asset-library-service.js",
+  "image-generation-service.js", "image-sync-service.js", "image-sync-http-api.js",
+  "api-video-http-service.js", "api-video-task-service.js", "background-removal-http-api.js", "runninghub-outpaint-service.js",
+  "server-image-thumbnails.js", "thumbnail-http-api.js",
+  "static-http-api.js", "system-http-api.js",
   "backup-service.js", "canvas-image-info.js", "desktop/main.js", "desktop/icon.ico", "desktop/autostart.js", "desktop/migration.html",
   "assets/branding/bendo-logo.svg", "provider-catalog-health.js", "provider-telemetry-service.js",
   "bundled-skills/commercial-product-photography-10/SKILL.md",
@@ -419,8 +429,11 @@ modules["release-host-sync"] = [
   "skills/poster-design/references/poster-playbook.md",
 ].map(name => [`../host-sources/app/${name}`, name]).concat(modulePairs([
   "comfy-workflow-task-service.js", "media-generation-http-api.js",
+  "comfyui-client.js", "qwen-tts-reference.cjs", "audio-output-persistence.js",
   "h3-commerce-workflow.js", "minimax-h3-task-service.js",
   "flora-generator-composer.js",
+  "system-db.js", "canvas-storage-http-api.js", "resource-access.js", "curated-asset-service.js",
+  "canvas-media-gc-service.js", "image-thumbnail-store.js",
   "canvas-db-worker.js",
 ])).concat(
   ["SKILL.md", "agent.skill.json", "interaction.json", "references/photography-methods.md", "references/visual-method-catalog.md", "assets/cover.png"]

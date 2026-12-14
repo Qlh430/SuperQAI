@@ -118,7 +118,7 @@ async function deploymentAndAcl() {
   const resourceAccess = createResourceAccess({ db });
   const assetLibrary = createAssetLibraryService({ db, resourceAccess, projectService: {} });
   const fakeFs = { promises: { mkdir: async () => {}, writeFile: async (filename, data) => { write = { filename, data }; } } };
-  const wiring = { require: name => {
+  const wiring = { path, __dirname, require: name => {
     if (name === '../audio-output-persistence') return load('audio-output-persistence');
     if (name === '../ace-step-task-service.cjs') return { createAceStepTaskService: () => ({ execute: async () => ({}) }) };
     throw new Error(`unexpected deployment module: ${name}`);
@@ -126,7 +126,7 @@ async function deploymentAndAcl() {
   vm.runInNewContext(`this.options = { ${patchOptions} };`, wiring);
   const saved = await wiring.options.persistGeneratedAudio({ data: wav(), contentType: 'audio/wav', auth: { user: { id: 'creator' } } });
   assert.equal(saved.url, '/output/audio-acl-fixture.wav'); assert.ok(write);
-  assert.equal(saved.assetId, 'owned-audio'); assert.equal(saved.name, 'BD_audio_00001');
+  assert.equal(saved.assetId, 'owned-audio'); assert.equal(saved.name, 'audio-acl-fixture.wav');
   const resource = [...records.values()][0]; assert.equal(resource.ownerUserId, 'creator'); assert.equal(resource.type, 'audio'); assert.equal(resource.metadata.mimeType, 'audio/wav'); assert.equal(resource.metadata.source, 'generated'); assert.equal(resource.refId, saved.url);
   await resourceAccess.assertRead('creator', resource.id); await assert.rejects(() => resourceAccess.assertRead('another-user', resource.id), error => error.statusCode === 403);
 }
@@ -139,10 +139,10 @@ async function browserFixture(origin, audioUrl) {
     await page.setContent('<div id="node"></div>');
     await page.addStyleTag({ path: path.join(__dirname, 'design-sources/canvas-audio-generator.css') });
     await page.addScriptTag({ path: path.join(__dirname, 'design-sources/canvas-audio-generator.js') });
-    await page.evaluate(url => { window.results = []; const node = document.querySelector('#node'); window.CanvasAudioGenerator.render(node, { modelId: 'p:tts-1', prompt: '恢复草稿', result: { url } }, { getPrompt: () => '连接文本', getModels: () => [{ id: 'p:tts-1', modelId: 'tts-1', providerId: 'p', providerName: '测试服务', capabilities: ['audio.generate'], modelProtocol: 'audio-speech', parameterOverrides: { voice: 'configured-speaker', response_format: 'wav' } }], onSave() {}, onResult(n, item) { window.results.push(item); } }); }, audioUrl);
-    await page.locator('audio').evaluate(a => new Promise(resolve => { if (a.readyState >= 1) resolve(); else a.addEventListener('loadedmetadata', resolve, { once: true }); }));
-    await page.locator('audio').evaluate(async a => { await a.play(); a.currentTime = 0.4; });
-    assert.ok(await page.locator('audio').evaluate(a => !a.paused && a.currentTime >= 0.4));
+    await page.evaluate(url => { window.results = []; const node = document.querySelector('#node'); window.CanvasAudioGenerator.render(node, { modelId: 'p:tts-1', prompt: '恢复草稿', result: { url } }, { getPrompt: () => '连接文本', getMentionPrompt: () => '连接文本', getModels: () => [{ id: 'p:tts-1', modelId: 'tts-1', providerId: 'p', providerName: '测试服务', capabilities: ['audio.generate'], modelProtocol: 'audio-speech', parameterOverrides: { voice: 'configured-speaker', response_format: 'wav' } }], onSave() {}, onResult(n, item) { window.results.push(item); } }); }, audioUrl);
+    await page.locator('.canvas-audio-preview').evaluate(a => new Promise(resolve => { if (a.readyState >= 1) resolve(); else a.addEventListener('loadedmetadata', resolve, { once: true }); }));
+    await page.locator('.canvas-audio-preview').evaluate(async a => { await a.play(); a.currentTime = 0.4; });
+    assert.ok(await page.locator('.canvas-audio-preview').evaluate(a => !a.paused && a.currentTime >= 0.4));
     for (const width of [390, 768, 1440, 1728]) { await page.setViewportSize({ width, height: 700 }); assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)); }
     await page.locator('.canvas-audio-generator-prompt').fill('新的语音');
     await page.locator('.canvas-audio-generator-run').click();
@@ -150,26 +150,34 @@ async function browserFixture(origin, audioUrl) {
     assert.equal(await page.evaluate(() => window.CanvasAudioGenerator.serialize(document.querySelector('#node')).prompt), '新的语音');
     assert.equal(await page.evaluate(() => window.results[0].prompt), '连接文本', '连接文本用于实际生成与历史，输入草稿保留');
     for (const completion of ['failure', 'success']) {
-      await page.evaluate(() => {
+      await page.evaluate(async () => {
         const node = document.querySelector('#node'); CanvasAudioGenerator.unmount(node);
         window.lateResults = 0; window.lateSaves = 0; window.lateStatuses = [];
         const getModels = () => [{ id: 'p:tts-1', modelId: 'tts-1', providerId: 'p', capabilities: ['audio.generate'], modelProtocol: 'audio-speech' }];
+        const context = { getModels, getPrompt: () => '连接文本', getMentionPrompt: () => '连接文本' };
         CanvasAudioGenerator.render(node, { modelId: 'p:tts-1', prompt: '待完成草稿' }, {
-          getModels, onSave: () => lateSaves++, onResult: () => lateResults++, onStatus: (n, text) => lateStatuses.push(text),
+          ...context,
+          onSave: () => lateSaves++, onResult: () => lateResults++, onStatus: (n, text) => lateStatuses.push(text),
           fetch: (url, options) => { window.pendingSignal = options.signal; return new Promise((resolve, reject) => { window.resolvePending = resolve; window.rejectPending = reject; }); },
         });
         window.inflightAudio = CanvasAudioGenerator.run(node);
+        for (let index = 0; index < 8 && !window.pendingSignal; index += 1) await Promise.resolve();
         CanvasAudioGenerator.unmount(node);
-        CanvasAudioGenerator.render(node, { modelId: 'p:tts-1', prompt: '替换后的草稿' }, { getModels, onSave: () => lateSaves++, onResult: () => lateResults++, onStatus: (n, text) => lateStatuses.push(text) });
+        CanvasAudioGenerator.render(node, { modelId: 'p:tts-1', prompt: '替换后的草稿' }, { ...context, onSave: () => lateSaves++, onResult: () => lateResults++, onStatus: (n, text) => lateStatuses.push(text) });
+        const replacementPrompt = node.querySelector('.canvas-audio-generator-prompt');
+        replacementPrompt.value = '替换后的草稿';
+        replacementPrompt.dispatchEvent(new Event('input', { bubbles: true }));
+        window.resultSaveCountBeforeOldResponse = window.lateResults + window.lateSaves;
+        window.statusCountBeforeOldResponse = window.lateStatuses.length;
       });
-      assert.equal(await page.evaluate(() => pendingSignal?.aborted), true, '卸载中止生成请求');
+      assert.equal(await page.evaluate(() => window.pendingSignal?.aborted), true, '卸载中止生成请求');
       await page.evaluate(({ completion, audioUrl }) => {
-        if (completion === 'failure') rejectPending(new Error('旧请求失败'));
-        else resolvePending(new Response(JSON.stringify({ audio: { url: audioUrl } }), { status: 200 }));
-        return inflightAudio;
+        if (completion === 'failure') window.rejectPending(new Error('旧请求失败'));
+        else window.resolvePending(new Response(JSON.stringify({ audio: { url: audioUrl } }), { status: 200 }));
+        return window.inflightAudio;
       }, { completion, audioUrl });
-      assert.equal(await page.evaluate(() => lateResults + lateSaves), 0, '旧请求不能保存或提交替换节点');
-      assert.equal(await page.evaluate(() => lateStatuses.length), 1, '旧请求只能留下最初运行状态，不能覆盖新节点');
+      assert.equal(await page.evaluate(() => window.lateResults + window.lateSaves - window.resultSaveCountBeforeOldResponse), 0, '旧请求不能保存或提交替换节点');
+      assert.equal(await page.evaluate(() => window.lateStatuses.length - window.statusCountBeforeOldResponse), 0, '旧请求不能覆盖新节点状态');
       assert.equal(await page.evaluate(() => CanvasAudioGenerator.serialize(document.querySelector('#node')).prompt), '替换后的草稿');
       assert.equal(await page.evaluate(() => CanvasAudioGenerator.serialize(document.querySelector('#node')).result), null);
     }

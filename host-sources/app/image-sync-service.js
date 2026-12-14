@@ -111,6 +111,7 @@ function createImageSyncService({
   maxImageBytes = DEFAULT_MAX_IMAGE_BYTES,
   validateRemoteUrl = null,
   inspectBuffer = null,
+  persistGenerated = null,
 } = {}) {
   const resolvedOutputDir = path.resolve(String(outputDir || ""));
   if (!resolvedOutputDir) throw new Error("Image sync output directory is required.");
@@ -206,8 +207,12 @@ function createImageSyncService({
     } else {
       throw new Error("Generated image result has no image payload.");
     }
-    const stableKey = remoteUrl || `base64:${crypto.createHash("sha256").update(buffer).digest("hex")}`;
-    const file = await writeAtomically(buffer, validation.extension, stableKey);
+    const file = persistGenerated && options.ownerUserId
+      ? await persistGenerated(options.ownerUserId, buffer, `image.${validation.extension}`, validation.mimeType, {
+        signal: options.signal, taskId: options.taskId, index: options.index, origin: "api-image",
+      })
+      : await writeAtomically(buffer, validation.extension,
+        remoteUrl || `base64:${crypto.createHash("sha256").update(buffer).digest("hex")}`);
     const dimensions = typeof inspectBuffer === "function" ? inspectBuffer(buffer) : null;
     return {
       file,
@@ -232,7 +237,7 @@ function createImageSyncService({
     const records = [];
     try {
       for (let index = 0; index < items.length; index += 1) {
-        records.push(await syncItem(items[index], options));
+        records.push(await syncItem(items[index], { ...options, index }));
       }
     } catch (error) {
       await Promise.all(records

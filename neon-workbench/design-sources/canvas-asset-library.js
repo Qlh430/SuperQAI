@@ -2,11 +2,7 @@
 
 (() => {
   const ASSET_API = "/api/asset-library";
-  const ASSET_IMPORT_API = "/api/assets/import";
-  const MEDIA_CHUNK_API = "/api/upload-media/chunk";
   const ASSET_DRAG_TYPE = "application/x-ai-os-asset";
-  const DIRECT_UPLOAD_LIMIT = 6 * 1024 * 1024;
-  const CHUNK_SIZE = 4 * 1024 * 1024;
 
   const state = {
     get open() { return activePanel === "assets"; },
@@ -320,62 +316,28 @@
     window.CanvasAssetBridge.insertAsset(current, point);
   }
 
-  async function uploadDirect(file, context) {
-    const params = new URLSearchParams();
-    if (context.projectId) params.set("projectId", context.projectId);
-    if (context.boardId) params.set("boardId", context.boardId);
-    const suffix = params.size ? `?${params}` : "";
-    return request(`${ASSET_IMPORT_API}${suffix}`, {
-      method: "POST",
-      headers: {
-        "content-type": file.type || "application/octet-stream",
-        "x-file-name": encodeURIComponent(file.name || "asset-media"),
-      },
-      body: file,
-    });
-  }
-
-  async function uploadChunked(file, context) {
-    const total = Math.ceil(file.size / CHUNK_SIZE);
-    const uploadId = window.createId();
-    let completed = null;
-    for (let index = 0; index < total; index += 1) {
-      elements.status.textContent = `正在导入 ${file.name} · ${index + 1}/${total}`;
-      const response = await fetch(MEDIA_CHUNK_API, {
-        method: "POST",
-        headers: {
-          "content-type": "application/octet-stream",
-          "x-upload-id": uploadId,
-          "x-chunk-index": String(index),
-          "x-chunk-total": String(total),
-          "x-file-name": encodeURIComponent(file.name || "asset-media"),
-          "x-file-type": file.type || "application/octet-stream",
-        },
-        body: file.slice(index * CHUNK_SIZE, Math.min(file.size, (index + 1) * CHUNK_SIZE)),
-      }).catch(() => { throw new Error("无法连接上传服务，请检查网络后重试。"); });
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(/[\u4e00-\u9fff]/.test(data.error || "") ? data.error : `分片导入失败（${response.status}），请稍后重试。`);
-      if (data.complete) completed = data;
-    }
-    if (!completed?.asset) throw new Error("导入完成，但没有返回资产信息。");
-    return completed;
-  }
-
   async function importFiles(files) {
     const accepted = [...files].filter((file) => /^(image|video|audio)\//i.test(file.type || ""));
     if (!accepted.length) {
       toast("只支持图片、视频和音频文件。");
       return;
     }
+    if (state.importing) return;
     state.importing = true;
-    elements.importButton.disabled = true;
+    const controller = state.importController = new AbortController();
+    const buttonLabel = elements.importButton.querySelector("span");
+    buttonLabel.textContent = "取消";
     const context = currentContext();
     let completed = 0;
     const snapshots = [];
     try {
+      await import("/managed-media-upload.js");
+      const api = window.ManagedMediaUpload;
       for (const file of accepted) {
         elements.status.textContent = `正在导入 ${file.name}…`;
-        const result = file.size > DIRECT_UPLOAD_LIMIT ? await uploadChunked(file, context) : await uploadDirect(file, context);
+        const result = await api.upload(file, { target: "asset", context, signal: controller.signal,
+          onProgress: event => { elements.status.textContent = `${completed + 1}/${accepted.length} · ${api.progressText(event)}`; },
+        });
         const asset = result.asset;
         if (!asset?.url || !asset?.kind) throw new Error("上传完成，但没有返回可入库的媒体信息。");
         snapshots.push({ url: asset.url, kind: asset.kind, title: asset.name || file.name });
@@ -387,10 +349,12 @@
       toast(`已上传 ${completed} 项媒体，请选择分类后入库。`);
       window.dispatchEvent(new CustomEvent("ai-os-assets-changed", { detail: { imported: completed } }));
     } catch (error) {
-      toast(`已导入 ${completed} 项，其余失败：${error.message}`);
+      elements.status.textContent = controller.signal.aborted ? `已取消，已导入 ${completed} 项` : `已导入 ${completed} 项，其余失败：${error.message}`;
+      toast(elements.status.textContent);
     } finally {
       state.importing = false;
-      elements.importButton.disabled = false;
+      state.importController = null;
+      buttonLabel.textContent = "导入";
       elements.input.value = "";
       if (snapshots.length && !window.NeonCanvasAssets?.open(snapshots)) toast("媒体已上传，请从历史记录中加入资产库。");
     }
@@ -453,7 +417,7 @@
   function bindEvents() {
     elements.button.addEventListener("click", () => state.open ? close({ returnToPicker: false }) : open());
     elements.close.addEventListener("click", () => close());
-    elements.importButton.addEventListener("click", () => elements.input.click());
+    elements.importButton.addEventListener("click", () => state.importController ? state.importController.abort() : elements.input.click());
     elements.input.addEventListener("change", () => importFiles(elements.input.files || []));
     elements.search.addEventListener("input", () => {
       state.search = elements.search.value.trim();

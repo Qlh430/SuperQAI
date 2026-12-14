@@ -54,7 +54,7 @@ function audioSignature(data, extension) {
   }
 }
 
-function createQwenTtsReferenceReader({ outputDir, assertOutputMediaRead, canonicalOutputMedia, fs = defaultFs } = {}) {
+function createQwenTtsReferenceReader({ outputDir, assertOutputMediaRead, canonicalOutputMedia, resolveManagedMedia, fs = defaultFs } = {}) {
   if (typeof outputDir !== "string" || !outputDir) throw new TypeError("缺少参考音频输出目录。");
   if (typeof assertOutputMediaRead !== "function" || typeof canonicalOutputMedia !== "function") throw new TypeError("缺少参考音频权限校验服务。");
   const io = fs.promises || fs;
@@ -81,11 +81,16 @@ function createQwenTtsReferenceReader({ outputDir, assertOutputMediaRead, canoni
     await assertOutputMediaRead(userId, canonical.url);
 
     try {
-      const realRoot = await io.realpath(outputDir);
-      const realSource = await io.realpath(path.join(outputDir, filename));
-      const realCanonical = await io.realpath(path.join(outputDir, canonicalFilename));
-      if (!contained(realRoot, realSource) || !contained(realRoot, realCanonical) || realSource !== realCanonical) {
-        throw failure("参考音频路径超出输出目录或与授权文件不一致。");
+      let realSource;
+      if (canonicalFilename.startsWith("store-")) {
+        realSource = resolveManagedMedia?.(canonical.url);
+        if (!realSource) throw failure("参考音频原件不存在或完整性校验失败。", 404, "not_found");
+      } else {
+        const realRoot = await io.realpath(outputDir);
+        realSource = await io.realpath(path.join(outputDir, filename));
+        const realCanonical = await io.realpath(path.join(outputDir, canonicalFilename));
+        if (!contained(realRoot, realSource) || !contained(realRoot, realCanonical) || realSource !== realCanonical)
+          throw failure("参考音频路径超出输出目录或与授权文件不一致。");
       }
       const stats = await io.stat(realSource);
       if (!stats.isFile()) throw failure("参考音频不是有效的音频文件。");

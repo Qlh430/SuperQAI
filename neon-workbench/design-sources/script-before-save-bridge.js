@@ -7,9 +7,6 @@ const IMAGE_SYNC_LOCALIZE_API_URL = "/api/image-sync/localize";
 const CANVAS_IMAGE_JOB_POLL_MS = 1500;
 const CANVAS_IMAGE_JOB_ACTIVE_STATES = new Set(["queued", "submitting", "running", "syncing"]);
 const IMAGE_MODELS_API_URL = "/api/image-models";
-const IMAGE_UPLOAD_API_URL = "/api/upload-image";
-const MEDIA_UPLOAD_API_URL = "/api/upload-media";
-const MEDIA_CHUNK_UPLOAD_API_URL = "/api/upload-media/chunk";
 const MINIMAX_H3_VIDEO_API_URL = "/api/minimax-h3-video";
 const H3_COMMERCE_VIDEO_API_URL = "/api/minimax-h3-video/commerce-v1";
 const VIDEO_MODELS_API_URL = "/api/video-models";
@@ -44,7 +41,6 @@ const QWEN_EDIT_ANGLE_API_URL = "/api/qwen-edit-angle";
 const QWEN_IMAGE21_REDRAW_API_URL = "/api/qwen-image21-redraw";
 const QWEN_IMAGE21_API_URL = "/api/qwen-image21";
 const COMFY_REMOVE_BACKGROUND_API_URL = "/api/comfy-remove-background";
-const IMAGE_CHUNK_UPLOAD_API_URL = "/api/upload-image/chunk";
 const UPSCALE_STATUS_API_URL = "/api/upscale/status";
 const CHAT_HISTORY_API_URL = "/api/history/chat";
 const IMAGE_HISTORY_API_URL = "/api/history/images";
@@ -6635,8 +6631,10 @@ async function uploadCanvasH3Reference(node, collection, file, trigger) {
 
 async function fillCanvasMediaNode(node, file, kind) {
   setCanvasNodeStatus(node, "上传中...");
+  const board = canvasState.activeBoardId;
   try {
-    const uploaded = await uploadCanvasMediaFile(file);
+    const uploaded = await uploadCanvasMediaFile(file, { onProgress: label => setCanvasNodeStatus(node, label) });
+    if (!node.isConnected || board !== canvasState.activeBoardId) return;
     const options = {
       src: uploaded.url,
       name: file.name || uploaded.filename || `${kind}素材`,
@@ -6648,7 +6646,7 @@ async function fillCanvasMediaNode(node, file, kind) {
     refreshCanvasConnectedNodes(node.dataset.id);
     scheduleCanvasSave();
   } catch (error) {
-    setCanvasNodeStatus(node, `上传失败：${error.message}`);
+    setCanvasNodeStatus(node, error.name === "AbortError" ? "已取消导入" : `上传失败：${error.message}`);
   }
 }
 
@@ -7566,7 +7564,9 @@ function runCanvasImageImport(job) {
   const transfer = preview.then(() => CanvasFileImport.queueImageTransfer(async () => {
     if (!canvasImageImportIsCurrent(job)) return;
     const signal = job.controller.signal;
-    job.uploaded ||= await uploadCanvasImageFile(job.file, { returnAsset: true, signal });
+    job.uploaded ||= await uploadCanvasImageFile(job.file, { returnAsset: true, signal,
+      onProgress: label => { if (job.label) job.label.textContent = label; },
+    });
     signal.throwIfAborted();
     const prepared = await window.imageResources.prepareCanvasSource(job.uploaded.url);
     if (!canvasImageImportIsCurrent(job)) return;
@@ -7599,7 +7599,7 @@ function runCanvasImageImport(job) {
       job.fromCache = false;
     }
     job.preview = null;
-    job.error = `图片导入失败：${error.message || "请重试"}`;
+    job.error = error.name === "AbortError" ? "已取消导入" : `图片导入失败：${error.message || "请重试"}`;
     const target = getCanvasNode(job.id) || job.node;
     if (target?.isConnected) {
       paintCanvasImageImport(target, job);
@@ -7681,8 +7681,14 @@ async function fillCanvasAssetCollectionFromFile(node, file, { replaceMemberId =
     });
     setCanvasAssetCollectionStatus(node);
   } catch (error) {
+    if (error.name === "AbortError") {
+      setCanvasNodeStatus(node, "已取消导入");
+      setCanvasStatus("已取消导入");
+      return error;
+    }
     setCanvasNodeStatus(node, `上传失败：${error.message}`);
     setCanvasStatus(`素材上传失败：${error.message}`);
+    return error;
   }
 }
 
@@ -29049,15 +29055,16 @@ window.addEventListener("flora-generator-reference-upload", async (event) => {
         if (!supported.ok) throw new Error(supported.message);
       }
       if (typeof promptMention === "function" && type === "image") {
-        const bytes = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
-        const hash = Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, "0")).join("");
+        await import("/managed-media-upload.js");
+        const digest = await window.ManagedMediaUpload.hashFile(file);
+        const hash = digest.sha256;
         assertTarget();
         const previous = canvasVirtualStore.values().find(model => model.promptUploadHash === hash
           && !canvasPagedStore.deletedNodeIds.has(model.id));
         let reference = previous && resolveCanvasPromptImage(node, { sourceNodeId: previous.id });
         if (reference) await loadImageElement(reference.url).catch(() => { reference = null; });
         if (!reference) {
-          const uploaded = await uploadCanvasImageFile(file, { returnAsset: true });
+          const uploaded = await uploadCanvasImageFile(file, { returnAsset: true, digest });
           await loadImageElement(uploaded.url);
           assertTarget();
           const point = nextFreeCanvasMaterialPoint({ x: Number(node.dataset.x || 0) - 472, y: Number(node.dataset.y || 0) }, 400, 400, 0);
@@ -30572,7 +30579,8 @@ window.CanvasFileImport?.setHost({
   stageImage: beginCanvasImageImport,
   async fillMedia(node, file) {
     const boardId = canvasState.activeBoardId;
-    await fillCanvasAssetCollectionFromFile(node, file);
+    const failure = await fillCanvasAssetCollectionFromFile(node, file);
+    if (failure) throw failure;
     const importedMember = getCanvasAssetCollection(node).members[0];
     if (!importedMember) throw new Error('素材上传失败，请检查文件或重试。');
     if (boardId !== canvasState.activeBoardId) return;
@@ -34066,124 +34074,55 @@ function fileToDataUrl(file) {
   });
 }
 
+async function uploadCanvasFile(file, target, options) {
+  const context = window.CanvasAssetBridge?.getCurrentContext?.() || {};
+  const controller = new AbortController();
+  const cancel = document.createElement("button");
+  cancel.type = "button";
+  cancel.className = "text-action";
+  cancel.style.pointerEvents = "auto";
+  cancel.title = `取消导入 ${file.name || "素材"}`;
+  cancel.onclick = event => { event.stopPropagation(); controller.abort(); };
+  const status = document.querySelector(".canvas-status");
+  const abort = () => controller.abort();
+  options.signal?.throwIfAborted();
+  options.signal?.addEventListener("abort", abort, { once: true });
+  try {
+    await import("/managed-media-upload.js");
+    const api = window.ManagedMediaUpload;
+    const data = await api.upload(file, {
+      ...options, target, context, signal: controller.signal,
+      onProgress(event) {
+        const label = api.progressText(event);
+        if (file.size >= 1024 * 1024 && status) {
+          cancel.textContent = `${label} · 取消`;
+          if (!cancel.isConnected) status.insertBefore(cancel, status.lastElementChild);
+        }
+        options.onProgress?.(label);
+      },
+    });
+    controller.signal.throwIfAborted();
+    const url = data.url || data.local_url || data.path;
+    if (!url) throw new Error("上传服务没有返回媒体地址。");
+    const name = target === "image" ? (file.name || "图片").replace(/\.[^.]+$/, "") : file.name;
+    return { url, filename: data.asset?.name || name, assetId: data.asset?.id || "", mimeType: data.mimeType || file.type };
+  } catch (error) {
+    if (controller.signal.aborted) throw new DOMException("已取消导入", "AbortError");
+    throw error;
+  } finally {
+    cancel.remove();
+    options.signal?.removeEventListener("abort", abort);
+  }
+}
+
 async function uploadCanvasImageFile(file, options = {}) {
-  if (file.size > 6 * 1024 * 1024) return uploadImageFileInChunks(file, options);
-
-  let response;
-  try {
-    response = await fetch(IMAGE_UPLOAD_API_URL, {
-      method: "POST",
-      signal: options.signal,
-      headers: {
-        "Content-Type": file.type || "application/octet-stream",
-        "X-File-Name": encodeURIComponent(file.name || "image.png"),
-        ...(options.source === "generated" ? { "X-Media-Source": "generated" } : {}),
-      },
-      body: file,
-    });
-  } catch (error) {
-    throw new Error(`无法连接上传接口：${error.message}`);
-  }
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.error || data.message || `图片上传失败：${response.status}`);
-  const url = data.url || data.local_url || data.path;
-  if (!url) throw new Error("上传接口没有返回图片地址。");
-  return options.returnAsset ? { url, filename: data.asset?.name || (file.name || "图片").replace(/\.[^.]+$/, ""), assetId: data.asset?.id || "", mimeType: data.mimeType || file.type } : url;
+  const uploaded = await uploadCanvasFile(file, "image", options);
+  return options.returnAsset ? uploaded : uploaded.url;
 }
 
-async function uploadImageFileInChunks(file, options = {}) {
-  const chunkSize = 4 * 1024 * 1024;
-  const total = Math.ceil(file.size / chunkSize);
-  const uploadId = createId();
-  let completed = null;
-
-  for (let index = 0; index < total; index += 1) {
-    const start = index * chunkSize;
-    const chunk = file.slice(start, Math.min(file.size, start + chunkSize));
-    let response;
-    try {
-      response = await fetch(IMAGE_CHUNK_UPLOAD_API_URL, {
-        method: "POST",
-        signal: options.signal,
-        headers: {
-          "Content-Type": "application/octet-stream",
-          "X-Upload-Id": uploadId,
-          "X-Chunk-Index": String(index),
-          "X-Chunk-Total": String(total),
-          "X-File-Name": encodeURIComponent(file.name || "image.png"),
-          "X-File-Type": file.type || "image/png",
-          ...(options.source === "generated" ? { "X-Media-Source": "generated" } : {}),
-        },
-        body: chunk,
-      });
-    } catch (error) {
-      throw new Error(`无法连接上传接口：${error.message}`);
-    }
-
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok || data.error) throw new Error(data.error || data.message || `分片上传失败：${response.status}`);
-    if (data.complete) completed = data;
-  }
-
-  const url = completed?.url || completed?.local_url || completed?.path;
-  if (!url) throw new Error("分片上传完成但没有返回图片地址。");
-  return options.returnAsset ? { url, filename: completed.asset?.name || (file.name || "图片").replace(/\.[^.]+$/, ""), assetId: completed.asset?.id || "", mimeType: completed.mimeType || file.type } : url;
-}
-
-async function uploadCanvasMediaFile(file) {
+async function uploadCanvasMediaFile(file, options = {}) {
   if (!file || !/^(image|video|audio)\//.test(file.type || "")) throw new Error("只支持图片、视频或音频文件。");
-  if (file.size > 6 * 1024 * 1024) return uploadMediaFileInChunks(file);
-  let response;
-  try {
-    response = await fetch(MEDIA_UPLOAD_API_URL, {
-      method: "POST",
-      headers: {
-        "Content-Type": file.type || "application/octet-stream",
-        "X-File-Name": encodeURIComponent(file.name || "media"),
-      },
-      body: file,
-    });
-  } catch (error) {
-    throw new Error(`无法连接媒体上传接口：${error.message}`);
-  }
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.error || data.message || `媒体上传失败：${response.status}`);
-  const url = data.url || data.local_url || data.path;
-  if (!url) throw new Error("媒体上传接口没有返回文件地址。");
-  return { url, filename: data.asset?.name || file.name, assetId: data.asset?.id || "", mimeType: data.mimeType || file.type };
-}
-
-async function uploadMediaFileInChunks(file) {
-  const chunkSize = 4 * 1024 * 1024;
-  const total = Math.ceil(file.size / chunkSize);
-  const uploadId = createId();
-  let completed = null;
-  for (let index = 0; index < total; index += 1) {
-    const chunk = file.slice(index * chunkSize, Math.min(file.size, (index + 1) * chunkSize));
-    let response;
-    try {
-      response = await fetch(MEDIA_CHUNK_UPLOAD_API_URL, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/octet-stream",
-          "X-Upload-Id": uploadId,
-          "X-Chunk-Index": String(index),
-          "X-Chunk-Total": String(total),
-          "X-File-Name": encodeURIComponent(file.name || "media"),
-          "X-File-Type": file.type || "application/octet-stream",
-        },
-        body: chunk,
-      });
-    } catch (error) {
-      throw new Error(`无法连接媒体上传接口：${error.message}`);
-    }
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok || data.error) throw new Error(data.error || data.message || `媒体分片上传失败：${response.status}`);
-    if (data.complete) completed = data;
-  }
-  const url = completed?.url || completed?.local_url || completed?.path;
-  if (!url) throw new Error("媒体分片上传完成但没有返回文件地址。");
-  return { url, filename: completed.asset?.name || file.name, assetId: completed.asset?.id || "", mimeType: completed.mimeType || file.type };
+  return uploadCanvasFile(file, "media", options);
 }
 
 function openPreview(src, downloadUrl, options = {}) {

@@ -33,7 +33,7 @@ function createImageSyncHttpApi({
         sendJson(res, 400, { error: "缺少有效的远程图片地址。" });
         return true;
       }
-      const synchronized = await imageSyncService.recover([{ url: source }]);
+      const synchronized = await imageSyncService.recover([{ url: source }], { ownerUserId: req.auth.user.id });
       const item = synchronized.data?.[0] || {};
       sendJson(res, 200, {
         item: {

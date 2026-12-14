@@ -43,7 +43,7 @@ function hostFunction(name) {
   class BlobURL extends URL { static createObjectURL() { return 'blob:test'; } static revokeObjectURL() {} }
   const download = loadTs('media-download', api, {
     URL: BlobURL, setTimeout: fn => fn(),
-    fetch: async url => { fetched = url; return { ok: true, blob: async () => ({}) }; },
+    fetch: async url => { fetched = url; return new Response(new Uint8Array([1]), { headers: { 'content-type': 'image/webp' } }); },
     document: { body: { append() {} }, createElement: () => ({ click() { downloaded = this.download; }, remove() {} }) },
   });
   await download.downloadMedia('/output/old-result.webp', '节点标题.png');
@@ -55,15 +55,33 @@ function hostFunction(name) {
   assert.equal(entries.find(item => item.key.endsWith('/other.png')).entry.resource.title, '手动名称');
   records[0].title = '保留用户旧标题';
   assert.equal(history.collectHistoryMedia([], records, 'owner')[0].entry.resource.title, '保留用户旧标题');
-  const uploadContext = { IMAGE_UPLOAD_API_URL: '/upload', IMAGE_CHUNK_UPLOAD_API_URL: '/chunk', crypto: { randomUUID: () => 'test' }, fetch: async () => ({ ok: true, json: async () => ({ complete: true, url: '/output/upload.png', asset: { id: 'upload-asset', name: '产品正面' } }) }) };
+  const uploads = [];
+  const uploadContext = {
+    window: {}, Blob, AbortController, crypto, performance,
+    document: { createElement: () => ({ style: {}, remove() {} }), querySelector: () => null },
+    fetch: async () => ({ ok: true, json: async () => ({ match: false }) }),
+    XMLHttpRequest: class {
+      upload = {};
+      open(method, url) { uploads.push(url); }
+      setRequestHeader() {}
+      send() {
+        this.status = 200;
+        this.responseText = JSON.stringify({ complete: true, url: '/output/upload.png', asset: { id: 'upload-asset', name: '产品正面' } });
+        this.onload();
+      }
+    },
+  };
   vm.createContext(uploadContext);
-  vm.runInContext(hostFunction('uploadCanvasImageFile') + '\n' + hostFunction('uploadImageFileInChunks'), uploadContext);
-  const file = { name: '产品正面.png', type: 'image/png', size: 100, slice: () => ({}) };
+  vm.runInContext(fs.readFileSync(path.join(__dirname, 'design-sources/managed-media-upload.js'), 'utf8'), uploadContext);
+  vm.runInContext(hostFunction('uploadCanvasImageFile') + '\n' + hostFunction('uploadCanvasFile').replace('await import("/managed-media-upload.js");', ''), uploadContext);
+  const file = new File([new Uint8Array(100)], '产品正面.png', { type: 'image/png' });
   assert.equal(await uploadContext.uploadCanvasImageFile(file), '/output/upload.png', '原调用仍返回 URL');
   const uploaded = await uploadContext.uploadCanvasImageFile(file, { returnAsset: true });
   assert.equal(uploaded.assetId, 'upload-asset'); assert.equal(uploaded.filename, '产品正面');
-  const chunked = await uploadContext.uploadCanvasImageFile({ ...file, size: 7 * 1024 * 1024 }, { returnAsset: true });
+  const large = new File([new Uint8Array(7 * 1024 * 1024)], file.name, { type: file.type });
+  const chunked = await uploadContext.uploadCanvasImageFile(large, { returnAsset: true, digest: { sha256: 'a'.repeat(64), bytes: large.size } });
   assert.equal(chunked.assetId, 'upload-asset');
+  assert.deepEqual(uploads.slice(-2), ['/api/upload-image/chunk', '/api/upload-image/chunk']);
   const collection = require('../host-sources/app/canvas-asset-collection-rules.js');
   assert.equal(collection.normalizeMember({ id: 'member-id', assetId: 'upload-asset', kind: 'image', src: uploaded.url }).assetId, 'upload-asset');
   console.log('PASS actual-result lookup, download name/format, permission errors, legacy names, upload/chunk asset IDs');

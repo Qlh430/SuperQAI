@@ -182,7 +182,12 @@ function createCanvasStorageHttpApi({
               title: board.title || `画布 ${board.id}`,
               refType: "canvas",
               refId: board.id,
-            }, { syncTitle: Boolean(board.title) });
+            }, { syncTitle: Boolean(board.title) }).catch(error => {
+              if (error.code !== "owner_unknown") throw error;
+              console.warn("[canvas] owner_unknown", board.id);
+              return null;
+            });
+            if (!resource) continue;
             // Deleted resource tombstones must not invalidate the entire board list.
             if (resource.deletedAt) continue;
             if (Boolean(resource.metadata?.canvasTrashed) !== Boolean(board.deletedAt)) {

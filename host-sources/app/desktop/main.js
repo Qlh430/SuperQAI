@@ -616,6 +616,13 @@ if (hasSingleInstanceLock) {
     registerIpc();
     try {
       await createStartupWindow();
+      if (process.env.AI_OS_UPDATE_ID) {
+        setStartupStatus("正在备份升级前数据", "正在核对数据库、画布及媒体文件…", 0.05);
+        // Match the helper's SQLite build when comparing VACUUM snapshot hashes.
+        require("node:child_process").execFileSync(nodeRuntime(), [
+          path.join(__dirname, "update-install.js"), runtimePaths.portableRoot, currentRuntimeName,
+        ], { windowsHide: true, stdio: "pipe", timeout: 50000 });
+      }
       setStartupStatus("正在检查运行环境", "确认便携目录与本地数据位置…", 0.08);
       const setupResult = await preparePortableData({
         paths: runtimePaths,

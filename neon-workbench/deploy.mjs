@@ -114,14 +114,16 @@ export function patchAudioServerComposition(text) {
   const needle = "const createProviderHttpApiComponent = () => createProviderHttpApi({";
   if (text.split(needle).length !== 2 || !text.includes("const assetLibrary = createAssetLibraryService")) throw new Error("音频服务组合入口不匹配，已停止部署。");
   const cleaned = text.replace(/  \/\* NEON_AUDIO_OUTPUT_PERSISTENCE_START \*\/\r?\n[\s\S]*?  \/\* NEON_AUDIO_OUTPUT_PERSISTENCE_END \*\/\r?\n/g, "");
+  const managedWriter = cleaned.includes("const importManaged =") ? "    persistGenerated: importManaged.generated," : "";
   const hook = [
     "  /* NEON_AUDIO_OUTPUT_PERSISTENCE_START */",
     '  persistGeneratedAudio: require("../audio-output-persistence").createAudioOutputPersistence({',
+    managedWriter,
     "    outputDir: OUTPUT_DIR, fs, crypto,",
     '    registerMedia: (userId, saved, contentType) => assetLibrary.registerMedia(userId, saved, contentType, { source: "generated" }),',
     "  }),",
     "  /* NEON_AUDIO_OUTPUT_PERSISTENCE_END */",
-  ].join("\n");
+  ].filter(Boolean).join("\n");
   if (/persistGeneratedAudio\s*:/.test(cleaned)) throw new Error("音频服务已有未识别的保存接线，入口不匹配，已停止部署。");
   const withPersistence = cleaned.replace(needle, `${needle}\n${hook}`);
   const endMarker = "  /* NEON_AUDIO_OUTPUT_PERSISTENCE_END */";
@@ -132,11 +134,12 @@ export function patchAudioServerComposition(text) {
     '    workflow: JSON.parse(fs.readFileSync(path.join(__dirname, "../workflows/ace-step-music.json"), "utf8")),',
     '    comfyClient: getComfyClient(),',
     '    persistAudio: require("../audio-output-persistence").createAudioOutputPersistence({',
+    managedWriter && `  ${managedWriter}`,
     '      outputDir: OUTPUT_DIR, fs, crypto,',
     '      registerMedia: (userId, saved, contentType) => assetLibrary.registerMedia(userId, saved, contentType, { source: "generated" }),',
     '    }),',
     '  }),',
-  ].join("\n");
+  ].filter(Boolean).join("\n");
   return withPersistence.replace(endMarker, `${aceHook}\n${endMarker}`);
 }
 
@@ -146,19 +149,23 @@ export function patchQwenTtsComposition(text, { enabled = true } = {}) {
   const cleaned = text.replace(/  \/\* NEON_QWEN_TTS_START \*\/\r?\n[\s\S]*?  \/\* NEON_QWEN_TTS_END \*\/\r?\n/g, '');
   if (!enabled) return cleaned;
   if (cleaned.includes('qwenTtsTaskService:')) throw new Error('已有未识别的 Qwen-TTS 接线，停止部署。');
+  const managedWriter = cleaned.includes("const importManaged =");
   const hook = [
     '  /* NEON_QWEN_TTS_START */',
     '  qwenTtsTaskService: require("../qwen-tts-task-service.cjs").createQwenTtsTaskService({',
     '    workflow: JSON.parse(fs.readFileSync(path.join(__dirname, "../workflows/qwen-tts-three-in-one.json"), "utf8")),',
     '    comfyClient: getComfyClient(),',
-    '    readReferenceAudio: require("../qwen-tts-reference.cjs").createQwenTtsReferenceReader({ outputDir: OUTPUT_DIR, assertOutputMediaRead, canonicalOutputMedia, fs }),',
+    '    readReferenceAudio: require("../qwen-tts-reference.cjs").createQwenTtsReferenceReader({',
+    `      outputDir: OUTPUT_DIR, assertOutputMediaRead, canonicalOutputMedia, ${managedWriter ? "resolveManagedMedia: mediaFileService.resolveManaged, " : ""}fs,`,
+    '    }),',
     '    persistAudio: require("../audio-output-persistence").createAudioOutputPersistence({',
+    managedWriter ? '      persistGenerated: importManaged.generated,' : '',
     '      outputDir: OUTPUT_DIR, fs, crypto,',
     '      registerMedia: (userId, saved, contentType) => assetLibrary.registerMedia(userId, saved, contentType, { source: "generated" }),',
     '    }),',
     '  }),',
     '  /* NEON_QWEN_TTS_END */',
-  ].join('\n');
+  ].filter(Boolean).join('\n');
   return cleaned.replace(needle, `${needle}\n${hook}`);
 }
 
@@ -455,7 +462,19 @@ if (selectedComponents) {
     ...(backendMode && names.includes("release-host-sync") && onlyBackendFiles?.includes("minimax-h3-task-service.js") ? {
       "minimax-h3-task-service.js": text => {
         const active = readFileSync(join(runtime, "minimax-h3-task-service.js"), "utf8")
-        return patchH3CommerceTaskService(active, text)
+        const eol = active.includes("\r\n") ? "\r\n" : "\n"
+        let updated = active.includes("commerceTemplate: template, commerceParameters, preparedImages,")
+          ? active : patchH3CommerceTaskService(active, text)
+        for (const name of ["handleVideoRequest", "executeComfyVideoProvider"]) {
+          const pattern = new RegExp(`^  async function ${name}\\([^]*?^  \\}\\r?$`, "m")
+          const implementation = text.match(pattern)?.[0]
+          if (!implementation) throw new Error(`源码缺少 H3 调用入口 ${name}。`)
+          updated = replaceUniqueDeploymentSection(updated, pattern, implementation.replace(/\r?\n/g, eol), name)
+        }
+        const pattern = /^    const videos = await comfyClient\.saveHistoryVideos\(comfyUrl, history, `minimax_h3_\$\{now\(\)\}_`, outputIds(?:, \{\r?\n[^]*?^    \})?\);$/m
+        const line = text.match(pattern)?.[0]
+        if (!line) throw new Error("源码缺少 H3 视频结果保存入口。")
+        return replaceUniqueDeploymentSection(updated, pattern, line.replace(/\r?\n/g, eol), "video result persistence")
       },
     } : {}),
     "desktop-shell.js": text => {
@@ -468,7 +487,7 @@ if (selectedComponents) {
     },
     "server-components/composition.js": text => {
       if (backendMode && selectedComponents === '--components=release-host-sync'
-        && onlyBackendFiles?.includes("server-components/composition.js")) {
+        && !onlyBackendFiles?.includes("media-file-service.js") && onlyBackendFiles?.includes("server-components/composition.js")) {
         return patchH3CommerceComposition(readFileSync(join(runtime, "server-components/composition.js"), "utf8"), text)
       }
       if (backendMode && selectedComponents === '--components=h3-commerce-package-backend') {
@@ -484,7 +503,7 @@ if (selectedComponents) {
       })
     },
     "server.js": text => backendMode && selectedComponents === '--components=release-host-sync'
-      && onlyBackendFiles?.includes("server.js")
+      && !onlyBackendFiles?.includes("media-file-service.js") && onlyBackendFiles?.includes("server.js")
       ? patchH3CommerceServer(readFileSync(join(runtime, "server.js"), "utf8"), text)
       : patchAssetServer(text.replaceAll("\r\n", "\n")),
   } })

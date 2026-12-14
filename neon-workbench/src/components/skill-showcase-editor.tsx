@@ -5,6 +5,7 @@ import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
 import { Busy, ErrorPanel, Modal } from "@/components/workbench"
 import { request } from "@/lib/api"
+import { uploadMedia } from "@/lib/managed-media-upload"
 import { createId } from "@/lib/id"
 import { emptyPresentation, skillQuery, type SkillCase, type SkillDetail, type SkillPresentation } from "@/lib/skill-showcase"
 import { SkillCaseThumbnail } from "@/components/skill-case-preview"
@@ -27,27 +28,10 @@ function LocalThumbnail({ url, thumbnailUrl = "" }: { url: string; thumbnailUrl?
     : <div className="flex aspect-video items-center justify-center bg-secondary"><Image className="size-5 text-muted-foreground" /></div>
 }
 
-async function uploadCase(file: File, progress: (text: string) => void) {
+async function uploadCase(file: File, progress: (text: string) => void, signal: AbortSignal) {
   if (!/\.(png|jpe?g|gif|webp|avif|mp4|webm)$/i.test(file.name)) throw new Error("请选择 PNG、JPG、WebP、GIF、AVIF、MP4 或 WebM 文件。")
-  const chunkSize = 4 * 1024 * 1024
-  const total = Math.ceil(file.size / chunkSize)
   if (!file.size || file.size > 200 * 1024 * 1024) throw new Error("案例文件不能为空，单个文件不能超过 200 MiB。")
-  const id = createId()
-  let result: Uploaded | undefined
-  for (let index = 0; index < total; index++) {
-    progress(`正在上传 ${Math.round(index / total * 100)}%`)
-    const chunked = total > 1
-    const response = await fetch(chunked ? "/api/upload-media/chunk" : "/api/upload-media", {
-      method: "POST", credentials: "same-origin",
-      headers: { "Content-Type": chunked ? "application/octet-stream" : file.type || "application/octet-stream",
-        "X-File-Name": encodeURIComponent(file.name),
-        ...(chunked ? { "X-Upload-Id": id, "X-Chunk-Index": String(index), "X-Chunk-Total": String(total), "X-File-Type": file.type || "application/octet-stream" } : {}) },
-      body: chunked ? file.slice(index * chunkSize, (index + 1) * chunkSize) : file,
-    })
-    const data = await response.json().catch(() => ({}))
-    if (!response.ok) throw new Error(typeof data.error === "string" && /[\u4e00-\u9fff]/.test(data.error) ? data.error : "案例上传失败，请检查文件或本机服务后重试。")
-    if (index === total - 1) result = data
-  }
+  const result: Uploaded = await uploadMedia(file, "media", signal, progress)
   if (!result?.url?.startsWith("/output/")) throw new Error("上传结果缺少本机素材地址，请稍后重试。")
   const resourceId = result.asset?.id || result.asset?.resourceId
   if (!resourceId) throw new Error("素材已上传，但未取得资源登记结果，请从素材库确认后再添加。")
@@ -67,6 +51,7 @@ export function SkillShowcaseEditor({ skillId, scope, onClose, onSaved }: {
   const [notice, setNotice] = useState("")
   const [picker, setPicker] = useState<Target | null>(null)
   const fileInput = useRef<HTMLInputElement>(null)
+  const transfer = useRef<AbortController | null>(null)
   const uploadTarget = useRef<Target>({})
   const queryString = skillQuery({ id: skillId, scope })
   const load = useCallback(async () => {
@@ -124,11 +109,12 @@ export function SkillShowcaseEditor({ skillId, scope, onClose, onSaved }: {
     const target = uploadTarget.current
     try {
       if (target.poster && mediaType(file.name) !== "image") throw new Error("视频封面请选择图片。")
-      const result = await uploadCase(file, setBusy)
+      transfer.current = new AbortController()
+      const result = await uploadCase(file, setBusy, transfer.current.signal)
       apply(result.url, file.name.replace(/\.[^.]+$/, ""), target)
       setNotice("文件已保存到素材库。点击「保存展示资料」后会用于 Skill；取消编辑也会保留素材库中的文件。")
     } catch (e) { setError((e as Error).message || "上传失败，请检查本机服务后重试。") }
-    finally { setBusy(""); if (fileInput.current) fileInput.current.value = "" }
+    finally { transfer.current = null; setBusy(""); if (fileInput.current) fileInput.current.value = "" }
   }
   const save = async () => {
     if (busy) return
@@ -163,7 +149,7 @@ export function SkillShowcaseEditor({ skillId, scope, onClose, onSaved }: {
       </section>
       {notice && <p role="status" className="text-xs leading-6 text-muted-foreground">{notice}</p>}
       {error && <p role="alert" className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm">{error}</p>}
-      <div className="sticky -bottom-6 flex flex-wrap justify-end gap-2 border-t border-border bg-card py-4"><Button variant="outline" disabled={Boolean(busy)} onClick={onClose}>取消</Button><Button disabled={Boolean(busy)} onClick={() => void save()}>{busy || "保存展示资料"}</Button></div>
+      <div className="sticky -bottom-6 flex flex-wrap justify-end gap-2 border-t border-border bg-card py-4">{transfer.current && busy !== "正在保存到素材库…" ? <Button variant="outline" onClick={() => transfer.current?.abort()}>取消导入</Button> : <Button variant="outline" disabled={Boolean(busy)} onClick={onClose}>取消</Button>}<Button disabled={Boolean(busy)} onClick={() => void save()}>{busy || "保存展示资料"}</Button></div>
       {picker && <SkillCaseAssetPicker media={draft.media} target={picker}
         onApply={(selected, availableUrls) => applyLibrarySelection(selected, availableUrls, picker)}
         onClose={() => setPicker(null)} onUpload={() => { chooseUpload(picker); setPicker(null) }} />}
