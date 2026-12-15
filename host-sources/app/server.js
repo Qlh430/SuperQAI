@@ -927,13 +927,18 @@ async function assertOutputMediaRead(userId, url, visited = new Set()) {
     const boards = await getCanvasStorage().repository.invoke("boardsReferencingMedia", { source: media.url });
     for (const board of boards) {
       const canvasResource = systemDb.getResourceByRef("canvas", board.id);
-      // A recipient's own saved reference cannot extend the sender's grant.
-      if (!canvasResource || canvasResource.ownerUserId !== resource.ownerUserId) continue;
+      if (!canvasResource) continue;
       try {
+        // A recipient's own saved reference cannot extend the sender's grant,
+        // but a collaborator with edit permission on a shared canvas can share
+        // the media they place on that canvas with other members of the canvas.
+        if (canvasResource.ownerUserId !== resource.ownerUserId) {
+          await resourceAccess.assertWrite(resource.ownerUserId, canvasResource.id);
+        }
         await resourceAccess.assertRead(userId, canvasResource.id);
         return await authorized({ resource, permission: "read", capabilities: { read: true } });
       } catch (boardError) {
-        if (!["forbidden", "share_password_required", "resource_not_found"].includes(boardError.code)) throw boardError;
+        if (!["forbidden", "share_password_required", "resource_not_found", "not_authenticated"].includes(boardError.code)) throw boardError;
       }
     }
     throw error;

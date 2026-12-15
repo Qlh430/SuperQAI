@@ -187,14 +187,20 @@
     closeAssetDialog(assetDialogRequestId);
     const currentRevision = revision, button = returnButton;
     pending = true; button.disabled = true;
+    button.textContent = "正在保存…";
     try {
       if (engineKind === "canvas") await window.CanvasWorkspace.saveForNavigation();
       if (revision !== currentRevision || !frame || !surface) return;
+      button.textContent = "返回工作台";
+      button.title = "保存并返回工作台";
       surface.hidden = true; surface.style.display = "none"; frame.hidden = false;
       restoreHostChrome();
       message("neon:return"); frame.focus();
-    } catch {
-      if (revision === currentRevision) button.textContent = "保存失败，点击重试返回";
+    } catch (error) {
+      if (revision === currentRevision) {
+        button.textContent = "保存失败，点击重试返回";
+        button.title = error?.message ? `保存失败：${error.message}（点击重试返回）` : "保存失败，点击重试返回";
+      }
     } finally { if (revision === currentRevision) pending = false; button.disabled = false; }
   }
   function createSurface(kind, node) {

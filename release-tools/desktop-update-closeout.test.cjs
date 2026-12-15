@@ -148,3 +148,107 @@ $shell=New-Object -ComObject WScript.Shell
     return { target: exe, icon: exe + ',0', args: '--hidden' };
   }));
 });
+
+test('update UI ignores a completed transaction that belongs to a different active runtime', t => {
+  const os = require('node:os');
+  const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'bendo-update-result-'));
+  t.after(() => fs.rmSync(temporaryRoot, { recursive: true, force: true }));
+  const updates = path.join(temporaryRoot, '.ai-runtime/updates');
+  fs.mkdirSync(updates, { recursive: true });
+  const resultFile = path.join(updates, 'result.json');
+  const updaterFor = (result, activeVersion = '4.0.8') => {
+    fs.writeFileSync(path.join(temporaryRoot, '.ai-runtime/.active-runtime'), `${activeVersion}-win-x64\n`);
+    fs.writeFileSync(resultFile, JSON.stringify(result));
+    return up.createUpdater({
+      portableRoot: temporaryRoot,
+      currentVersion: activeVersion,
+      fetchImpl: async () => { throw new Error('network unused'); },
+    });
+  };
+
+  const staleRollback = updaterFor({
+    status: 'rolled-back',
+    previous: '4.0.6-win-x64',
+    candidate: '4.0.7-win-x64',
+    error: '新版本在启动检查完成前退出。已恢复上一版本。',
+  }).getStatus();
+  assert.equal(staleRollback.status, 'idle');
+  assert.equal(staleRollback.error, undefined);
+  assert.equal(staleRollback.componentState.lastResult, null);
+
+  const currentRollback = updaterFor({
+    status: 'rolled-back',
+    previous: '4.0.7-win-x64',
+    candidate: '4.0.8-win-x64',
+    error: '当前更新启动检查失败，已恢复上一版本。',
+  }, '4.0.7').getStatus();
+  assert.equal(currentRollback.status, 'rolled-back');
+  assert.match(currentRollback.error, /当前更新启动检查失败/);
+  assert.equal(currentRollback.componentState.lastResult.status, 'rolled-back');
+
+  const currentSuccess = updaterFor({
+    status: 'updated',
+    previous: '4.0.7-win-x64',
+    candidate: '4.0.8-win-x64',
+    error: null,
+  }).getStatus();
+  assert.equal(currentSuccess.status, 'updated');
+  assert.equal(currentSuccess.componentState.lastResult.status, 'updated');
+
+  // Compatibility across 4.0.6, 4.0.7, 4.0.8 -> 4.0.9: stale rollback/error/updated
+  // records must never override the active runtime state.
+  const rolledBackThenManuallyUpgraded = updaterFor({
+    status: 'rolled-back',
+    previous: '4.0.6-win-x64',
+    candidate: '4.0.7-win-x64',
+    error: '新版本在启动检查完成前退出。已恢复上一版本。',
+  }, '4.0.7').getStatus();
+  assert.equal(rolledBackThenManuallyUpgraded.status, 'idle');
+  assert.equal(rolledBackThenManuallyUpgraded.error, undefined);
+  assert.equal(rolledBackThenManuallyUpgraded.componentState.lastResult, null);
+
+  for (const activeVer of ['4.0.8', '4.0.9']) {
+    const stale407To408Rollback = updaterFor({
+      status: 'rolled-back',
+      previous: '4.0.7-win-x64',
+      candidate: '4.0.8-win-x64',
+      error: '旧回退错误',
+    }, activeVer).getStatus();
+    assert.equal(stale407To408Rollback.status, 'idle');
+    assert.equal(stale407To408Rollback.componentState.lastResult, null);
+
+    const stale407To408Error = updaterFor({
+      status: 'error',
+      previous: '4.0.7-win-x64',
+      candidate: '4.0.8-win-x64',
+      error: '旧安装前错误',
+    }, activeVer).getStatus();
+    assert.equal(stale407To408Error.status, 'idle');
+    assert.equal(stale407To408Error.componentState.lastResult, null);
+  }
+
+  const staleOldUpdated = updaterFor({
+    status: 'updated',
+    previous: '4.0.6-win-x64',
+    candidate: '4.0.8-win-x64',
+    error: null,
+  }, '4.0.9').getStatus();
+  assert.equal(staleOldUpdated.status, 'idle');
+  assert.equal(staleOldUpdated.componentState.lastResult, null);
+
+  const malformedResult = updaterFor({
+    status: 'rolled-back',
+    error: '损坏的历史结果',
+  }, '4.0.9').getStatus();
+  assert.equal(malformedResult.status, 'idle');
+  assert.equal(malformedResult.componentState.lastResult, null);
+
+  const current409Success = updaterFor({
+    status: 'updated',
+    previous: '4.0.8-win-x64',
+    candidate: '4.0.9-win-x64',
+    error: null,
+  }, '4.0.9').getStatus();
+  assert.equal(current409Success.status, 'updated');
+  assert.equal(current409Success.componentState.lastResult.candidate, '4.0.9-win-x64');
+});

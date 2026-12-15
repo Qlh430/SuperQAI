@@ -66,7 +66,7 @@ function decodeCursor(value) {
   }
 }
 
-function createAssetLibraryService({ db, resourceAccess, projectService, now = () => new Date() } = {}) {
+function createAssetLibraryService({ db, resourceAccess, projectService, assertOutputMediaRead = null, now = () => new Date() } = {}) {
   if (!db) throw new TypeError("Asset library service requires a system database.");
   if (!resourceAccess) throw new TypeError("Asset library service requires resource access.");
   if (!projectService) throw new TypeError("Asset library service requires a canvas project service.");
@@ -186,8 +186,23 @@ function createAssetLibraryService({ db, resourceAccess, projectService, now = (
   }
 
   async function getAsset(userId, resourceId) {
-    const access = await resourceAccess.assertRead(userId, resourceId);
-    return normalizeAsset(access.resource, userId, access.permission);
+    try {
+      const access = await resourceAccess.assertRead(userId, resourceId);
+      return normalizeAsset(access.resource, userId, access.permission);
+    } catch (error) {
+      if (typeof assertOutputMediaRead !== "function" || !["forbidden", "share_password_required"].includes(error?.code)) {
+        throw error;
+      }
+      const resource = db.getResource(resourceId);
+      if (!resource || resource.deletedAt) throw error;
+      const { url } = requireMediaResource(resource);
+      if (!url.startsWith("/output/")) throw error;
+      const grant = await assertOutputMediaRead(userId, url);
+      const asset = normalizeAsset(resource, userId, grant?.permission || "read");
+      // Shared canvas media read must not expose private share member lists.
+      if (!asset.mine && asset.visibility !== "all") asset.shareUserIds = [];
+      return asset;
+    }
   }
 
   async function getAssetByUrl(userId, url) {

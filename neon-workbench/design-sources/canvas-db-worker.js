@@ -213,30 +213,55 @@ function backfillNodePreviews(batchSize = 500) {
   let backfilled = 0;
   while (true) {
     const rows = prepare(`
-      SELECT n.pk, n.board_pk, n.external_id, n.z_order, n.payload_json, n.updated_at
+      SELECT n.pk, n.board_pk, n.external_id, n.z_order, n.payload_json, n.updated_at,
+             p.node_id AS existing_node_id,
+             COALESCE(p.source, '') AS existing_source,
+             COALESCE(p.title, '') AS existing_title
         FROM nodes n
         LEFT JOIN node_previews p
           ON p.board_pk = n.board_pk AND p.node_id = n.external_id
-       WHERE n.pk > ? AND (p.node_id IS NULL OR p.title = '')
+       WHERE n.pk > ? AND (
+         p.node_id IS NULL
+         OR p.title = ''
+         OR (
+           p.source = ''
+           AND n.kind IN ('asset-collection', 'gallery-container')
+           AND EXISTS (
+             SELECT 1 FROM media_refs m
+              WHERE m.board_pk = n.board_pk AND m.node_id = n.external_id
+           )
+         )
+       )
        ORDER BY n.pk
        LIMIT ?
     `).all(lastPk, Math.max(1, Math.trunc(Number(batchSize) || 500)));
     if (!rows.length) break;
-    database.exec("BEGIN IMMEDIATE");
-    try {
-      rows.forEach((row) => syncNodePreview(
-        row.board_pk,
-        row.external_id,
-        row.z_order,
-        parseJson(row.payload_json, {}),
-        row.updated_at,
-      ));
-      database.exec("COMMIT");
-    } catch (error) {
-      try { database.exec("ROLLBACK"); } catch {}
-      throw error;
+    const pending = [];
+    for (const row of rows) {
+      const payload = parseJson(row.payload_json, {});
+      const nextSource = extractNodePreviewSources(payload)[0] || "";
+      const needsWrite = row.existing_node_id === null
+        || row.existing_title === ""
+        || nextSource !== String(row.existing_source || "");
+      if (needsWrite) pending.push({ row, payload });
     }
-    backfilled += rows.length;
+    if (pending.length) {
+      database.exec("BEGIN IMMEDIATE");
+      try {
+        pending.forEach(({ row, payload }) => syncNodePreview(
+          row.board_pk,
+          row.external_id,
+          row.z_order,
+          payload,
+          row.updated_at,
+        ));
+        database.exec("COMMIT");
+      } catch (error) {
+        try { database.exec("ROLLBACK"); } catch {}
+        throw error;
+      }
+      backfilled += pending.length;
+    }
     lastPk = Number(rows[rows.length - 1].pk);
   }
   return backfilled;
@@ -1343,8 +1368,8 @@ function backfillAutomaticNodeBounds() {
   } catch (error) { database.exec("ROLLBACK"); throw error; }
 }
 backfillAutomaticNodeBounds();
-backfillNodePreviews();
 backfillMediaReferences();
+backfillNodePreviews();
 backfillConnectionGeometry();
 
 parentPort.on("message", (message = {}) => {

@@ -114,6 +114,27 @@ function runtimeName(value) {
   if (typeof value !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,100}$/.test(value) || /[. ]$/.test(value)) throw Error("Invalid runtime name");
   return value;
 }
+function updateResultMatchesRuntime(result, activeRuntime) {
+  let active;
+  try {
+    active = runtimeName(activeRuntime);
+  } catch {
+    return true;
+  }
+  let previous = "";
+  let candidate = "";
+  try {
+    previous = runtimeName(result?.previous);
+    candidate = runtimeName(result?.candidate);
+  } catch {
+    return false;
+  }
+  if (result?.status === "updated") return candidate === active;
+  if (["rolled-back", "error"].includes(result?.status)) {
+    return previous === active;
+  }
+  return candidate === active || previous === active;
+}
 function transaction(root) {
   const tx = readJson(inside(root, ".ai-runtime/updates/install.json"));
   runtimeName(tx.previous); runtimeName(tx.candidate);
@@ -121,4 +142,4 @@ function transaction(root) {
   if (!["waiting", "snapshotting", "snapshotted", "switching", "starting", "confirmed", "restoring"].includes(tx.phase)) throw Error("Invalid update transaction phase");
   return tx;
 }
-module.exports = { inside, atomicWrite, readJson, copyTree, hashFile, programFiles, copyFileVerified, removePathStrict, removeInside, runtimeName, transaction };
+module.exports = { inside, atomicWrite, readJson, copyTree, hashFile, programFiles, copyFileVerified, removePathStrict, removeInside, runtimeName, updateResultMatchesRuntime, transaction };

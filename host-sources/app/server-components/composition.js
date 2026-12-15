@@ -350,7 +350,7 @@ const curatedAssets = require("../curated-asset-service").createCuratedAssetServ
   resolveAuthorizedMedia: (userId, url) => assertOutputMediaRead(userId, url),
 });
 const canvasProjectService = createCanvasProjectService({ db: systemDb });
-const assetLibrary = createAssetLibraryService({ db: systemDb, resourceAccess, projectService: canvasProjectService });
+const assetLibrary = createAssetLibraryService({ db: systemDb, resourceAccess, projectService: canvasProjectService, assertOutputMediaRead });
 const importManaged = mediaFileService.managedImporter(systemDb, assetLibrary);
 const backupService = createBackupService({ db: systemDb, dataDir: DATA_DIR, backupDir: BACKUP_DIR });
 const systemHttpApi = createSystemHttpApi({

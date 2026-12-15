@@ -2,7 +2,7 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
-const { inside, atomicWrite, readJson, removeInside, runtimeName } = require("./update-files");
+const { inside, atomicWrite, readJson, removeInside, runtimeName, updateResultMatchesRuntime } = require("./update-files");
 
 const STATE_RELATIVE = ".ai-runtime/components/state.json";
 const COMPONENT_ID_RE = /^[a-z0-9][a-z0-9._-]{1,63}$/;
@@ -229,13 +229,15 @@ function inspectComponentState(root, options = {}) {
   let lastResult = null;
   try {
     const result = readJson(inside(root, ".ai-runtime/updates/result.json"));
-    lastResult = {
-      status: String(result?.status || ""),
-      error: String(result?.error || ""),
-      previous: String(result?.previous || ""),
-      candidate: String(result?.candidate || ""),
-      finishedAt: timestamp(result?.finishedAt),
-    };
+    if (updateResultMatchesRuntime(result, options.runtime || activeRuntime(root))) {
+      lastResult = {
+        status: String(result?.status || ""),
+        error: String(result?.error || ""),
+        previous: String(result?.previous || ""),
+        candidate: String(result?.candidate || ""),
+        finishedAt: timestamp(result?.finishedAt),
+      };
+    }
   } catch {}
   return {
     total: state.components.length,

@@ -559,16 +559,19 @@
         const focused=root.document.activeElement?.closest?.('.canvas-node')?.dataset.id===String(id);
         const visualState=selected?'selected':focused?'focused':connecting&&this.hoveredId===String(id)?'connecting':this.hoveredId===String(id)?'hover':'normal';
         const geometry=this.getGeometry?.(id);
+        const existingRow=rows.get(String(id));
+        const existingPreview=Array.isArray(existingRow)?existingRow[7]:existingRow?.previewSource;
+        const visualContent=root.CanvasNodeVisuals?.project(model);
         rows.set(String(id),{...model,x:bounds?.left??model.x,y:bounds?.top??model.y,
           width:bounds?bounds.right-bounds.left:model.width,height:bounds?bounds.bottom-bounds.top:model.height,
-          visualGeometry:geometry,visualState,visualContent:root.CanvasNodeVisuals?.project(model),
-          previewSource:model.resultSrc||model.imageSrc||model.previewSource||'',
+          visualGeometry:geometry,visualState,visualContent,
+          previewSource:model.resultSrc||model.imageSrc||model.previewSource||visualContent?.source||visualContent?.members?.[0]?.source||existingPreview||'',
           title:visual.title,kindLabel:visual.kindLabel,icon:visual.icon,tone:visual.tone,tag:visual.tag,status:visual.status,
           groupColor:visual.groupColor,nodeColor:visual.nodeColor,nodeLabelId:model.nodeLabelId||'',
           representation:this.manager.levels.get(String(id))||'canvas-rich'});
       });
       const texturedIds=new Set([...server?.texturedNodeIds||[],...candidates]);
-      this.localScene={...server,mode:'scene',visualNodes:[...rows.values()],texturedNodeIds:[...texturedIds].slice(0,256),localRepresentation:true};
+      this.localScene={...server,mode:'scene',visualNodes:[...rows.values()],texturedNodeIds:[...texturedIds].slice(0,512),localRepresentation:true};
       return this.localScene;
     }
     async runTask(node,operation){

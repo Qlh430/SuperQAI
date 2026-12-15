@@ -316,7 +316,9 @@
     posters.delete(key);
   }
   function resolveImageSurface(visual, geometry, {resolveTexture, node, cachedOnly} = {}) {
-    if (!geometry || !visual?.source || !['image','image-generator'].includes(visual.renderer)) return null;
+    const singlePreviewSurface = ['image','image-generator'].includes(visual?.renderer)
+      || (['assets','gallery'].includes(visual?.renderer) && !(visual?.members?.length));
+    if (!geometry || !visual?.source || !singlePreviewSurface) return null;
     const image = resolveTexture?.(visual.source, node, {cachedOnly});
     if (!image || typeof image.then === 'function' || image.complete === false) return null;
     const sourceWidth = image.naturalWidth || image.width;
@@ -405,8 +407,42 @@
         if(frame){const fit=Math.min(width/frame.width,height/frame.height);context.drawImage(frame,(width-frame.width*fit)/2,(height-frame.height*fit)/2,frame.width*fit,frame.height*fit);playMark(width/2,height/2);}
         else if(!image(visual.source,0,0,width,height))placeholder(true);else playMark(width/2,height/2);}
         break;
-      case 'gallery': gallery();break;
-      case 'assets': if(visual.members.length)gallery();else centered('上传或拖入素材',height/2,16);break;
+      case 'gallery': {
+        if (visual.members.length) { gallery(); break; }
+        if (visual.source) {
+          const surface = options.imageSurface === undefined
+            ? resolveImageSurface(visual, geometry, options) : options.imageSurface;
+          if (surface) {
+            const {image: bitmap, sourceWidth, sourceHeight, fillsBounds} = surface;
+            if (fillsBounds) context.drawImage(bitmap, 0, 0, width, height);
+            else {
+              const fit = Math.min(width / sourceWidth, height / sourceHeight);
+              const drawnWidth = sourceWidth * fit, drawnHeight = sourceHeight * fit;
+              context.drawImage(bitmap, (width - drawnWidth) / 2, (height - drawnHeight) / 2, drawnWidth, drawnHeight);
+            }
+          }
+        }
+        break;
+      }
+      case 'assets': {
+        if (visual.members.length) { gallery(); break; }
+        if (visual.source) {
+          const surface = options.imageSurface === undefined
+            ? resolveImageSurface(visual, geometry, options) : options.imageSurface;
+          if (surface) {
+            const {image: bitmap, sourceWidth, sourceHeight, fillsBounds} = surface;
+            if (fillsBounds) context.drawImage(bitmap, 0, 0, width, height);
+            else {
+              const fit = Math.min(width / sourceWidth, height / sourceHeight);
+              const drawnWidth = sourceWidth * fit, drawnHeight = sourceHeight * fit;
+              context.drawImage(bitmap, (width - drawnWidth) / 2, (height - drawnHeight) / 2, drawnWidth, drawnHeight);
+            }
+          }
+          break;
+        }
+        centered('上传或拖入素材',height/2,16);
+        break;
+      }
       case 'audio':case 'audio-generator': {
         if(!visual.mediaSource){
           const iconSize=80,cx=width/2,top=(height-iconSize)/2;

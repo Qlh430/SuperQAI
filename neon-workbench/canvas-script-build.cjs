@@ -12,7 +12,11 @@ function ensureCanvasNavigationBridge(source) {
   return source.replace(anchor, `${anchor}
   saveForNavigation: async function () {
     if (canvasState.isRestoring || canvasState.boardOpening) throw new Error("画布正在恢复，请完成后重试。");
-    await saveCanvasBoardNow();
+    if (typeof isActiveCanvasBoardReadOnly === "function" && isActiveCanvasBoardReadOnly()) {
+      canvasState.hasUnsavedChanges = false;
+      return;
+    }
+    await saveCanvasBoardNow({ throwOnError: true });
     if (canvasPagedStore.getPendingOperations().length || canvasState.hasUnsavedChanges) {
       throw new Error("画布尚未保存成功，请重试后再返回。");
     }

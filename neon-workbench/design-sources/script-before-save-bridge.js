@@ -504,6 +504,7 @@ const canvasState = {
   activeBoardCreatedAt: null,
   activeBoardRevision: 0,
   activeBoardPersisted: false,
+  activeBoardCanWrite: true,
   undoStack: [],
   redoStack: [],
   undoLimit: 80,
@@ -563,6 +564,9 @@ const canvasMediaScheduler = new window.CanvasMediaScheduler({
 });
 let canvasSceneLayer = null;
 let canvasSceneRenderFrame = 0;
+let canvasSceneTextureRenderTimer = 0;
+let canvasSceneTextureRenderAt = 0;
+let canvasPendingSaveAfterRestore = false;
 let canvasAppliedViewportGeneration = "";
 let canvasNodeStackClock = 0;
 let canvasSceneInteractionSequence = 0;
@@ -576,6 +580,8 @@ const canvasMediaTaskKeys = new WeakMap();
 const canvasDetailImageDisposers = new WeakMap();
 const canvasImageImportJobs = new Map();
 const canvasImportedImageLinks = new Map();
+const canvasApiVideoWatchers = new Map();
+const canvasImageToolJobs = new Map();
 let canvasVirtualBoard = null;
 let canvasVirtualRestoreContext = null;
 let canvasPendingRestoreRefsBoardId = "";
@@ -740,7 +746,8 @@ function resolveNodeVisualGeometry(nodeId) {
   const materialImage = single?.kind==='image' || model.kind === "image" && Boolean(model.uploadOnly || model.imageSrc);
   const materialVideo = single?.kind==='video' || ["video", "asset-video"].includes(model.kind) && Boolean(model.mediaSrc || model.videoSrc);
   const comfyImageResult = model.kind === "comfy" && Boolean(model.resultSrc || model.result?.src);
-  const edgeToEdge = materialImage || materialVideo || comfyImageResult || (model.kind === "image" && !materialImage);
+  const lightweightAssetPreview = model.kind === "asset-collection" && !model.assetCollection && Boolean(model.previewSource);
+  const edgeToEdge = materialImage || materialVideo || comfyImageResult || lightweightAssetPreview || (model.kind === "image" && !materialImage);
   let bodyWidth = Number(model.width) || 400, bodyHeight = Number(model.height) || 400;
   // These legacy serializers store their old layout envelope. The current
   // Flora Full shell owns a fixed body; keep its existing display contract.
@@ -1178,6 +1185,28 @@ function scheduleCanvasSceneRender() {
   });
 }
 
+function scheduleCanvasSceneTextureRender() {
+  if (canvasMediaScheduler.interactionActive) return;
+  const now = performance.now();
+  const elapsed = now - canvasSceneTextureRenderAt;
+  if (elapsed >= 96) {
+    if (canvasSceneTextureRenderTimer) {
+      clearTimeout(canvasSceneTextureRenderTimer);
+      canvasSceneTextureRenderTimer = 0;
+    }
+    canvasSceneTextureRenderAt = now;
+    scheduleCanvasSceneRender();
+    return;
+  }
+  if (canvasSceneTextureRenderTimer) return;
+  canvasSceneTextureRenderTimer = setTimeout(() => {
+    canvasSceneTextureRenderTimer = 0;
+    if (canvasMediaScheduler.interactionActive) return;
+    canvasSceneTextureRenderAt = performance.now();
+    scheduleCanvasSceneRender();
+  }, Math.max(16, 96 - elapsed));
+}
+
 function resolveCanvasSceneTexture(source, node, { cachedOnly = false } = {}) {
   const key = String(source || "");
   if (!key) return null;
@@ -1226,7 +1255,7 @@ function resolveCanvasSceneTexture(source, node, { cachedOnly = false } = {}) {
                 if (canvasSceneTextureCache.get(key) === existing && canvasSceneOriginalDemand.has(key)) {
                   existing.image = image;
                   existing.quality = "original";
-                  scheduleCanvasSceneRender();
+                  scheduleCanvasSceneTextureRender();
                 }
                 finish();
               };
@@ -1281,7 +1310,7 @@ function resolveCanvasSceneTexture(source, node, { cachedOnly = false } = {}) {
                 entry.width = image.naturalWidth;
                 entry.height = image.naturalHeight;
                 canvasImageDimensions.set(key, { width: entry.width, height: entry.height });
-                scheduleCanvasSceneRender();
+                scheduleCanvasSceneTextureRender();
               } else {
                 entry.state = "error";
                 entry.retryAfter = Date.now() + 60_000;
@@ -1318,7 +1347,7 @@ function resolveCanvasSceneTexture(source, node, { cachedOnly = false } = {}) {
       entry.width = Number(item.width) || image.naturalWidth;
       entry.height = Number(item.height) || image.naturalHeight;
       canvasImageDimensions.set(key, { width: entry.width, height: entry.height });
-      scheduleCanvasSceneRender();
+      scheduleCanvasSceneTextureRender();
     };
     image.onerror = fallbackToOriginal;
     image.src = thumbnailUrl;
@@ -1391,7 +1420,7 @@ function renderCanvasSceneLayer() {
   const renderOptions = {
     visualNodes: baseRows,
     visualConnections: getCanvasSceneConnectionSegments(page),
-    texturedNodeIds: (page.texturedNodeIds || []).slice(0, 256),
+    texturedNodeIds: (page.texturedNodeIds || []).slice(0, 512),
     selectedIds: canvasState.selectedIds,
     transform: {
       x: canvasState.x,
@@ -7134,7 +7163,6 @@ async function waitForCanvasApiVideoTask(node, taskId, guard = null) {
   throw pending;
 }
 
-const canvasApiVideoWatchers = new Map();
 const CANVAS_API_VIDEO_WATCH_MS = 30000;
 
 function stopCanvasApiVideoWatch(taskId) {
@@ -17864,7 +17892,10 @@ function syncCanvasImageJobProgress(node, job) {
       setCanvasNodeStatus(node, "结果待确认；为避免重复扣费，系统不会自动重新提交。");
     }
   }
-  if (previousJobId !== node.dataset.imageJobId || previousState !== node.dataset.imageJobState) scheduleCanvasSave();
+  if (previousJobId !== node.dataset.imageJobId || previousState !== node.dataset.imageJobState) {
+    if (canvasState.isRestoring) canvasPendingSaveAfterRestore = true;
+    else scheduleCanvasSave();
+  }
   if (previousJobId !== node.dataset.imageJobId || previousState !== node.dataset.imageJobState) {
     syncCanvasImageDependencyModel(node);
     refreshCanvasDownstreamNodes(node.dataset.id);
@@ -18010,8 +18041,12 @@ async function waitForCanvasImageJob(jobId, node, options = {}) {
   let deadlineAt = Number(options.deadlineAt || 0) || Date.now() + 60_000;
   let hasDeadline = Boolean(options.deadlineAt);
   let consecutiveNetworkErrors = 0;
+  const scopedBoardId = String(canvasState.activeBoardId || "");
   while (jobId) {
     guard?.assertActive();
+    if (!node?.isConnected || (scopedBoardId && String(canvasState.activeBoardId || "") !== scopedBoardId)) {
+      throw Object.assign(new Error("生图任务不属于当前画布或节点，已停止接收其结果。"), { code: "scope_mismatch" });
+    }
     let response;
     let data;
     try {
@@ -18105,7 +18140,8 @@ function commitCanvasImageJobResult(node, job, prompt, fallback, guard) {
   const sizeMismatch = hasImageSizeMismatch(size, [returnedImage]);
   setCanvasNodeStatus(node, sizeNote ? `${sizeMismatch ? "完成 · 返回尺寸与设置不同" : "完成"} · ${sizeNote}` : "完成");
   refreshCanvasConnectedNodes(node.dataset.id);
-  scheduleCanvasSave();
+  if (canvasState.isRestoring) canvasPendingSaveAfterRestore = true;
+  else scheduleCanvasSave();
   return { ok: true, image: returnedImage, gallery: null, model: data.model || job.model, ...(fallback ? { fallback } : {}) };
 }
 
@@ -19521,7 +19557,7 @@ function readCanvasVideoToolHistoryItem(node) {
 
 // 图片工具（放大 / 扩图 / 换角度）的结果节点先落地再等结果：
 // 用户点提交后立刻在旁边看到「生成中 X% | 取消」，而不是盯着不动的画布。
-const canvasImageToolJobs = new Map();
+// canvasImageToolJobs declared at top-level before initializeCanvasBoard() to avoid TDZ.
 const canvasMediaToolRequests = new WeakMap();
 
 async function submitCanvasMediaTool(node, tool, payload, onProgress, signal) {
@@ -20046,9 +20082,11 @@ async function runCanvasImageTool(node, tool, options = {}) {
       return fail(message, "cancelled", "cancelled", { task_id: taskId, submission_attempted: submitted });
     }
     const reason = String(error?.message || "任务没有完成。");
-    if (activateSource) selectCanvasNode(node);
-    setCanvasNodeStatus(node, `${toolLabel}失败：${reason}`);
-    setCanvasStatus(`${toolLabel}失败：${reason}`);
+    if (pending.isConnected || node.isConnected) {
+      if (activateSource) selectCanvasNode(node);
+      setCanvasNodeStatus(node, `${toolLabel}失败：${reason}`);
+      setCanvasStatus(`${toolLabel}失败：${reason}`);
+    }
     const retry = tool === "outpaint" && submitted && !error.retrySafe
       ? { taskId, requestId, snapshot: JSON.stringify({ geometry: options.geometry, prompt: options.prompt || "" }) }
       : undefined;
@@ -21026,6 +21064,10 @@ function clearCanvasPlane() {
   canvasWarmedThumbnailSources.clear();
   if (canvasThumbnailSweepTimer) window.clearTimeout(canvasThumbnailSweepTimer);
   canvasThumbnailSweepTimer = 0;
+  if (canvasSceneTextureRenderTimer) clearTimeout(canvasSceneTextureRenderTimer);
+  canvasSceneTextureRenderTimer = 0;
+  canvasPendingSaveAfterRestore = false;
+  for (const taskId of [...canvasApiVideoWatchers.keys()]) stopCanvasApiVideoWatch(taskId);
   releaseCanvasRestoreMountBudget();
   canvasState.externalClipboard = null;
   canvasState.externalFilePasteCount = 0;
@@ -21429,6 +21471,7 @@ function applyCanvasOperationLocally(operation) {
 
 function stageCanvasOperation(operation, options = {}) {
   if (!operation || typeof operation !== "object") return null;
+  if (canvasState.activeBoardId && canvasState.activeBoardCanWrite === false) return null;
   const entityId = String(operation.entityId || operation.after?.id || operation.before?.id || canvasState.activeBoardId || "");
   const pending = options.pendingByEntity ? null : canvasPagedStore.getPendingOperations();
   const operationKey = `${operation.type}\u0000${entityId}`;
@@ -21550,7 +21593,7 @@ function sameCanvasOperationValue(left, right) {
 // flushing state before reading a snapshot pass recordUndo:false so the flush
 // does not scatter extra history entries into the user's undo stack.
 function collectCanvasDirtyOperations({ recordUndo = true, nodeIds = null } = {}) {
-  if (canvasState.isRestoring) return [];
+  if (canvasState.isRestoring || isActiveCanvasBoardReadOnly()) return [];
   const staged = [];
   // One snapshot per synchronous collection, rather than deep-cloning every
   // pending node and its histories for each node/connection in this batch.
@@ -21568,6 +21611,7 @@ function collectCanvasDirtyOperations({ recordUndo = true, nodeIds = null } = {}
     : canvasRepresentation?.enabled() ? canvasPagedStore.values().map(model => String(model.id))
       : canvasPagedStore.mountedElements().map(node => String(node.dataset.id));
   collectionIds.forEach((nodeId) => {
+    if (canvasImageToolJobs.has(String(nodeId))) return;
     const node = canvasPagedStore.getMounted(nodeId);
     const model = node ? syncCanvasNodeModel(node) : canvasPagedStore.get(nodeId);
     if (!model) return;
@@ -21982,29 +22026,69 @@ function handleCanvasCollabPointerLeave() {
   canvasCollabState.client?.flushCursor?.();
 }
 
+function isActiveCanvasBoardReadOnly() {
+  return Boolean(canvasState.activeBoardId && canvasState.activeBoardCanWrite === false);
+}
+
+function resolveCanvasBoardCanWrite(board) {
+  if (!board || typeof board !== "object") return true;
+  if (board.isOwner === true || board.mine === true) return true;
+  if (board.access?.capabilities && typeof board.access.capabilities.write === "boolean") {
+    return board.access.capabilities.write;
+  }
+  if (board.access?.capabilities && typeof board.access.capabilities.edit === "boolean") {
+    return board.access.capabilities.edit;
+  }
+  if (typeof board.permission === "string" && board.permission) {
+    return board.permission !== "read";
+  }
+  return true;
+}
+
 async function flushCanvasOperations(options = {}) {
+  if (isActiveCanvasBoardReadOnly()) {
+    canvasState.hasUnsavedChanges = false;
+    return { boardRevision: canvasState.activeBoardRevision, results: [] };
+  }
   if (canvasOperationFlushPromise) return canvasOperationFlushPromise;
   canvasOperationFlushPromise = (async () => {
     await ensureCanvasBoardPersisted();
+    const boardId = String(canvasState.activeBoardId || "");
+    if (!boardId) {
+      canvasState.hasUnsavedChanges = false;
+      return { boardRevision: canvasState.activeBoardRevision, results: [] };
+    }
     const batch = canvasPagedStore.getPendingOperations().slice(0, 500);
     if (!batch.length) {
       canvasState.hasUnsavedChanges = false;
       return { boardRevision: canvasState.activeBoardRevision, results: [] };
     }
     batch.forEach(operation => canvasOperationsInFlight.add(operation.operationId));
-    const send = () => sendCanvasOperationBatch(canvasState.activeBoardId, canvasState.activeBoardRevision, batch,
+    const send = () => sendCanvasOperationBatch(boardId, canvasState.activeBoardRevision, batch,
       { keepalive: Boolean(options.keepalive) });
     let sent = await send();
-    if (sent.response.status === 409) {
-      const metaResponse = await fetch(`${CANVAS_BOARDS_API_URL}/${encodeURIComponent(canvasState.activeBoardId)}/meta`);
+    for (let conflictAttempt = 1; sent.response.status === 409 && conflictAttempt <= 4; conflictAttempt += 1) {
+      if (String(canvasState.activeBoardId || "") !== boardId) break;
+      const metaResponse = await fetch(`${CANVAS_BOARDS_API_URL}/${encodeURIComponent(boardId)}/meta`);
       const meta = await metaResponse.json().catch(() => ({}));
-      if (metaResponse.ok) {
-        canvasState.activeBoardRevision = Number(meta.revision || 0);
-        canvasPagedStore.boardRevision = canvasState.activeBoardRevision;
-        sent = await send();
+      if (!metaResponse.ok || String(canvasState.activeBoardId || "") !== boardId) break;
+      canvasState.activeBoardRevision = Number(meta.revision || 0);
+      canvasPagedStore.boardRevision = canvasState.activeBoardRevision;
+      if (conflictAttempt > 1) {
+        await new Promise((resolve) => setTimeout(resolve, conflictAttempt * 35 + Math.floor(Math.random() * 25)));
+        if (String(canvasState.activeBoardId || "") !== boardId) break;
       }
+      sent = await send();
     }
-    if (!sent.response.ok) throw new Error(sent.data.error || "画布增量保存失败");
+    if (!sent.response.ok) {
+      const error = new Error(sent.data.error || "画布增量保存失败");
+      error.status = sent.response.status;
+      error.code = sent.data.code || "";
+      throw error;
+    }
+    if (String(canvasState.activeBoardId || "") !== boardId) {
+      return sent.data;
+    }
     canvasState.activeBoardRevision = Number(sent.data.boardRevision ?? canvasState.activeBoardRevision);
     canvasPagedStore.ackOperations(sent.data);
     applyCanvasOperationAcknowledgements(batch, sent.data);
@@ -22039,8 +22123,12 @@ async function sendCanvasOperationBatch(boardId, baseRevision, operations, { kee
   return { response, data: await response.json().catch(() => ({})) };
 }
 
-async function saveCanvasBoardNow({ recordUndo = true } = {}) {
+async function saveCanvasBoardNow({ recordUndo = true, throwOnError = false } = {}) {
   if (canvasState.isRestoring) return;
+  if (isActiveCanvasBoardReadOnly()) {
+    canvasState.hasUnsavedChanges = false;
+    return;
+  }
   clearTimeout(canvasState.saveTimer);
   if (canvasState.selectionDragging) {
     canvasState.saveTimer = setTimeout(() => saveCanvasBoardNow({ recordUndo }), 500);
@@ -22060,7 +22148,9 @@ async function saveCanvasBoardNow({ recordUndo = true } = {}) {
       clearTimeout(canvasState.saveTimer);
     } while (boardId === canvasState.activeBoardId && canvasPagedStore.getPendingOperations().length);
   } catch (error) {
+    if (canvasPagedStore.getPendingOperations().length) canvasState.hasUnsavedChanges = true;
     setCanvasStatus(error.message);
+    if (throwOnError) throw error;
   }
 }
 
@@ -22098,7 +22188,7 @@ function dispatchCanvasBoardChanged(options = {}) {
 }
 
 function scheduleCanvasViewportSave() {
-  if (canvasState.isRestoring) return;
+  if (canvasState.isRestoring || isActiveCanvasBoardReadOnly()) return;
   stageCanvasOperation({
     type: "board.patch",
     entityId: String(canvasState.activeBoardId || ""),
@@ -22113,7 +22203,7 @@ function scheduleCanvasViewportSave() {
 }
 
 function scheduleCanvasSave(node = null) {
-  if (canvasState.isRestoring) return;
+  if (canvasState.isRestoring || isActiveCanvasBoardReadOnly()) return;
   if (canvasState.selectionDragging) {
     clearTimeout(canvasState.saveTimer);
     canvasState.saveTimer = setTimeout(() => scheduleCanvasSave(node), 500);
@@ -22129,7 +22219,9 @@ function scheduleCanvasSave(node = null) {
 function startCanvasAutoSave() {
   if (canvasState.autoSaveTimer) return;
   canvasState.autoSaveTimer = window.setInterval(() => {
-    if (canvasState.hasUnsavedChanges) saveCanvasBoardNow();
+    if (!isActiveCanvasBoardReadOnly() && (canvasState.hasUnsavedChanges || canvasPagedStore.getPendingOperations().length)) {
+      saveCanvasBoardNow();
+    }
   }, 5000);
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") flushCanvasSave();
@@ -22138,7 +22230,8 @@ function startCanvasAutoSave() {
 }
 
 function flushCanvasSave() {
-  if (canvasState.isRestoring || !canvasState.hasUnsavedChanges) return;
+  if (canvasState.isRestoring || isActiveCanvasBoardReadOnly()) return;
+  if (!canvasState.hasUnsavedChanges && !canvasPagedStore.getPendingOperations().length) return;
   clearTimeout(canvasState.saveTimer);
   clearTimeout(canvasViewportSaveTimer);
   canvasViewportSaveTimer = 0;
@@ -22286,6 +22379,7 @@ function prepareBlankCanvasLanding() {
   canvasState.activeBoardCreatedAt = null;
   canvasState.activeBoardRevision = 0;
   canvasState.activeBoardPersisted = false;
+  canvasState.activeBoardCanWrite = true;
   canvasState.hasUnsavedChanges = false;
   syncCanvasWorkspaceState();
   canvasState.isRestoring = false;
@@ -22304,6 +22398,7 @@ function beginCanvasBoardRestore(board) {
   canvasState.activeBoardCreatedAt = board.createdAt || new Date().toISOString();
   canvasState.activeBoardRevision = Number(board.revision || 0);
   canvasState.activeBoardPersisted = Number.isFinite(Number(board.revision));
+  canvasState.activeBoardCanWrite = resolveCanvasBoardCanWrite(board);
   canvasVirtualBoard = board;
   window.FloraNodeTags?.hydrate(board);
   canvasVirtualRestoreContext = {
@@ -22648,6 +22743,10 @@ function completeCanvasBoardRestore(context, { refsAlreadyRefreshed = false } = 
   void loadCanvasAudioModels();
   syncCanvasWorkspaceState();
   canvasState.isRestoring = false;
+  if (canvasPendingSaveAfterRestore) {
+    canvasPendingSaveAfterRestore = false;
+    scheduleCanvasSave();
+  }
   if (repairedGroupCount) scheduleCanvasSave();
   scheduleCanvasConnectionRender();
   // The board has finished restoring, so the canvas is idle by definition.
@@ -22849,6 +22948,7 @@ async function openCanvasBoardFromHistory(board) {
     canvasState.activeBoardCreatedAt = board.createdAt || new Date().toISOString();
     canvasState.activeBoardRevision = Number(board.revision || 0);
     canvasState.activeBoardPersisted = true;
+    canvasState.activeBoardCanWrite = resolveCanvasBoardCanWrite(board);
     canvasPagedStore.boardRevision = canvasState.activeBoardRevision;
     Object.assign(canvasState, CanvasViewRules.normalizeViewport(board.viewport));
     canvasVirtualBoard = board;

@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const fsp = require("node:fs/promises");
 const path = require("node:path");
 const crypto = require("node:crypto");
-const { inside, atomicWrite, readJson, copyTree, copyFileVerified, removePathStrict, removeInside, runtimeName } = require("./update-files");
+const { inside, atomicWrite, readJson, copyTree, copyFileVerified, removePathStrict, removeInside, runtimeName, updateResultMatchesRuntime } = require("./update-files");
 const { inspectComponentState } = require("./component-state");
 const { prepareComponentRollback } = require("./component-rollback");
 const { execFile } = require("node:child_process");
@@ -95,10 +95,20 @@ function restoreRelease(receipt) {
   return {...receipt,assets:new Map(receipt.assets)};
 }
 
-function copyManagedRuntime(source, destination, manifest) {
+function copyManagedRuntime(source, destination, manifest, options = {}) {
   const files = require('./update-validation').inventory(manifest?.runtimeFiles, '已安装运行时');
+  const skip = options.skipPaths instanceof Set ? options.skipPaths : null;
   fs.mkdirSync(destination, {recursive:true});
-  for (const file of files.values()) copyFileVerified(inside(source, file.path), inside(destination, file.path), file);
+  for (const file of files.values()) {
+    if (skip && skip.has(file.path.toLowerCase())) continue;
+    try {
+      copyFileVerified(inside(source, file.path), inside(destination, file.path), file);
+    } catch (error) {
+      error.code = error.code || "INSTALLED_RUNTIME_MISMATCH";
+      error.installedRuntimeMismatch = true;
+      throw error;
+    }
+  }
 }
 
 function parseRelease(release, currentVersion) {
@@ -558,12 +568,18 @@ function createUpdater(options = {}) {
     if (bytes.length !== signed.components.size || crypto.createHash("sha256").update(bytes).digest("hex") !== signed.components.sha256.toLowerCase()) throw new Error("待安装候选清单不符合发布者授权。");
   };
   if (portableRoot) {
+    let activeRuntime = "";
     try {
-      const result = readJson(file("result.json"));
-      status = { ...status, status: result.status, error: result.error || null };
+      activeRuntime = runtimeName(options.activeRuntime || fs.readFileSync(inside(portableRoot, ".ai-runtime/.active-runtime"), "utf8").trim());
     } catch {}
     try {
-      status = { ...status, componentState: inspectComponentState(portableRoot) };
+      const result = readJson(file("result.json"));
+      if (activeRuntime && updateResultMatchesRuntime(result, activeRuntime)) {
+        status = { ...status, status: result.status, error: result.error || null };
+      }
+    } catch {}
+    try {
+      status = { ...status, componentState: inspectComponentState(portableRoot, activeRuntime ? { runtime: activeRuntime } : {}) };
     } catch {}
     try {
       const ready = readJson(file("ready.json"));
@@ -693,7 +709,12 @@ function createUpdater(options = {}) {
       if (fs.existsSync(file("install.json"))) throw new Error("已有更新等待完成。");
       const activeRoot = inside(portableRoot, `.ai-runtime/versions/${active}`);
       const candidateRoot = path.join(staging, candidate);
-      copyManagedRuntime(activeRoot, candidateRoot, readInstalledComponentManifest(portableRoot));
+      const replacedPaths = new Set();
+      for (const component of plan.changed) {
+        for (const file of component.files) replacedPaths.add(`resources/app/${file.path}`.toLowerCase());
+        for (const removedFile of component.removedFiles || []) replacedPaths.add(`resources/app/${removedFile}`.toLowerCase());
+      }
+      copyManagedRuntime(activeRoot, candidateRoot, readInstalledComponentManifest(portableRoot), { skipPaths: replacedPaths });
       const candidateApp = path.join(candidateRoot, "resources", "app");
       for (const component of plan.changed) {
         const zip = inside(portableRoot, `${componentCache}/${component.asset.fileName}`);
@@ -756,7 +777,13 @@ function createUpdater(options = {}) {
       pruneOrphanedUpdateArtifacts(portableRoot);
       preflightUpdateSpace(portableRoot, info, componentPlan);
       if (componentPlan && !componentPlan.requiresFullUpdate && componentPlan.changed.length) {
-        return downloadComponentUpdate(componentPlan);
+        try {
+          return await downloadComponentUpdate(componentPlan);
+        } catch (error) {
+          if (!error?.installedRuntimeMismatch) throw error;
+          // Installed runtime has modified/missing unchanged files; fall back safely to full verified runtime ZIP.
+          preflightUpdateSpace(portableRoot, info, null);
+        }
       }
       const zip = file(info.manifest.fileName);
       publish({ status: "downloading", progress: 0, error: null });
