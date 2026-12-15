@@ -51,20 +51,21 @@ function isInside(parent, candidate) {
   return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
 }
 
-function copyTree(source, destination, filter) {
+function copyTree(source, destination, filter, copied) {
   if (!filter(source)) return;
   const stat = fs.lstatSync(source);
   if (stat.isSymbolicLink()) throw new Error("备份目录包含链接，请检查数据路径。");
   if (stat.isDirectory()) {
     fs.mkdirSync(destination, { recursive: true });
     for (const entry of fs.readdirSync(source)) {
-      copyTree(path.join(source, entry), path.join(destination, entry), filter);
+      copyTree(path.join(source, entry), path.join(destination, entry), filter, copied);
     }
     return;
   }
   if (stat.isFile()) {
     fs.mkdirSync(path.dirname(destination), { recursive: true });
     fs.copyFileSync(source, destination);
+    copied?.();
   }
 }
 
@@ -91,12 +92,16 @@ function createBackupService({ db, dataDir, backupDir, clock = () => new Date() 
     } finally { source.close(); }
   }
 
-  function createSnapshot({ includeMedia = true, kind = "snapshot", includeFiles, upgrade, checkSpace } = {}) {
+  function createSnapshot({ includeMedia = true, kind = "snapshot", includeFiles, upgrade, checkSpace, progress, stagingName } = {}) {
     const createdAt = currentDate();
     const prefix = kind === "pre-restore" ? "pre-restore" : "snapshot";
     let snapshotPath = path.join(resolvedBackupDir, `${prefix}-${safeTimestamp(createdAt)}`);
     let suffix = 1;
     while (fs.existsSync(snapshotPath)) snapshotPath = path.join(resolvedBackupDir, `${prefix}-${safeTimestamp(createdAt)}-${suffix++}`);
+    if (stagingName) {
+      if (!upgrade || !/^\.upgrade-[a-f0-9]{24}$/.test(stagingName)) throw Error("升级备份临时目录无效。");
+      snapshotPath = path.join(resolvedBackupDir, stagingName);
+    }
     fs.mkdirSync(snapshotPath, { recursive: false });
 
     const snapshotDbPath = path.join(snapshotPath, "system.sqlite");
@@ -121,6 +126,7 @@ function createBackupService({ db, dataDir, backupDir, clock = () => new Date() 
           /^users\/[^/]+\/(?:originals|thumbnails)(?:\/|$)/.test(relative))) return false;
       return true;
     };
+    let total = 0, copied = 0;
     if (upgrade) {
       let size = 0;
       const count = file => {
@@ -129,7 +135,10 @@ function createBackupService({ db, dataDir, backupDir, clock = () => new Date() 
         if (stat.isSymbolicLink()) throw new Error("升级备份目录包含链接。");
         if (stat.isDirectory()) {
           for (const name of fs.readdirSync(file)) count(path.join(file, name));
-        } else if (stat.isFile()) size += stat.size;
+        } else if (stat.isFile()) {
+          size += stat.size;
+          progress?.("正在统计升级文件", ++total);
+        }
       };
       count(resolvedDataDir);
       checkSpace(size);
@@ -144,12 +153,13 @@ function createBackupService({ db, dataDir, backupDir, clock = () => new Date() 
         guards.push({ connection });
         guards.at(-1).version = connection.prepare("PRAGMA data_version").get().data_version;
       }
+      progress?.("正在创建数据库快照");
       snapshotDatabase(db.dbPath, snapshotDbPath);
       if (includeCanvas) {
         fs.mkdirSync(dataSnapshotPath, { recursive: true });
         snapshotDatabase(canvas, path.join(dataSnapshotPath, "canvas.db"));
       }
-      copyTree(resolvedDataDir, dataSnapshotPath, includePath);
+      copyTree(resolvedDataDir, dataSnapshotPath, includePath, () => progress?.("正在复制媒体及配置", ++copied, total));
 
       for (const { connection, version } of guards) {
         if (connection.prepare("PRAGMA data_version").get().data_version !== version)
@@ -158,13 +168,18 @@ function createBackupService({ db, dataDir, backupDir, clock = () => new Date() 
     } finally {
       for (const { connection } of guards) connection.close();
     }
-    const files = [snapshotDbPath, ...listFiles(dataSnapshotPath)].map((filePath) => ({
-      path: path.relative(snapshotPath, filePath).replace(/\\/g, "/"),
-      bytes: fs.statSync(filePath).size,
-      sha256: hashFile(filePath),
-    }));
+    const paths = [snapshotDbPath, ...listFiles(dataSnapshotPath)];
+    const files = paths.map((filePath, index) => {
+      progress?.("正在计算备份 SHA-256", index + 1, paths.length);
+      return {
+        path: path.relative(snapshotPath, filePath).replace(/\\/g, "/"),
+        bytes: fs.statSync(filePath).size,
+        sha256: hashFile(filePath),
+      };
+    });
     if (upgrade) {
-      for (const file of files) {
+      for (const [index, file] of files.entries()) {
+        progress?.("正在核对原件", index + 1, files.length);
         if (file.path.startsWith("data/") && file.path !== "data/canvas.db" &&
             hashFile(path.join(resolvedDataDir, file.path.slice(5))) !== file.sha256)
           throw new Error("升级备份与源文件不一致。");
@@ -184,7 +199,7 @@ function createBackupService({ db, dataDir, backupDir, clock = () => new Date() 
     return { path: snapshotPath, ...manifest };
   }
 
-  function verifySnapshot(snapshotPath) {
+  function verifySnapshot(snapshotPath, progress) {
     const resolvedSnapshot = path.resolve(snapshotPath);
     if (!isInside(resolvedBackupDir, resolvedSnapshot) || resolvedSnapshot === resolvedBackupDir) {
       return { ok: false, databaseOk: false, filesChecked: 0, errors: ["Snapshot path is outside the backup directory."] };
@@ -214,6 +229,7 @@ function createBackupService({ db, dataDir, backupDir, clock = () => new Date() 
         continue;
       }
       filesChecked += 1;
+      progress?.("正在验证备份完整性", filesChecked, manifest.files.length);
       if (fs.statSync(filePath).size !== Number(file.bytes) || hashFile(filePath) !== file.sha256) {
         errors.push(`Checksum mismatch: ${file.path}`);
       }
@@ -268,7 +284,7 @@ function createBackupService({ db, dataDir, backupDir, clock = () => new Date() 
   function listSnapshots() {
     if (!fs.existsSync(resolvedBackupDir)) return [];
     return fs.readdirSync(resolvedBackupDir, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory())
+      .filter((entry) => entry.isDirectory() && !/^\.upgrade-[a-f0-9]{24}$/.test(entry.name))
       .flatMap((entry) => {
         const snapshotPath = path.join(resolvedBackupDir, entry.name);
         try {

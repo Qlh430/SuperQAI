@@ -123,7 +123,7 @@ function requiredInstallSpace(root) {
 
 // The installed helper owns the switch. Older helpers only snapshot SQLite.
 // Complete the recoverable pair before this program starts any data writers.
-function protectStorageUpgrade(root, candidate, id) {
+function protectStorageUpgrade(root, candidate, id, progress) {
   const tx = transaction(root);
   if (tx.id !== id || tx.candidate !== candidate || tx.phase !== "starting")
     throw Error("升级事务与当前程序不匹配。");
@@ -143,12 +143,26 @@ function protectStorageUpgrade(root, candidate, id) {
   const backupDir = inside(data, "backups");
   const service = createBackupService({ db: { dbPath }, dataDir: data, backupDir });
   const upgrade = { previous, target, id, hasCanvas: databases.includes("canvas.db") };
-  const snapshot = service.createSnapshot({ upgrade, checkSpace: bytes =>
+  // Only replace an unfinished workspace belonging to this upgrade. Published
+  // snapshots and rollback transactions never use the private staging name.
+  const marker = inside(root, ".ai-runtime/updates/storage-staging.json");
+  const stagingName = progress && ".upgrade-" + id;
+  if (stagingName) {
+    if (fs.existsSync(marker)) {
+      const prior = readJson(marker);
+      if (!/^[a-f0-9]{24}$/.test(prior.id))
+        throw Error("未完成的升级备份归属不明，请检查备份目录。");
+      if (prior.target === target) removeInside(backupDir, ".upgrade-" + prior.id);
+    }
+    if (fs.existsSync(inside(backupDir, stagingName))) throw Error("升级临时目录已存在，无法安全创建备份。");
+    atomicWrite(marker, {target, id});
+  }
+  const snapshot = service.createSnapshot({ upgrade, stagingName, progress, checkSpace: bytes =>
     assertAvailableSpace(bytes + requiredInstallSpace(root), portableFreeBytes(root)) });
-  const result = service.verifySnapshot(snapshot.path);
+  const result = service.verifySnapshot(snapshot.path, progress);
   if (!result.ok || !result.manifest.completeData || result.manifest.schemaVersion !== schema ||
       result.manifest.upgrade?.id !== id || result.filesChecked !== snapshot.files.length)
-    throw Error("升级前完整备份校验失败，已停止迁移。");
+    throw Error("升级前完整备份校验失败，已停止迁移。" + (result.errors?.[0] || ""));
   for (const name of databases) {
     const file = name === "system.sqlite" ? name : "data/" + name;
     if (hashFile(inside(rollback, name)) !== snapshot.files.find(entry => entry.path === file)?.sha256)
@@ -243,6 +257,7 @@ async function performInstall(root, hooks) {
   };
   let candidate;
   let oldExited = false;
+  let beforeMigration = false;
   try {
     await hooks.waitForExit(tx);
     oldExited = true;
@@ -263,6 +278,19 @@ async function performInstall(root, hooks) {
       candidate = await hooks.launch(tx.candidate, tx);
       await hooks.waitForReady(candidate, tx);
       componentState.commitComponentTransition(root, tx);
+      save("confirmed");
+    } else if (tx.phase === "starting" && hooks.resumeStorage) {
+      // The legacy helper has validated the program and switched components.
+      // Keep its rollback journal until the migrated service is healthy.
+      candidate = { pid: tx.storagePid };
+      beforeMigration = true;
+      const snapshot = await hooks.resumeStorage(tx);
+      beforeMigration = false;
+      await hooks.waitForReady(candidate, tx);
+      const destination = inside(root, "data/backups/snapshot-" + snapshot.createdAt.replace(/[:.]/g, "-"));
+      if (fs.existsSync(destination)) throw Error("升级快照目标已存在，已停止写入以保护原备份。");
+      fs.renameSync(snapshot.path, destination);
+      fs.unlinkSync(inside(root, ".ai-runtime/updates/storage-staging.json"));
       save("confirmed");
     } else if (tx.phase !== "confirmed") {
       throw Error("上次更新被中断，正在恢复上一版本。");
@@ -285,7 +313,10 @@ async function performInstall(root, hooks) {
       // Never replace data until every process that might write it has exited.
       await hooks.stopCandidate(candidate, tx);
       save("restoring");
-      restore(root, tx);
+      // A failed read-only backup has not admitted a writer. Restoring an
+      // earlier SQLite snapshot here could undo a concurrent external commit.
+      if (beforeMigration) atomicWrite(inside(root, ".ai-runtime/.active-runtime"), `${tx.previous}\n`);
+      else restore(root, tx);
       componentState.restoreComponentTransition(root, tx);
     } else if (tx.rollbackFormat === "sqlite-v1") {
       const partial = inside(root, `.ai-runtime/rollback/${tx.id}/database`);

@@ -17,6 +17,8 @@ const { pruneRuntimeSnapshots } = require("./runtime-retention");
 const { pruneRollbackSnapshots } = require("./rollback-retention");
 const { stopChild, restartApplication } = require("./child-lifecycle");
 const { waitForServiceReady } = require("./service-readiness");
+const { inside, atomicWrite, readJson, transaction, removeInside } = require("./update-files");
+const { setTimeout: delay } = require("node:timers/promises");
 const developmentReload = app.isPackaged ? null : require("./dev-reload");
 
 const runtimePaths = resolveDesktopPaths({
@@ -134,14 +136,25 @@ async function selectServerPort() {
   throw new Error(`无法找到可用的本地端口（首选端口 ${PREFERRED_PORT}）。`);
 }
 
-async function startServer() {
+async function startServer(paths = runtimePaths) {
   if (serverProcess && serverProcess.exitCode === null) return serverProcess;
-  await selectServerPort();
+  const isolated = paths !== runtimePaths;
+  if (isolated) {
+    activePort = await new Promise((resolve, reject) => {
+      const listener = net.createServer();
+      listener.once("error", reject);
+      listener.listen(0, "127.0.0.1", () => {
+        const port = listener.address().port;
+        listener.close(() => resolve(port));
+      });
+    });
+    localUrl = `http://127.0.0.1:${activePort}`;
+  } else await selectServerPort();
   const root = projectRoot();
   const executable = nodeRuntime();
   const serverPath = path.join(root, "server.js");
   const usesElectronAsNode = executable === process.execPath;
-  const logDirectory = path.join(dataDirectory(), ".logs");
+  const logDirectory = path.join(paths.dataDir, ".logs");
   fs.mkdirSync(logDirectory, { recursive: true });
   const stdoutLog = fs.openSync(path.join(logDirectory, "runtime-service.stdout.log"), "a");
   const stderrLog = fs.openSync(path.join(logDirectory, "runtime-service.stderr.log"), "a");
@@ -154,10 +167,14 @@ async function startServer() {
       cwd: root,
       windowsHide: true,
       env: {
-        ...getServerEnvironment(runtimePaths),
+        ...getServerEnvironment(paths),
         PORT: String(activePort),
-        HOST: "0.0.0.0",
-        AI_OS_DATA_DIR: dataDirectory(),
+        HOST: isolated ? "127.0.0.1" : "0.0.0.0",
+        ...(isolated && {
+          AI_OS_SKIP_ENV_FILE: "1", AI_OS_AUTH_DISABLED: "0",
+          AI_OS_SKILLS_DIR: path.join(paths.dataDir, "skills"),
+          API_VIDEO_TASKS_FILE: path.join(paths.dataDir, "api-video-tasks.json"),
+        }),
         AI_OS_STATIC_CACHE_MODE: app.isPackaged ? "production" : "development",
         ...(usesElectronAsNode ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
       },
@@ -532,6 +549,90 @@ async function stopServer(timeoutMs) {
   await stopChild(serverProcess, timeoutMs);
 }
 
+// Installed helpers only allow 60 s to check a new executable. Boot the real
+// server with private data for this check, then hand its original SQLite and
+// component rollback journal to the new helper before touching live data.
+async function prepareStorageUpgrade() {
+  const root = runtimePaths.portableRoot;
+  if (!root) return;
+  const updates = inside(root, ".ai-runtime/updates");
+  const pending = path.join(updates, "storage-pending.json");
+  const journal = path.join(updates, "install.json");
+  const result = path.join(updates, "result.json");
+  let tx;
+  if (process.env.AI_OS_UPDATE_ID) {
+    tx = transaction(root);
+    if (tx.id !== process.env.AI_OS_UPDATE_ID || tx.candidate !== currentRuntimeName || tx.phase !== "starting")
+      throw Error("升级事务与当前启动版本不符。");
+    if (require("../backup-service").databaseSchema(path.join(dataDirectory(), "system.sqlite")) >= 6) return;
+    setStartupStatus("正在检查新版程序", "正在隔离目录验证服务启动，随后备份用户数据…", 0.05);
+    const dataDir = fs.mkdtempSync(path.join(updates, "probe-"));
+    try {
+      await startServer({ ...runtimePaths, dataDir, outputDir: path.join(dataDir, "output"), envFile: path.join(dataDir, ".env") });
+      await waitForHealth();
+      atomicWrite(pending, tx);
+      writeCandidateStatus(root, currentRuntimeName, "health", {serverPid:serverProcess.pid,localUrl,version:currentVersion});
+      const deadline = Date.now() + 65000;
+      while (fs.existsSync(journal) || fs.existsSync(path.join(updates, "helper.json"))) {
+        if (Date.now() > deadline) throw Error("等待旧更新助手交接超时。");
+        await delay(150);
+      }
+    } finally {
+      await stopServer();
+      removeInside(updates, path.basename(dataDir));
+    }
+  } else {
+    // Power loss between the legacy commit and re-arming the journal.
+    if (!fs.existsSync(pending)) return;
+    tx = readJson(pending);
+    if (tx.candidate !== currentRuntimeName) return;
+    process.env.AI_OS_UPDATE_ID = tx.id;
+  }
+  const installed = readJson(result);
+  if (installed.id !== tx.id || installed.status !== "updated" || installed.previous !== tx.previous ||
+      installed.candidate !== tx.candidate || tx.rollbackFormat !== "sqlite-v1" || fs.existsSync(journal))
+    throw Error("升级交接记录不完整，已停止迁移。");
+  atomicWrite(journal, { ...tx, storagePid: process.pid });
+  fs.unlinkSync(pending);
+  atomicWrite(result, { ...installed, status: "backing-up", finishedAt: null });
+  writeCandidateStatus(root, currentRuntimeName, "process");
+  // The previous launcher checks helper lock ownership by executable path.
+  const node = inside(root, `.ai-runtime/versions/${tx.previous}/resources/runtime/node.exe`);
+  const env = { ...process.env };
+  delete env.AI_OS_UPDATE_ID;
+  delete env.ELECTRON_RUN_AS_NODE;
+  const helper = spawn(node, [path.join(__dirname, "update-helper.js"), root, tx.id],
+    { cwd:root, env, detached:true, windowsHide:true, stdio:"ignore" });
+  let failure;
+  helper.once("error", error => { failure = error; });
+  helper.unref();
+  const progress = path.join(updates, "storage-progress.json");
+  const checkHelper = () => {
+    if (failure) throw failure;
+    if (helper.exitCode !== null || helper.signalCode) throw Error("升级助手已退出，请重新打开 BenDo 恢复。");
+  };
+  for (;;) {
+    checkHelper();
+    const report = fs.existsSync(progress) && readJson(progress);
+    if (report.id === tx.id) {
+      if (report.status === "failed") throw Error(report.message);
+      if (report.status === "verified") break;
+      const count = report.total ? `${report.completed} / ${report.total} 个文件` : `已检查 ${report.completed} 个文件`;
+      setStartupStatus("正在备份升级前数据", `${report.message} · ${count} · 请勿关闭`, report.total ? report.completed / report.total : 0.08);
+    }
+    await delay(250);
+  }
+  return async () => {
+    writeCandidateStatus(root, currentRuntimeName, "health", {serverPid:serverProcess.pid,localUrl,version:currentVersion});
+    while (fs.existsSync(journal)) {
+      checkHelper();
+      await delay(150);
+    }
+    const final = readJson(result);
+    if (final.id !== tx.id || final.status !== "updated") throw Error("升级尚未确认。");
+  };
+}
+
 async function restartToUpdate(candidate) {
   // A prior timed-out shutdown still owns recovery until its draining server has exited.
   if (serviceRecovery) await serviceRecovery;
@@ -616,13 +717,7 @@ if (hasSingleInstanceLock) {
     registerIpc();
     try {
       await createStartupWindow();
-      if (process.env.AI_OS_UPDATE_ID) {
-        setStartupStatus("正在备份升级前数据", "正在核对数据库、画布及媒体文件…", 0.05);
-        // Match the helper's SQLite build when comparing VACUUM snapshot hashes.
-        require("node:child_process").execFileSync(nodeRuntime(), [
-          path.join(__dirname, "update-install.js"), runtimePaths.portableRoot, currentRuntimeName,
-        ], { windowsHide: true, stdio: "pipe", timeout: 50000 });
-      }
+      const confirmStorage = await prepareStorageUpgrade();
       setStartupStatus("正在检查运行环境", "确认便携目录与本地数据位置…", 0.08);
       const setupResult = await preparePortableData({
         paths: runtimePaths,
@@ -649,10 +744,11 @@ if (hasSingleInstanceLock) {
       await waitForHealth();
       setStartupStatus("正在加载工作台", "准备桌面、画布与组件目录…", 0.88);
       writeRuntimeDiagnostics();
+      if (confirmStorage) await confirmStorage();
       await createWindow();
       createTray();
       startDevelopmentReload();
-      if (process.env.AI_OS_UPDATE_ID) writeCandidateStatus(runtimePaths.portableRoot, currentRuntimeName, "health", {serverPid:serverProcess?.pid,localUrl,version:currentVersion});
+      if (!confirmStorage && process.env.AI_OS_UPDATE_ID) writeCandidateStatus(runtimePaths.portableRoot, currentRuntimeName, "health", {serverPid:serverProcess?.pid,localUrl,version:currentVersion});
       delete process.env.AI_OS_UPDATE_ID;
       if (runtimePaths.portableRoot) {
         const migrateLauncher = async () => {
@@ -708,6 +804,11 @@ if (hasSingleInstanceLock) {
       app.once("gpu-info-update", writeRuntimeDiagnostics);
     } catch (error) {
       rememberServerOutput(`\nStartup failed: ${error.message}`);
+      if (process.env.AI_OS_UPDATE_ID) {
+        try { writeCandidateStatus(runtimePaths.portableRoot, currentRuntimeName, "failure", {error:error.message}); } catch {}
+        setStartupStatus("更新未完成", error.message, 1);
+        if (!hiddenLaunch) await delay(1200);
+      }
       if (error?.portableSetup) {
         setStartupStatus("迁移未完成", "保存诊断信息后退出，不会打开空系统…", 1);
         writeRuntimeDiagnostics();
