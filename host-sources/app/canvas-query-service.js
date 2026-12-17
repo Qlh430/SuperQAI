@@ -116,10 +116,36 @@ function createCanvasQueryService({ repository, migrator } = {}) {
     };
   }
 
-  async function getMeta(boardId, projectId = "") {
+  async function getMeta(boardId, projectId = "", userId = "") {
     const ready = await ensureReady(boardId, projectId);
     if (ready.migrating) return ready.migrating;
-    return repository.getBoardMeta(String(boardId));
+    return repository.getBoardMeta(String(boardId), String(userId || ""));
+  }
+
+  async function getOverview(boardId, projectId = "") {
+    const ready = await ensureReady(boardId, projectId);
+    if (ready.migrating) return ready.migrating;
+    try {
+      return await repository.getBoardOverview(String(boardId));
+    } catch (error) {
+      throw mapQueryError(error);
+    }
+  }
+
+  async function listOperationsSince(boardId, query = {}, projectId = "") {
+    const ready = await ensureReady(boardId, projectId);
+    if (ready.migrating) return ready.migrating;
+    const sinceRevision = Math.max(0, Math.trunc(finite(query.sinceRevision, 0)));
+    const limit = Math.max(1, Math.min(500, Math.trunc(finite(query.limit, 200))));
+    try {
+      return await repository.listOperationsSince({
+        boardId: String(boardId),
+        sinceRevision,
+        limit,
+      });
+    } catch (error) {
+      throw mapQueryError(error);
+    }
   }
 
   async function queryViewport(boardId, query, projectId = "") {
@@ -154,6 +180,8 @@ function createCanvasQueryService({ repository, migrator } = {}) {
   return {
     listBoards,
     getMeta,
+    getOverview,
+    listOperationsSince,
     queryViewport,
     async getNode(boardId, nodeId, projectId = "") {
       const ready = await ensureReady(boardId, projectId);

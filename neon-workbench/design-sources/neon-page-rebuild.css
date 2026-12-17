@@ -1165,3 +1165,178 @@ body.canvas-surface-open #aiOsLaunchpad {
 @media (max-width: 520px) {
   #neonEngineSurface .canvas-asset-grid { --canvas-asset-card-gap: 8px; }
 }
+
+/* Global canvas minimap: bottom-left Neon HUD widget matching top-right toolbar tokens. */
+#canvasEditorScreen .canvas-minimap,
+#neonEngineSurface #canvasEditorScreen .canvas-minimap {
+  position: fixed !important;
+  left: 16px !important;
+  bottom: 16px !important;
+  z-index: 2147483001 !important;
+  width: 224px !important;
+  padding: 8px !important;
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 6px !important;
+  border-radius: 12px !important;
+  border: 1px solid var(--neon-border, #34382d) !important;
+  background: color-mix(in srgb, var(--neon-card, #171817) 92%, transparent) !important;
+  color: var(--neon-foreground, #f5f6f0) !important;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, .34) !important;
+  backdrop-filter: blur(14px) !important;
+  -webkit-backdrop-filter: blur(14px) !important;
+  user-select: none !important;
+  touch-action: none !important;
+}
+#canvasEditorScreen .canvas-minimap.is-collapsed,
+#neonEngineSurface #canvasEditorScreen .canvas-minimap.is-collapsed {
+  width: auto !important;
+  min-width: 172px !important;
+  gap: 0 !important;
+  padding: 5px 8px !important;
+}
+#canvasEditorScreen .canvas-minimap.is-collapsed .canvas-minimap-stage,
+#neonEngineSurface #canvasEditorScreen .canvas-minimap.is-collapsed .canvas-minimap-stage {
+  display: none !important;
+}
+#canvasEditorScreen .canvas-minimap-stage,
+#neonEngineSurface #canvasEditorScreen .canvas-minimap-stage {
+  position: relative !important;
+  width: 208px !important;
+  height: 124px !important;
+  border-radius: 8px !important;
+  border: 1px solid color-mix(in srgb, var(--neon-border, #34382d) 85%, transparent) !important;
+  background: var(--neon-input, #111210) !important;
+  overflow: hidden !important;
+  cursor: crosshair !important;
+}
+#canvasEditorScreen .canvas-minimap-stage.is-dragging,
+#neonEngineSurface #canvasEditorScreen .canvas-minimap-stage.is-dragging {
+  cursor: grabbing !important;
+  border-color: color-mix(in srgb, var(--neon-primary, #d5ff40) 55%, var(--neon-border, #34382d)) !important;
+}
+#canvasEditorScreen .canvas-minimap-canvas,
+#neonEngineSurface #canvasEditorScreen .canvas-minimap-canvas {
+  display: block !important;
+  width: 100% !important;
+  height: 100% !important;
+}
+#canvasEditorScreen .canvas-minimap-empty,
+#neonEngineSurface #canvasEditorScreen .canvas-minimap-empty {
+  position: absolute !important;
+  inset: 0 !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  font-size: 12px !important;
+  color: var(--neon-muted-foreground, #aeb2a7) !important;
+  pointer-events: none !important;
+}
+#canvasEditorScreen .canvas-minimap-empty[hidden],
+#neonEngineSurface #canvasEditorScreen .canvas-minimap-empty[hidden] {
+  display: none !important;
+}
+#canvasEditorScreen .canvas-minimap-bar,
+#neonEngineSurface #canvasEditorScreen .canvas-minimap-bar {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 8px !important;
+  min-height: 28px !important;
+}
+#canvasEditorScreen .canvas-minimap-actions,
+#neonEngineSurface #canvasEditorScreen .canvas-minimap-actions {
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 4px !important;
+}
+#canvasEditorScreen .canvas-minimap-btn,
+#neonEngineSurface #canvasEditorScreen .canvas-minimap-btn {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  width: 28px !important;
+  height: 28px !important;
+  padding: 0 !important;
+  border: 1px solid transparent !important;
+  border-radius: 8px !important;
+  background: transparent !important;
+  color: var(--neon-muted-foreground, #aeb2a7) !important;
+  cursor: pointer !important;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease !important;
+}
+#canvasEditorScreen .canvas-minimap-btn svg,
+#neonEngineSurface #canvasEditorScreen .canvas-minimap-btn svg {
+  width: 14px !important;
+  height: 14px !important;
+}
+#canvasEditorScreen .canvas-minimap-btn:hover,
+#neonEngineSurface #canvasEditorScreen .canvas-minimap-btn:hover {
+  background: color-mix(in srgb, var(--neon-primary, #d5ff40) 14%, transparent) !important;
+  color: var(--neon-foreground, #f5f6f0) !important;
+}
+#canvasEditorScreen .canvas-minimap-btn[aria-expanded="true"],
+#neonEngineSurface #canvasEditorScreen .canvas-minimap-btn[aria-expanded="true"] {
+  color: var(--neon-primary, #d5ff40) !important;
+  background: color-mix(in srgb, var(--neon-primary, #d5ff40) 12%, transparent) !important;
+}
+#canvasEditorScreen .canvas-minimap-btn:focus-visible,
+#canvasEditorScreen .canvas-minimap-zoom:focus-visible,
+#neonEngineSurface #canvasEditorScreen .canvas-minimap-btn:focus-visible,
+#neonEngineSurface #canvasEditorScreen .canvas-minimap-zoom:focus-visible {
+  outline: 2px solid var(--neon-ring, #d5ff40) !important;
+  outline-offset: 1px !important;
+}
+#canvasEditorScreen .canvas-minimap-meta,
+#neonEngineSurface #canvasEditorScreen .canvas-minimap-meta {
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 6px !important;
+  margin-left: auto !important;
+}
+#canvasEditorScreen .canvas-minimap-count,
+#neonEngineSurface #canvasEditorScreen .canvas-minimap-count {
+  font-size: 12px !important;
+  color: var(--neon-muted-foreground, #aeb2a7) !important;
+  font-variant-numeric: tabular-nums !important;
+  white-space: nowrap !important;
+}
+#canvasEditorScreen .canvas-minimap-zoom,
+#neonEngineSurface #canvasEditorScreen .canvas-minimap-zoom {
+  min-width: 44px !important;
+  height: 26px !important;
+  padding: 0 6px !important;
+  border: 1px solid transparent !important;
+  border-radius: 6px !important;
+  background: transparent !important;
+  color: var(--neon-foreground, #f5f6f0) !important;
+  font-size: 12px !important;
+  font-weight: 600 !important;
+  font-variant-numeric: tabular-nums !important;
+  text-align: right !important;
+  cursor: pointer !important;
+  transition: background-color 140ms ease, color 140ms ease !important;
+}
+#canvasEditorScreen .canvas-minimap-zoom:hover,
+#neonEngineSurface #canvasEditorScreen .canvas-minimap-zoom:hover {
+  background: color-mix(in srgb, var(--neon-primary, #d5ff40) 14%, transparent) !important;
+  color: var(--neon-primary, #d5ff40) !important;
+}
+@media (max-width: 768px) {
+  #canvasEditorScreen .canvas-minimap,
+  #neonEngineSurface #canvasEditorScreen .canvas-minimap {
+    left: 12px !important;
+    bottom: 52px !important;
+    width: 184px !important;
+    padding: 6px !important;
+  }
+  #canvasEditorScreen .canvas-minimap-stage,
+  #neonEngineSurface #canvasEditorScreen .canvas-minimap-stage {
+    width: 170px !important;
+    height: 100px !important;
+  }
+  #canvasEditorScreen .canvas-minimap-count,
+  #neonEngineSurface #canvasEditorScreen .canvas-minimap-count {
+    display: none !important;
+  }
+}

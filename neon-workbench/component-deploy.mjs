@@ -213,7 +213,7 @@ modules["canvas-light-visual"] = modulePairs(["canvas-representation-host.js"])
 modules["canvas-image-job-repeat"] = [["design-sources/script-before-save-bridge.js", "script.js"]]
 modules["canvas-viewport-resilience"] = [
   ["design-sources/script-before-save-bridge.js", "script.js"],
-  ...modulePairs(["canvas-virtualizer.js", "canvas-representation-host.js", "canvas-scene-layer.js"]),
+  ...modulePairs(["canvas-virtualizer.js", "canvas-representation-host.js", "canvas-scene-layer.js", "canvas-scene-rules.js"]),
   ...["canvas-viewport-data-source.js", "canvas-paged-store.js", "image-loading-rules.js"].map(file => [`../host-sources/app/${file}`, file]),
 ]
 modules["canvas-text-scroll"] = modulePairs(["canvas-representation-host.js", "canvas-node-visuals.js"])
@@ -423,7 +423,7 @@ modules["release-host-sync"] = [
   "workflows/klein-adaptive-lighting-relight.json",
   "canvas-agent-conversation-store.js", "canvas-agent-core.js", "canvas-agent-http-api.js",
   "canvas-agent-runtime.js", "canvas-agent-conversation.js", "canvas-agent-capabilities.js", "skills/canvas-agent-core/SKILL.md",
-  "canvas-query-service.js",
+  "canvas-query-service.js", "canvas-repository.js",
   "skill-registry.js", "skill-http-api.js", "skill-import-manager.js",
   ...["edit-image", "generate-image", "upscale-image", "product-refinement", "ecommerce-image-set", "social-media-pack", "rewrite"]
     .map(id => `skills/${id}/SKILL.md`),
@@ -438,7 +438,7 @@ modules["release-host-sync"] = [
   "flora-generator-composer.js",
   "system-db.js", "canvas-storage-http-api.js", "resource-access.js", "curated-asset-service.js",
   "canvas-media-gc-service.js", "image-thumbnail-store.js",
-  "canvas-db-worker.js",
+  "canvas-db-worker.js", "canvas-scene-rules.js",
 ])).concat(
   ["SKILL.md", "agent.skill.json", "interaction.json", "references/photography-methods.md", "references/visual-method-catalog.md", "assets/cover.png"]
     .map(file => [

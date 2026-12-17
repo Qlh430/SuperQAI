@@ -42,6 +42,16 @@ let database = new DatabaseSync(dbPath, {
 });
 configureDatabase(database);
 initializeSchema(database);
+database.exec(`
+  CREATE TABLE IF NOT EXISTS board_user_viewports (
+    board_pk INTEGER NOT NULL,
+    user_id TEXT NOT NULL,
+    viewport_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (board_pk, user_id),
+    FOREIGN KEY (board_pk) REFERENCES boards(pk) ON DELETE CASCADE
+  );
+`);
 
 const statementCache = new Map();
 const viewportPageCache = new Map();
@@ -828,13 +838,107 @@ const handlers = {
     return rows.map(toBoardMeta);
   },
 
-  getBoardMeta({ boardId } = {}) {
+  getBoardMeta({ boardId, userId } = {}) {
     const board = boardRow(boardId);
     const counts = prepare(`
       SELECT (SELECT COUNT(*) FROM nodes WHERE board_pk = ?) AS node_count,
              (SELECT COUNT(*) FROM connections WHERE board_pk = ?) AS connection_count
     `).get(board.pk, board.pk);
-    return toBoardMeta({ ...board, ...counts });
+    let viewportJson = board.viewport_json;
+    const normalizedUserId = String(userId || "").trim();
+    if (normalizedUserId) {
+      const userViewport = prepare(`
+        SELECT viewport_json FROM board_user_viewports WHERE board_pk = ? AND user_id = ?
+      `).get(board.pk, normalizedUserId);
+      if (userViewport?.viewport_json) viewportJson = userViewport.viewport_json;
+    }
+    return toBoardMeta({ ...board, ...counts, viewport_json: viewportJson });
+  },
+
+  setUserViewport({ boardId, userId, viewport } = {}) {
+    const board = boardRow(boardId);
+    const normalizedUserId = requiredId(userId, "User");
+    const nextViewport = {
+      x: finiteNumber(viewport?.x, 0, "Viewport x"),
+      y: finiteNumber(viewport?.y, 0, "Viewport y"),
+      scale: Math.max(0.01, Math.min(8, finiteNumber(viewport?.scale, 1, "Viewport scale"))),
+    };
+    const timestamp = nowIso();
+    prepare(`
+      INSERT INTO board_user_viewports(board_pk, user_id, viewport_json, updated_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(board_pk, user_id) DO UPDATE SET
+        viewport_json = excluded.viewport_json,
+        updated_at = excluded.updated_at
+    `).run(board.pk, normalizedUserId, JSON.stringify(nextViewport), timestamp);
+    return { boardId: board.external_id, viewport: nextViewport };
+  },
+
+  listOperationsSince({ boardId, sinceRevision = 0, limit = 200 } = {}) {
+    const board = boardRow(boardId);
+    const currentRevision = Number(board.revision || 0);
+    const since = Math.max(0, Math.trunc(Number(sinceRevision) || 0));
+    const maxRevisions = Math.max(1, Math.min(500, Math.trunc(Number(limit) || 200)));
+    if (since >= currentRevision) {
+      return { boardRevision: currentRevision, operations: [], fullRefreshRequired: false };
+    }
+    const gap = currentRevision - since;
+    if (gap > maxRevisions) {
+      return { boardRevision: currentRevision, operations: [], fullRefreshRequired: true };
+    }
+    const rows = prepare(`
+      SELECT base_revision, request_json
+        FROM board_operations
+       WHERE board_pk = ? AND base_revision >= ? AND base_revision < ?
+       ORDER BY base_revision ASC, pk ASC
+    `).all(board.pk, since, currentRevision);
+    const coveredRevisions = new Set();
+    const operations = [];
+    for (const row of rows) {
+      coveredRevisions.add(Number(row.base_revision));
+      const parsed = parseJson(row.request_json, null);
+      if (parsed && typeof parsed === "object") operations.push(parsed);
+    }
+    if (coveredRevisions.size < gap) {
+      return { boardRevision: currentRevision, operations: [], fullRefreshRequired: true };
+    }
+    return { boardRevision: currentRevision, operations, fullRefreshRequired: false };
+  },
+
+  getBoardOverview({ boardId } = {}) {
+    const board = boardRow(boardId);
+    const statement = prepare(`
+      SELECT external_id, kind, x, y, width, height
+        FROM nodes
+       WHERE board_pk = ?
+       ORDER BY z_order, pk
+       LIMIT 5000
+    `);
+    statement.setReturnArrays(true);
+    const rows = statement.all(board.pk);
+    let left = Infinity;
+    let top = Infinity;
+    let right = -Infinity;
+    let bottom = -Infinity;
+    const items = [];
+    for (const [id, kind, rawX, rawY, rawW, rawH] of rows) {
+      const x = Number(rawX) || 0;
+      const y = Number(rawY) || 0;
+      const w = Math.max(1, Number(rawW) || 320);
+      const h = Math.max(1, Number(rawH) || 240);
+      if (x < left) left = x;
+      if (y < top) top = y;
+      if (x + w > right) right = x + w;
+      if (y + h > bottom) bottom = y + h;
+      items.push([String(id), String(kind || "image"), Math.round(x), Math.round(y), Math.round(w), Math.round(h)]);
+    }
+    const bounds = items.length ? { left, top, right, bottom } : null;
+    return {
+      boardRevision: Number(board.revision || 0),
+      nodeCount: items.length,
+      bounds,
+      items,
+    };
   },
 
   boardsReferencingMedia({ source } = {}) {

@@ -93,8 +93,20 @@ function createCanvasRepository({
     return invoke("listBoards", params);
   }
 
-  function getBoardMeta(boardId) {
-    return invoke("getBoardMeta", { boardId });
+  function getBoardMeta(boardId, userId = "") {
+    return invoke("getBoardMeta", userId ? { boardId, userId } : { boardId });
+  }
+
+  function setUserViewport(input) {
+    return invoke("setUserViewport", input);
+  }
+
+  function listOperationsSince(input) {
+    return invoke("listOperationsSince", input);
+  }
+
+  function getBoardOverview(boardId) {
+    return invoke("getBoardOverview", { boardId });
   }
 
   function getBoardState(boardId) {
@@ -172,6 +184,9 @@ function createCanvasRepository({
     createBoard,
     listBoards,
     getBoardMeta,
+    setUserViewport,
+    listOperationsSince,
+    getBoardOverview,
     getBoardState,
     setBoardProject,
     applyOperations,

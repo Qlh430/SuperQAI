@@ -582,6 +582,21 @@ const canvasImageImportJobs = new Map();
 const canvasImportedImageLinks = new Map();
 const canvasApiVideoWatchers = new Map();
 const canvasImageToolJobs = new Map();
+const canvasOverviewMap = new Map();
+const canvasMinimapState = {
+  boardId: "",
+  loaded: false,
+  loadingPromise: null,
+  collapsed: false,
+  dragging: false,
+  renderFrame: 0,
+  worldBounds: null,
+  scale: 1,
+  offsetX: 0,
+  offsetY: 0,
+  width: 208,
+  height: 124,
+};
 let canvasVirtualBoard = null;
 let canvasVirtualRestoreContext = null;
 let canvasPendingRestoreRefsBoardId = "";
@@ -5395,7 +5410,7 @@ function ensureCanvasMarkup() {
           <span class="canvas-presence-label" id="canvasPresenceLabel"></span>
         </div>
         <button id="canvasNew" class="text-action primary-dark" type="button">＋ 新建画布</button>
-        <button id="canvasReset" class="text-action" type="button">复位</button>
+        <button id="canvasReset" class="text-action" type="button" title="复位视角：一键居中显示全部画布内容">复位</button>
         <button id="canvasArrange" class="text-action" type="button" title="一键整理：按连线顺序从左到右排列节点；选中两个以上节点时只整理选中的">整理</button>
         <button id="canvasClear" class="text-action" type="button">清空</button>
       </div>
@@ -5403,6 +5418,23 @@ function ensureCanvasMarkup() {
         <span id="canvasZoom">100%</span>
         <span>Ctrl 框选 · 中键拖动画布 · 滚轮缩放 · 右键或双击空白处打开菜单</span>
       </div>
+      <aside class="canvas-minimap" id="canvasMinimap" aria-label="画布全局预览小地图">
+        <div class="canvas-minimap-stage" id="canvasMinimapStage">
+          <canvas id="canvasMinimapCanvas" class="canvas-minimap-canvas" width="208" height="124" aria-label="点击或拖动预览图定位画布"></canvas>
+          <span class="canvas-minimap-empty" id="canvasMinimapEmpty" hidden>暂无节点</span>
+        </div>
+        <div class="canvas-minimap-bar">
+          <div class="canvas-minimap-actions">
+            <button type="button" class="canvas-minimap-btn" id="canvasMinimapToggle" aria-expanded="true" aria-label="折叠小地图" title="折叠 / 展开小地图"><i data-lucide="map" aria-hidden="true"></i></button>
+            <button type="button" class="canvas-minimap-btn" id="canvasMinimapFit" aria-label="居中适配全图" title="居中适配全图"><i data-lucide="maximize-2" aria-hidden="true"></i></button>
+            <button type="button" class="canvas-minimap-btn" id="canvasMinimapOneToOne" aria-label="缩放到 100%" title="缩放到 100%"><i data-lucide="scan" aria-hidden="true"></i></button>
+          </div>
+          <span class="canvas-minimap-meta">
+            <span class="canvas-minimap-count" id="canvasMinimapCount">0 节点</span>
+            <button type="button" class="canvas-minimap-zoom" id="canvasMinimapZoom" title="点击重置为 100%">100%</button>
+          </span>
+        </div>
+      </aside>
       <div class="canvas-board-loading" id="canvasBoardLoading" role="status" aria-live="polite" aria-busy="true" hidden>
         <div class="canvas-board-loading-card">
           <span class="canvas-board-loading-spinner" aria-hidden="true"></span>
@@ -5718,9 +5750,11 @@ function initializeCanvasBoard() {
   window.CanvasFeatureRegistry?.syncControls();
   ensureCanvasSceneLayer();
   getCachedCanvasViewportSize(viewport);
+  initializeCanvasMinimap();
   window.addEventListener("resize", () => {
     renderCanvasSceneLayer();
     canvasVirtualizer.schedule();
+    scheduleCanvasMinimapRender();
   });
   initializeCanvasImageActions(viewport, nodeImageInput);
 
@@ -5830,8 +5864,7 @@ function initializeCanvasBoard() {
     }
   });
   document.querySelector("#canvasReset")?.addEventListener("click", () => {
-    resetCanvasView();
-    scheduleCanvasViewportSave();
+    void fitCanvasViewToContent({ saveViewport: true });
   });
   document.querySelector("#canvasArrange")?.addEventListener("click", arrangeCanvasNodes);
   document.querySelector("#canvasClear")?.addEventListener("click", () => {
@@ -21131,7 +21164,7 @@ function removeCanvasNodeModels(ids) {
   });
 }
 
-function clearCanvasPlane() {
+function clearCanvasPlane({ preserveTextures = false } = {}) {
   for (const job of canvasImageImportJobs.values()) disposeCanvasImageImport(job);
   canvasImportedImageLinks.clear();
   window.FloraNodeTags?.close();
@@ -21149,7 +21182,7 @@ function clearCanvasPlane() {
   canvasAppliedViewport = null;
   window.CanvasAppliedViewport = null;
   canvasConnectionRenderSignature = "";
-  canvasWarmedThumbnailSources.clear();
+  if (!preserveTextures) canvasWarmedThumbnailSources.clear();
   if (canvasThumbnailSweepTimer) window.clearTimeout(canvasThumbnailSweepTimer);
   canvasThumbnailSweepTimer = 0;
   if (canvasSceneTextureRenderTimer) clearTimeout(canvasSceneTextureRenderTimer);
@@ -21188,13 +21221,29 @@ function clearCanvasPlane() {
     canvasMediaScheduler.cancelKey(entry.originalTaskKey);
     canvasMediaScheduler.cancelKey(entry.fallbackTaskKey);
   }
-  canvasSceneTextureCache.clear();
-  canvasImageDimensions.clear();
+  if (!preserveTextures) {
+    canvasSceneTextureCache.clear();
+    canvasImageDimensions.clear();
+  } else {
+    for (const [key, entry] of canvasSceneTextureCache) {
+      if (entry?.state !== "ready") canvasSceneTextureCache.delete(key);
+    }
+    while (canvasSceneTextureCache.size > 512) {
+      const oldest = canvasSceneTextureCache.keys().next().value;
+      if (!oldest) break;
+      canvasSceneTextureCache.delete(oldest);
+    }
+  }
   canvasSceneOriginalDemand.clear();
   canvasConnectionPortPointCache.clear();
   document.querySelector("#infiniteCanvas")?.classList.remove("has-scene-layer");
   canvasPersistedNodes.clear();
   canvasPersistedConnections.clear();
+  canvasOverviewMap.clear();
+  canvasMinimapState.boardId = "";
+  canvasMinimapState.loaded = false;
+  canvasMinimapState.loadingPromise = null;
+  scheduleCanvasMinimapRender();
   canvasIncomingOutputCache.clear();
   canvasVisibleConnectionBaselineIds = new Set();
   canvasVirtualBoard = null;
@@ -21554,7 +21603,10 @@ function applyCanvasOperationLocally(operation) {
     }
     scheduleCanvasConnectionRender();
   }
+  if (operation.type === "node.upsert" && operation.after) syncCanvasOverviewNode(operation.after);
+  else if (operation.type === "node.delete") removeCanvasOverviewNode(operation.entityId || operation.before?.id);
   scheduleCanvasSceneRender();
+  scheduleCanvasMinimapRender();
   dispatchCanvasSelectionChange();
 }
 
@@ -21589,6 +21641,9 @@ function stageCanvasOperation(operation, options = {}) {
     // Views that show referenced materials read their current output through the index.
     window.dispatchEvent(new CustomEvent("canvas:material-candidate-changed", { detail: { nodeId: entityId } }));
   }
+  if (next.type === "node.upsert" && next.after) syncCanvasOverviewNode(next.after);
+  else if (next.type === "node.delete") removeCanvasOverviewNode(entityId);
+  scheduleCanvasMinimapRender();
   canvasState.hasUnsavedChanges = true;
   clearTimeout(canvasState.saveTimer);
   canvasState.saveTimer = setTimeout(saveCanvasBoardNow, 500);
@@ -21994,24 +22049,90 @@ function applyCanvasCollabOperations(operations) {
  * board is re-read from the server instead of guessing at the missing state;
  * local work is flushed first so nothing the user just did is thrown away.
  */
+/**
+ * Incrementally pulls missed collaboration operations from the server log so a
+ * revision gap or reconnect never destroys decoded textures or moves the user's
+ * camera. Falls back to non-destructive reload only when history is too far
+ * behind (`fullRefreshRequired`).
+ */
+async function syncCanvasCollabGap() {
+  const boardId = String(canvasState.activeBoardId || "");
+  if (!boardId || canvasState.boardOpening) return { ok: false, fullRefreshRequired: false };
+  if (canvasCollabState.syncPromise) return canvasCollabState.syncPromise;
+  const run = (async () => {
+    const sinceRevision = Math.max(0, Number(canvasState.activeBoardRevision || 0));
+    const response = await fetch(
+      `${CANVAS_BOARDS_API_URL}/${encodeURIComponent(boardId)}/operations?sinceRevision=${encodeURIComponent(sinceRevision)}&limit=200`,
+      { cache: "no-store" },
+    );
+    const data = await response.json().catch(() => ({}));
+    if (String(canvasState.activeBoardId || "") !== boardId) {
+      return { ok: false, fullRefreshRequired: false };
+    }
+    if (!response.ok) {
+      return { ok: false, fullRefreshRequired: true, status: response.status, error: data.error || "" };
+    }
+    if (data.fullRefreshRequired) {
+      return { ok: false, fullRefreshRequired: true, boardRevision: Number(data.boardRevision || 0) };
+    }
+    const operations = Array.isArray(data.operations) ? data.operations : [];
+    const applied = operations.length ? applyCanvasCollabOperations(operations) : 0;
+    const nextRevision = Number(data.boardRevision);
+    if (Number.isFinite(nextRevision) && nextRevision > Number(canvasState.activeBoardRevision || 0)) {
+      canvasState.activeBoardRevision = nextRevision;
+      canvasPagedStore.boardRevision = nextRevision;
+    }
+    if (applied > 0) {
+      if (canvasPagedStore.scenePage && operations.some(op => String(op?.type || "").startsWith("node."))) {
+        canvasViewportDataSource.lastFulfilled = null;
+        canvasPagedStore.loadedRects.length = 0;
+        canvasVirtualizer.schedule();
+      }
+      scheduleCanvasSceneRender();
+      setCanvasStatus("已同步协作者的改动");
+    }
+    return { ok: true, applied, fullRefreshRequired: false, boardRevision: Number(canvasState.activeBoardRevision || 0) };
+  })();
+  canvasCollabState.syncPromise = run;
+  try {
+    return await run;
+  } finally {
+    if (canvasCollabState.syncPromise === run) canvasCollabState.syncPromise = null;
+  }
+}
+
+/**
+ * Syncs the active board with collaborators. First tries incremental operation
+ * catch-up; when a full viewport refresh is truly needed, reloads in place
+ * while preserving decoded thumbnail textures and the user's own viewport.
+ */
 async function reloadCanvasBoardForCollaboration(reason = "") {
   const boardId = String(canvasState.activeBoardId || "");
   if (!boardId || canvasCollabState.reloading || canvasState.boardOpening) return false;
+  if (reason !== "force-full") {
+    const caught = await syncCanvasCollabGap().catch(() => ({ ok: false, fullRefreshRequired: true }));
+    if (caught.ok) return true;
+    if (!caught.fullRefreshRequired) return false;
+  }
   canvasCollabState.reloading = true;
   try {
     await flushCanvasOperations().catch(() => {});
-    const response = await fetch(`${CANVAS_BOARDS_API_URL}?scope=all`);
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.error || "画布重新同步失败");
-    updateCanvasBoardStores(data);
-    const board = canvasState.boards.find((item) => String(item.id) === boardId);
-    if (!board) {
+    const metaResponse = await fetch(`${CANVAS_BOARDS_API_URL}/${encodeURIComponent(boardId)}/meta`, { cache: "no-store" });
+    if (metaResponse.status === 403 || metaResponse.status === 404) {
       setCanvasStatus("画布已不可用，可能已被删除或取消共享。");
       await showCanvasLibrary({ reload: true });
       return false;
     }
-    const restored = await openCanvasBoardFromHistory(board);
-    if (restored) setCanvasStatus(reason ? `已同步协作者的改动（${reason}）` : "已同步协作者的改动");
+    const meta = await metaResponse.json().catch(() => ({}));
+    if (!metaResponse.ok) throw new Error(meta.error || "画布重新同步失败");
+    const baseBoard = canvasState.boards.find((item) => String(item.id) === boardId) || canvasVirtualBoard || { id: boardId };
+    const mergedBoard = { ...baseBoard, ...meta, id: boardId };
+    const restored = await openCanvasBoardFromHistory(mergedBoard, {
+      preserveViewport: true,
+      preserveTextures: true,
+      silent: true,
+    });
+    if (restored) setCanvasStatus("已同步协作者的改动");
     return restored;
   } catch (error) {
     setCanvasStatus(`画布同步失败：${error.message}`);
@@ -22028,7 +22149,7 @@ function handleCanvasCollabPatch(message) {
   const local = Number(canvasState.activeBoardRevision || 0);
   if (Number.isFinite(revision) && revision <= local) return;
   if (Number.isFinite(revision) && revision > local + 1) {
-    void reloadCanvasBoardForCollaboration("版本断层");
+    void reloadCanvasBoardForCollaboration();
     return;
   }
   const applied = applyCanvasCollabOperations(message.operations);
@@ -22044,7 +22165,7 @@ function handleCanvasCollabBoard(message) {
   const actor = canvasCollabUserName(message.actor);
   if (message.state === "trashed") setCanvasStatus(`${actor} 把这张画布移入了回收站`);
   else if (message.state === "deleted") setCanvasStatus(`${actor} 永久删除了这张画布`);
-  else if (message.state === "refresh") void reloadCanvasBoardForCollaboration("内容较大");
+  else if (message.state === "refresh") void reloadCanvasBoardForCollaboration("force-full");
 }
 
 function ensureCanvasCollabClient(boardId) {
@@ -22063,7 +22184,7 @@ function ensureCanvasCollabClient(boardId) {
       if (!users.length) clearCanvasCollabCursors();
       const revision = Number(info?.revision);
       if (Number.isFinite(revision) && revision > Number(canvasState.activeBoardRevision || 0)) {
-        void reloadCanvasBoardForCollaboration("他人改动");
+        void reloadCanvasBoardForCollaboration();
       }
     },
     onCursor: (cursor) => renderCanvasCollabCursor(cursor),
@@ -22158,11 +22279,15 @@ async function flushCanvasOperations(options = {}) {
     let sent = await send();
     for (let conflictAttempt = 1; sent.response.status === 409 && conflictAttempt <= 4; conflictAttempt += 1) {
       if (String(canvasState.activeBoardId || "") !== boardId) break;
-      const metaResponse = await fetch(`${CANVAS_BOARDS_API_URL}/${encodeURIComponent(boardId)}/meta`);
-      const meta = await metaResponse.json().catch(() => ({}));
-      if (!metaResponse.ok || String(canvasState.activeBoardId || "") !== boardId) break;
-      canvasState.activeBoardRevision = Number(meta.revision || 0);
-      canvasPagedStore.boardRevision = canvasState.activeBoardRevision;
+      const caught = await syncCanvasCollabGap().catch(() => ({ ok: false }));
+      if (String(canvasState.activeBoardId || "") !== boardId) break;
+      if (!caught.ok) {
+        const metaResponse = await fetch(`${CANVAS_BOARDS_API_URL}/${encodeURIComponent(boardId)}/meta`, { cache: "no-store" });
+        const meta = await metaResponse.json().catch(() => ({}));
+        if (!metaResponse.ok || String(canvasState.activeBoardId || "") !== boardId) break;
+        canvasState.activeBoardRevision = Number(meta.revision || 0);
+        canvasPagedStore.boardRevision = canvasState.activeBoardRevision;
+      }
       if (conflictAttempt > 1) {
         await new Promise((resolve) => setTimeout(resolve, conflictAttempt * 35 + Math.floor(Math.random() * 25)));
         if (String(canvasState.activeBoardId || "") !== boardId) break;
@@ -22223,8 +22348,11 @@ async function saveCanvasBoardNow({ recordUndo = true, throwOnError = false } = 
     canvasState.saveTimer = setTimeout(() => saveCanvasBoardNow({ recordUndo }), 500);
     return;
   }
-  clearTimeout(canvasViewportSaveTimer);
-  canvasViewportSaveTimer = 0;
+  if (canvasViewportSaveTimer) {
+    clearTimeout(canvasViewportSaveTimer);
+    canvasViewportSaveTimer = 0;
+    void flushCanvasViewportSave({ keepalive: true });
+  }
   if (!canvasState.activeBoardId && !hasCanvasContent()) {
     canvasState.hasUnsavedChanges = false;
     return;
@@ -22276,19 +22404,28 @@ function dispatchCanvasBoardChanged(options = {}) {
   } }));
 }
 
+async function flushCanvasViewportSave({ keepalive = false } = {}) {
+  const boardId = String(canvasState.activeBoardId || "");
+  if (!boardId || !canvasState.activeBoardPersisted || canvasState.isRestoring) return;
+  try {
+    await fetch(`${CANVAS_BOARDS_API_URL}/${encodeURIComponent(boardId)}/viewport`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ viewport: { x: canvasState.x, y: canvasState.y, scale: canvasState.scale } }),
+      keepalive: Boolean(keepalive),
+    });
+  } catch {
+    // Personal viewport persistence is best-effort and never blocks board editing.
+  }
+}
+
 function scheduleCanvasViewportSave() {
-  if (canvasState.isRestoring || isActiveCanvasBoardReadOnly()) return;
-  stageCanvasOperation({
-    type: "board.patch",
-    entityId: String(canvasState.activeBoardId || ""),
-    before: null,
-    after: { viewport: { x: canvasState.x, y: canvasState.y, scale: canvasState.scale } },
-  });
+  if (canvasState.isRestoring || !canvasState.activeBoardId || !canvasState.activeBoardPersisted) return;
   clearTimeout(canvasViewportSaveTimer);
   canvasViewportSaveTimer = window.setTimeout(() => {
     canvasViewportSaveTimer = 0;
-    saveCanvasBoardNow();
-  }, 300);
+    void flushCanvasViewportSave();
+  }, 450);
 }
 
 function scheduleCanvasSave(node = null) {
@@ -22300,6 +22437,9 @@ function scheduleCanvasSave(node = null) {
   }
   const scoped = window.NeonCanvasPerformanceFlags?.dirtySave !== false && node?.dataset?.id;
   collectCanvasDirtyOperations({ nodeIds: scoped ? new Set([String(node.dataset.id)]) : null });
+  if (next.type === "node.upsert" && next.after) syncCanvasOverviewNode(next.after);
+  else if (next.type === "node.delete") removeCanvasOverviewNode(entityId);
+  scheduleCanvasMinimapRender();
   canvasState.hasUnsavedChanges = true;
   clearTimeout(canvasState.saveTimer);
   canvasState.saveTimer = setTimeout(saveCanvasBoardNow, 500);
@@ -22322,8 +22462,11 @@ function flushCanvasSave() {
   if (canvasState.isRestoring || isActiveCanvasBoardReadOnly()) return;
   if (!canvasState.hasUnsavedChanges && !canvasPagedStore.getPendingOperations().length) return;
   clearTimeout(canvasState.saveTimer);
-  clearTimeout(canvasViewportSaveTimer);
-  canvasViewportSaveTimer = 0;
+  if (canvasViewportSaveTimer) {
+    clearTimeout(canvasViewportSaveTimer);
+    canvasViewportSaveTimer = 0;
+    void flushCanvasViewportSave({ keepalive: true });
+  }
   if (!canvasState.activeBoardId && !hasCanvasContent()) {
     canvasState.hasUnsavedChanges = false;
     return;
@@ -22848,6 +22991,8 @@ function completeCanvasBoardRestore(context, { refsAlreadyRefreshed = false } = 
   scheduleCanvasImageQualityUpdate();
   warmCanvasViewportThumbnails();
   scheduleCanvasThumbnailSweep();
+  void fetchCanvasBoardOverview(canvasState.activeBoardId);
+  scheduleCanvasMinimapRender();
   if (context.migratedLegacyCount) scheduleCanvasSave();
   if (!canvasState.isUndoing) resetCanvasUndoHistory();
   setCanvasStatus(`已打开：${canvasState.activeBoardTitle}`);
@@ -22977,7 +23122,7 @@ async function mountCanvasBoardViewportProgressively() {
   // first paint instead of blocking input until the overscan area is mounted.
 }
 
-async function openCanvasBoardFromHistory(board) {
+async function openCanvasBoardFromHistory(board, { preserveViewport = false, preserveTextures = false, silent = false } = {}) {
   if (!board || canvasState.boardOpening) return false;
   hideCanvasBoardMenu();
   if (Array.isArray(board.nodes)) {
@@ -23020,20 +23165,26 @@ async function openCanvasBoardFromHistory(board) {
     }
   }
 
+  const savedViewport = preserveViewport
+    ? { x: canvasState.x, y: canvasState.y, scale: canvasState.scale }
+    : null;
+  const savedSelection = preserveViewport ? new Set(canvasState.selectedIds) : null;
   canvasState.boardOpening = true;
   canvasState.isRestoring = true;
   canvasState.activeBoardId = String(board.id);
   canvasState.activeBoardTitle = board.title || "未命名画布";
-  showCanvasEditor();
-  setCanvasBoardLoading(true, { title: canvasState.activeBoardTitle, progress: 0 });
+  if (!silent) {
+    showCanvasEditor();
+    setCanvasBoardLoading(true, { title: canvasState.activeBoardTitle, progress: 0 });
+  }
   try {
     // The library list can remain cached while this board is edited. Reload
     // metadata before hydration so newly saved/custom labels survive reopening.
-    const metaResponse = await fetch(`${CANVAS_BOARDS_API_URL}/${encodeURIComponent(board.id)}/meta`);
+    const metaResponse = await fetch(`${CANVAS_BOARDS_API_URL}/${encodeURIComponent(board.id)}/meta`, { cache: "no-store" });
     const meta = await metaResponse.json().catch(() => ({}));
     if (!metaResponse.ok) throw new Error(meta.error || "画布标签与设置读取失败，请重试。");
     board = { ...board, ...meta };
-    clearCanvasPlane();
+    clearCanvasPlane({ preserveTextures });
     canvasState.activeBoardId = String(board.id);
     canvasState.activeBoardTitle = board.title || "未命名画布";
     canvasState.activeBoardCreatedAt = board.createdAt || new Date().toISOString();
@@ -23041,7 +23192,7 @@ async function openCanvasBoardFromHistory(board) {
     canvasState.activeBoardPersisted = true;
     canvasState.activeBoardCanWrite = resolveCanvasBoardCanWrite(board);
     canvasPagedStore.boardRevision = canvasState.activeBoardRevision;
-    Object.assign(canvasState, CanvasViewRules.normalizeViewport(board.viewport));
+    Object.assign(canvasState, CanvasViewRules.normalizeViewport(savedViewport || board.viewport));
     canvasVirtualBoard = board;
     window.FloraNodeTags?.hydrate(board);
     canvasVirtualRestoreContext = { maxId: 0, legacyResults: [], migratedLegacyCount: 0 };
@@ -23051,22 +23202,32 @@ async function openCanvasBoardFromHistory(board) {
       const { mountRect } = canvasVirtualizer.getRects();
       page = await requestCanvasViewportPage({ ...mountRect, scale: canvasState.scale });
       if (page?.state === "migrating") {
-        updateCanvasBoardLoading(page.progress || { phase: "nodes", completed: 0, total: 1 });
+        if (!silent) updateCanvasBoardLoading(page.progress || { phase: "nodes", completed: 0, total: 1 });
         await new Promise((resolve) => setTimeout(resolve, 100));
       }
     } while (page?.state === "migrating" && canvasState.activeBoardId === String(board.id));
     await mountCanvasBoardViewportProgressively();
+    if (savedSelection && savedSelection.size) {
+      for (const id of savedSelection) {
+        if (canvasVirtualStore.has(id) || canvasPagedStore.scenePage?.visualNodes?.some?.(n => String(n.id) === String(id))) {
+          canvasState.selectedIds.add(String(id));
+        }
+      }
+      if (canvasState.selectedIds.size) updateCanvasSelectionFrame();
+    }
     completeCanvasBoardRestore(canvasVirtualRestoreContext);
-    updateCanvasBoardLoading({ phase: "complete" });
+    if (!silent) updateCanvasBoardLoading({ phase: "complete" });
     return true;
   } catch (error) {
     canvasState.isRestoring = false;
-    prepareBlankCanvasLanding();
-    await showCanvasLibrary({ reload: false });
-    setCanvasStatus(`画布打开失败：${error.message}`);
+    if (!silent) {
+      prepareBlankCanvasLanding();
+      await showCanvasLibrary({ reload: false });
+      setCanvasStatus(`画布打开失败：${error.message}`);
+    }
     return false;
   } finally {
-    setCanvasBoardLoading(false);
+    if (!silent) setCanvasBoardLoading(false);
     canvasState.boardOpening = false;
   }
 }
@@ -32147,7 +32308,10 @@ function applyCanvasTransformNow() {
   const zoom = document.querySelector("#canvasZoom");
   const zoomLabel = CanvasViewRules.scaleLabel(canvasState.scale);
   if (zoom && zoom.textContent !== zoomLabel) zoom.textContent = zoomLabel;
+  const minimapZoom = document.querySelector("#canvasMinimapZoom");
+  if (minimapZoom && minimapZoom.textContent !== zoomLabel) minimapZoom.textContent = zoomLabel;
   reprojectCanvasSceneLayer();
+  scheduleCanvasMinimapRender();
   updateCanvasSelectionFrame();
   window.FloraGeneratorComposer?.syncViewport?.();
   const toolNode = canvasImageToolInteraction?.node;
@@ -32183,9 +32347,434 @@ function applyCanvasTransform() {
   scheduleCanvasTransform();
 }
 
+function syncCanvasOverviewNode(model) {
+  if (!model || typeof model !== "object") return;
+  const id = String(model.id || "");
+  if (!id) return;
+  const fallback = window.CanvasVirtualizationRules?.getDefaultNodeSize?.(model.kind) || { width: 320, height: 240 };
+  const x = Number(model.x);
+  const y = Number(model.y);
+  const width = Number(model.width) > 0 ? Number(model.width) : fallback.width;
+  const height = Number(model.height) > 0 ? Number(model.height) : fallback.height;
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+  canvasOverviewMap.set(id, {
+    id,
+    kind: String(model.kind || "image"),
+    x,
+    y,
+    width: Math.max(1, width),
+    height: Math.max(1, height),
+  });
+}
+
+function removeCanvasOverviewNode(id) {
+  const key = String(id || "");
+  if (!key) return;
+  canvasOverviewMap.delete(key);
+}
+
+async function fetchCanvasBoardOverview(boardId) {
+  const id = String(boardId || "");
+  if (!id || !canvasState.activeBoardPersisted) return null;
+  if (canvasMinimapState.boardId === id && canvasMinimapState.loadingPromise) {
+    return canvasMinimapState.loadingPromise;
+  }
+  const run = (async () => {
+    try {
+      const response = await fetch(`${CANVAS_BOARDS_API_URL}/${encodeURIComponent(id)}/overview`, { cache: "no-store" });
+      if (!response.ok) return null;
+      const data = await response.json().catch(() => ({}));
+      if (String(canvasState.activeBoardId || "") !== id) return null;
+      if (Array.isArray(data.items)) {
+        canvasOverviewMap.clear();
+        for (const tuple of data.items) {
+          if (!Array.isArray(tuple) || tuple.length < 6) continue;
+          const [nodeId, kind, x, y, width, height] = tuple;
+          canvasOverviewMap.set(String(nodeId), {
+            id: String(nodeId),
+            kind: String(kind || "image"),
+            x: Number(x) || 0,
+            y: Number(y) || 0,
+            width: Math.max(1, Number(width) || 320),
+            height: Math.max(1, Number(height) || 240),
+          });
+        }
+        // Keep any newly created/moved local mounted nodes authoritative on top of overview.
+        for (const model of canvasVirtualStore.values()) syncCanvasOverviewNode(model);
+        canvasMinimapState.boardId = id;
+        canvasMinimapState.loaded = true;
+        scheduleCanvasMinimapRender();
+      }
+      return data;
+    } catch {
+      return null;
+    }
+  })();
+  canvasMinimapState.boardId = id;
+  canvasMinimapState.loadingPromise = run;
+  try {
+    return await run;
+  } finally {
+    if (canvasMinimapState.loadingPromise === run) canvasMinimapState.loadingPromise = null;
+  }
+}
+
+function getCanvasOverviewEntries() {
+  const merged = new Map();
+  for (const [id, entry] of canvasOverviewMap) merged.set(id, entry);
+  const sceneNodes = canvasPagedStore.scenePage?.visualNodes;
+  if (Array.isArray(sceneNodes)) {
+    for (const node of sceneNodes) {
+      const id = String(node?.id || "");
+      if (!id) continue;
+      merged.set(id, {
+        id,
+        kind: String(node.kind || "image"),
+        x: Number(node.x) || 0,
+        y: Number(node.y) || 0,
+        width: Math.max(1, Number(node.width) || 320),
+        height: Math.max(1, Number(node.height) || 240),
+      });
+    }
+  }
+  for (const model of canvasVirtualStore.values()) {
+    const id = String(model?.id || "");
+    if (!id) continue;
+    const mounted = getCanvasNode(id);
+    const x = mounted ? Number(mounted.dataset.x ?? model.x) : Number(model.x);
+    const y = mounted ? Number(mounted.dataset.y ?? model.y) : Number(model.y);
+    const width = mounted ? Number(mounted.dataset.width || mounted.offsetWidth || model.width) : Number(model.width);
+    const height = mounted ? Number(mounted.dataset.height || mounted.offsetHeight || model.height) : Number(model.height);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+    merged.set(id, {
+      id,
+      kind: String(model.kind || "image"),
+      x,
+      y,
+      width: Math.max(1, Number.isFinite(width) && width > 0 ? width : 320),
+      height: Math.max(1, Number.isFinite(height) && height > 0 ? height : 240),
+    });
+  }
+  return [...merged.values()];
+}
+
+function getCanvasAllNodesBounds(entries = getCanvasOverviewEntries()) {
+  if (!entries.length) return null;
+  let left = Infinity;
+  let top = Infinity;
+  let right = -Infinity;
+  let bottom = -Infinity;
+  for (const item of entries) {
+    if (item.x < left) left = item.x;
+    if (item.y < top) top = item.y;
+    if (item.x + item.width > right) right = item.x + item.width;
+    if (item.y + item.height > bottom) bottom = item.y + item.height;
+  }
+  if (!Number.isFinite(left) || !Number.isFinite(top) || !Number.isFinite(right) || !Number.isFinite(bottom)) return null;
+  return { left, top, right, bottom };
+}
+
+function computeCanvasCenterFitTransform(bounds, viewportSize) {
+  const vw = Math.max(1, Number(viewportSize?.width) || 1280);
+  const vh = Math.max(1, Number(viewportSize?.height) || 720);
+  if (!bounds) return { ...CanvasViewRules.DEFAULT_VIEW };
+  const padX = Math.min(120, Math.max(40, Math.round(vw * 0.08)));
+  const padY = Math.min(110, Math.max(48, Math.round(vh * 0.1)));
+  const usableW = Math.max(120, vw - padX * 2);
+  const usableH = Math.max(120, vh - padY * 2);
+  const contentW = Math.max(1, bounds.right - bounds.left);
+  const contentH = Math.max(1, bounds.bottom - bounds.top);
+  const rawScale = Math.min(1, usableW / contentW, usableH / contentH);
+  const scale = normalizeCanvasScale(rawScale, 1);
+  const centerX = (bounds.left + bounds.right) / 2;
+  const centerY = (bounds.top + bounds.bottom) / 2;
+  return {
+    x: Math.round(vw / 2 - centerX * scale),
+    y: Math.round(vh / 2 - centerY * scale),
+    scale,
+  };
+}
+
+async function fitCanvasViewToContent({ saveViewport = true } = {}) {
+  const boardId = String(canvasState.activeBoardId || "");
+  if (boardId && canvasState.activeBoardPersisted && (!canvasMinimapState.loaded || canvasMinimapState.boardId !== boardId)) {
+    await fetchCanvasBoardOverview(boardId);
+  }
+  const viewport = document.querySelector("#infiniteCanvas");
+  const viewportSize = viewport
+    ? { width: viewport.clientWidth || window.innerWidth, height: viewport.clientHeight || window.innerHeight }
+    : { width: window.innerWidth, height: window.innerHeight };
+  const bounds = getCanvasAllNodesBounds();
+  const next = computeCanvasCenterFitTransform(bounds, viewportSize);
+  canvasState.x = next.x;
+  canvasState.y = next.y;
+  canvasState.scale = next.scale;
+  applyCanvasTransformNow();
+  canvasMediaScheduler.setInteractionActive(false);
+  canvasDetailReady = true;
+  scheduleCanvasSceneRender();
+  canvasVirtualizer.schedule();
+  scheduleCanvasImageQualityUpdate();
+  scheduleCanvasMinimapRender();
+  if (saveViewport) scheduleCanvasViewportSave();
+  return true;
+}
+
+function zoomCanvasToOneToOne({ saveViewport = true } = {}) {
+  const viewport = document.querySelector("#infiniteCanvas");
+  const vw = Math.max(1, viewport?.clientWidth || window.innerWidth || 1280);
+  const vh = Math.max(1, viewport?.clientHeight || window.innerHeight || 720);
+  const currentScale = Math.max(0.000001, Number(canvasState.scale) || 1);
+  const worldCenterX = (vw / 2 - canvasState.x) / currentScale;
+  const worldCenterY = (vh / 2 - canvasState.y) / currentScale;
+  canvasState.scale = 1;
+  canvasState.x = Math.round(vw / 2 - worldCenterX);
+  canvasState.y = Math.round(vh / 2 - worldCenterY);
+  applyCanvasTransformNow();
+  scheduleCanvasSceneRender();
+  canvasVirtualizer.schedule();
+  scheduleCanvasImageQualityUpdate();
+  scheduleCanvasMinimapRender();
+  if (saveViewport) scheduleCanvasViewportSave();
+}
+
+function scheduleCanvasMinimapRender() {
+  if (canvasMinimapState.renderFrame) return;
+  canvasMinimapState.renderFrame = requestAnimationFrame(() => {
+    canvasMinimapState.renderFrame = 0;
+    renderCanvasMinimap();
+  });
+}
+
+function renderCanvasMinimap() {
+  const rootEl = document.querySelector("#canvasMinimap");
+  const canvas = document.querySelector("#canvasMinimapCanvas");
+  const emptyEl = document.querySelector("#canvasMinimapEmpty");
+  const countEl = document.querySelector("#canvasMinimapCount");
+  const zoomEl = document.querySelector("#canvasMinimapZoom");
+  if (!rootEl || !canvas) return;
+  const editor = document.querySelector("#canvasEditorScreen");
+  if (editor?.hidden) return;
+  const entries = getCanvasOverviewEntries();
+  if (countEl) countEl.textContent = `${entries.length} 节点`;
+  if (zoomEl) zoomEl.textContent = CanvasViewRules.scaleLabel(canvasState.scale);
+  if (canvasMinimapState.collapsed) return;
+
+  const viewport = document.querySelector("#infiniteCanvas");
+  const vw = Math.max(1, viewport?.clientWidth || window.innerWidth || 1280);
+  const vh = Math.max(1, viewport?.clientHeight || window.innerHeight || 720);
+  const scale = Math.max(0.000001, Number(canvasState.scale) || 1);
+  const viewRect = {
+    left: -canvasState.x / scale,
+    top: -canvasState.y / scale,
+    right: (vw - canvasState.x) / scale,
+    bottom: (vh - canvasState.y) / scale,
+  };
+
+  const stage = document.querySelector("#canvasMinimapStage");
+  const cssW = Math.max(120, Math.round(stage?.clientWidth || canvasMinimapState.width || 208));
+  const cssH = Math.max(80, Math.round(stage?.clientHeight || canvasMinimapState.height || 124));
+  const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+  if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
+    canvas.width = Math.round(cssW * dpr);
+    canvas.height = Math.round(cssH * dpr);
+  }
+  canvasMinimapState.width = cssW;
+  canvasMinimapState.height = cssH;
+
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, cssW, cssH);
+
+  if (emptyEl) emptyEl.hidden = entries.length > 0;
+
+  const contentBounds = getCanvasAllNodesBounds(entries);
+  const unionBounds = contentBounds
+    ? {
+      left: Math.min(contentBounds.left, viewRect.left),
+      top: Math.min(contentBounds.top, viewRect.top),
+      right: Math.max(contentBounds.right, viewRect.right),
+      bottom: Math.max(contentBounds.bottom, viewRect.bottom),
+    }
+    : viewRect;
+
+  const padWorldX = Math.max(120, (unionBounds.right - unionBounds.left) * 0.08);
+  const padWorldY = Math.max(120, (unionBounds.bottom - unionBounds.top) * 0.08);
+  const worldBounds = {
+    left: unionBounds.left - padWorldX,
+    top: unionBounds.top - padWorldY,
+    right: unionBounds.right + padWorldX,
+    bottom: unionBounds.bottom + padWorldY,
+  };
+  const worldW = Math.max(1, worldBounds.right - worldBounds.left);
+  const worldH = Math.max(1, worldBounds.bottom - worldBounds.top);
+  const padPx = 8;
+  const mapScale = Math.min((cssW - padPx * 2) / worldW, (cssH - padPx * 2) / worldH);
+  const offsetX = (cssW - worldW * mapScale) / 2;
+  const offsetY = (cssH - worldH * mapScale) / 2;
+  canvasMinimapState.worldBounds = worldBounds;
+  canvasMinimapState.scale = mapScale;
+  canvasMinimapState.offsetX = offsetX;
+  canvasMinimapState.offsetY = offsetY;
+
+  const toMapX = wx => offsetX + (wx - worldBounds.left) * mapScale;
+  const toMapY = wy => offsetY + (wy - worldBounds.top) * mapScale;
+
+  // Draw group frames first so content nodes render crisply on top.
+  for (const item of entries) {
+    if (item.kind !== "group") continue;
+    const x = toMapX(item.x);
+    const y = toMapY(item.y);
+    const w = Math.max(3, item.width * mapScale);
+    const h = Math.max(3, item.height * mapScale);
+    ctx.fillStyle = "rgba(174, 178, 167, 0.08)";
+    ctx.strokeStyle = "rgba(174, 178, 167, 0.28)";
+    ctx.lineWidth = 1;
+    ctx.fillRect(x, y, w, h);
+    ctx.strokeRect(x, y, w, h);
+  }
+  const rawPrimary = getComputedStyle(rootEl).getPropertyValue("--neon-primary").trim();
+  const neonPrimary = rawPrimary && !rawPrimary.includes("var(") ? rawPrimary : "#4ade80";
+  for (const item of entries) {
+    if (item.kind === "group") continue;
+    const x = toMapX(item.x);
+    const y = toMapY(item.y);
+    const w = Math.max(2.5, item.width * mapScale);
+    const h = Math.max(2.5, item.height * mapScale);
+    const selected = canvasState.selectedIds.has(item.id);
+    if (selected) {
+      ctx.save();
+      ctx.globalAlpha = 0.88;
+      ctx.fillStyle = neonPrimary;
+      ctx.fillRect(x, y, w, h);
+      ctx.restore();
+    } else {
+      ctx.fillStyle = "rgba(245, 246, 240, 0.28)";
+      ctx.fillRect(x, y, w, h);
+    }
+  }
+
+  // Draw current viewport indicator frame.
+  const vx = toMapX(viewRect.left);
+  const vy = toMapY(viewRect.top);
+  const vwPx = Math.max(8, (viewRect.right - viewRect.left) * mapScale);
+  const vhPx = Math.max(6, (viewRect.bottom - viewRect.top) * mapScale);
+  ctx.save();
+  ctx.globalAlpha = 0.1;
+  ctx.fillStyle = neonPrimary;
+  ctx.fillRect(vx, vy, vwPx, vhPx);
+  ctx.restore();
+  ctx.strokeStyle = neonPrimary;
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(vx, vy, vwPx, vhPx);
+}
+
+function centerCanvasOnMinimapPointer(event) {
+  const canvas = document.querySelector("#canvasMinimapCanvas");
+  const viewport = document.querySelector("#infiniteCanvas");
+  if (!canvas || !viewport || !canvasMinimapState.worldBounds || !canvasMinimapState.scale) return;
+  const rect = canvas.getBoundingClientRect();
+  const px = event.clientX - rect.left;
+  const py = event.clientY - rect.top;
+  const wx = canvasMinimapState.worldBounds.left + (px - canvasMinimapState.offsetX) / canvasMinimapState.scale;
+  const wy = canvasMinimapState.worldBounds.top + (py - canvasMinimapState.offsetY) / canvasMinimapState.scale;
+  const vw = Math.max(1, viewport.clientWidth || window.innerWidth || 1280);
+  const vh = Math.max(1, viewport.clientHeight || window.innerHeight || 720);
+  const scale = Math.max(0.000001, Number(canvasState.scale) || 1);
+  canvasState.x = Math.round(vw / 2 - wx * scale);
+  canvasState.y = Math.round(vh / 2 - wy * scale);
+  applyCanvasTransformNow();
+  scheduleCanvasMinimapRender();
+}
+
+function initializeCanvasMinimap() {
+  const rootEl = document.querySelector("#canvasMinimap");
+  const stage = document.querySelector("#canvasMinimapStage");
+  const toggleBtn = document.querySelector("#canvasMinimapToggle");
+  const fitBtn = document.querySelector("#canvasMinimapFit");
+  const oneToOneBtn = document.querySelector("#canvasMinimapOneToOne");
+  const zoomBtn = document.querySelector("#canvasMinimapZoom");
+  if (!rootEl || !stage || rootEl.dataset.bound === "true") return;
+  rootEl.dataset.bound = "true";
+
+  // Default to collapsed on narrow mobile screens to preserve canvas area.
+  if (window.innerWidth <= 768) {
+    canvasMinimapState.collapsed = true;
+    rootEl.classList.add("is-collapsed");
+    toggleBtn?.setAttribute("aria-expanded", "false");
+    toggleBtn?.setAttribute("aria-label", "展开小地图");
+  }
+
+  rootEl.addEventListener("pointerdown", (event) => event.stopPropagation());
+  rootEl.addEventListener("dblclick", (event) => event.stopPropagation());
+
+  toggleBtn?.addEventListener("click", () => {
+    canvasMinimapState.collapsed = !canvasMinimapState.collapsed;
+    rootEl.classList.toggle("is-collapsed", canvasMinimapState.collapsed);
+    toggleBtn.setAttribute("aria-expanded", String(!canvasMinimapState.collapsed));
+    toggleBtn.setAttribute("aria-label", canvasMinimapState.collapsed ? "展开小地图" : "折叠小地图");
+    scheduleCanvasMinimapRender();
+  });
+  fitBtn?.addEventListener("click", () => { void fitCanvasViewToContent({ saveViewport: true }); });
+  oneToOneBtn?.addEventListener("click", () => zoomCanvasToOneToOne({ saveViewport: true }));
+  zoomBtn?.addEventListener("click", () => zoomCanvasToOneToOne({ saveViewport: true }));
+
+  stage.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    canvasMinimapState.dragging = true;
+    stage.classList.add("is-dragging");
+    stage.setPointerCapture?.(event.pointerId);
+    markCanvasViewportInteraction();
+    centerCanvasOnMinimapPointer(event);
+  });
+  stage.addEventListener("pointermove", (event) => {
+    if (!canvasMinimapState.dragging) return;
+    event.preventDefault();
+    centerCanvasOnMinimapPointer(event);
+  });
+  const endDrag = (event) => {
+    if (!canvasMinimapState.dragging) return;
+    canvasMinimapState.dragging = false;
+    stage.classList.remove("is-dragging");
+    try { stage.releasePointerCapture?.(event.pointerId); } catch {}
+    canvasMediaScheduler.setInteractionActive(false);
+    canvasDetailReady = true;
+    scheduleCanvasSceneRender();
+    canvasVirtualizer.schedule();
+    scheduleCanvasImageQualityUpdate();
+    scheduleCanvasViewportSave();
+  };
+  stage.addEventListener("pointerup", endDrag);
+  stage.addEventListener("pointercancel", endDrag);
+  stage.addEventListener("wheel", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const viewport = document.querySelector("#infiniteCanvas");
+    if (!viewport) return;
+    const vw = Math.max(1, viewport.clientWidth || window.innerWidth || 1280);
+    const vh = Math.max(1, viewport.clientHeight || window.innerHeight || 720);
+    const factor = event.deltaY < 0 ? 1.15 : 1 / 1.15;
+    const prevScale = Math.max(0.000001, Number(canvasState.scale) || 1);
+    const nextScale = normalizeCanvasScale(prevScale * factor, prevScale);
+    const worldCenterX = (vw / 2 - canvasState.x) / prevScale;
+    const worldCenterY = (vh / 2 - canvasState.y) / prevScale;
+    canvasState.scale = nextScale;
+    canvasState.x = Math.round(vw / 2 - worldCenterX * nextScale);
+    canvasState.y = Math.round(vh / 2 - worldCenterY * nextScale);
+    scheduleCanvasTransform({ saveViewport: true });
+  }, { passive: false });
+
+  window.lucide?.createIcons?.({ attrs: { "aria-hidden": "true", "stroke-width": 1.8 } });
+  scheduleCanvasMinimapRender();
+}
+
 function resetCanvasView() {
   Object.assign(canvasState, CanvasViewRules.DEFAULT_VIEW);
   applyCanvasTransform();
+  scheduleCanvasMinimapRender();
 }
 
 // «整理» keeps the connection flow readable: sources land on the left, each

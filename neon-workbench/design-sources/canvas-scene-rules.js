@@ -98,10 +98,22 @@
     }
 
     retained.reverse();
+    const centerX = (bounds.left + bounds.right) / 2;
+    const centerY = (bounds.top + bounds.bottom) / 2;
+    const diagonal = Math.max(1, Math.hypot(bounds.right - bounds.left, bounds.bottom - bounds.top));
+    const priorityScore = (node) => {
+      const visLeft = Math.max(bounds.left, node.x);
+      const visTop = Math.max(bounds.top, node.y);
+      const visRight = Math.min(bounds.right, node.x + node.width);
+      const visBottom = Math.min(bounds.bottom, node.y + node.height);
+      const visArea = Math.max(1, (visRight - visLeft) * (visBottom - visTop)) * scale * scale;
+      const dist = Math.hypot((node.x + node.width / 2) - centerX, (node.y + node.height / 2) - centerY) / diagonal;
+      return Math.log2(visArea + 16) / (0.25 + dist);
+    };
     const texturedNodeIds = [...retained]
       .filter((node) => node.previewSource)
       .sort((left, right) => (
-        right.width * right.height * scale * scale - left.width * left.height * scale * scale
+        priorityScore(right) - priorityScore(left)
         || right.zOrder - left.zOrder
       ))
       .slice(0, maxTexturedSprites)

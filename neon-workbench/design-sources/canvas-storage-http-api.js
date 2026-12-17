@@ -135,7 +135,7 @@ function createCanvasStorageHttpApi({
         if (!requestedProjectId) {
           migrationProjectId = projectService.ensureUnclassifiedProject(boardResource.ownerUserId).id;
         }
-        const readOnlyAction = req.method === "GET";
+        const readOnlyAction = req.method === "GET" || (req.method === "PUT" && action === "viewport");
         boardAccess = readOnlyAction
           ? await resourceAccess.assertRead(userId, boardResource.id)
           : await resourceAccess.assertWrite(userId, boardResource.id);
@@ -259,7 +259,22 @@ function createCanvasStorageHttpApi({
         });
         status = 201;
       } else if (req.method === "GET" && action === "meta") {
-        result = await queryService.getMeta(boardId, migrationProjectId);
+        result = await queryService.getMeta(boardId, migrationProjectId, userId);
+      } else if (req.method === "GET" && action === "overview") {
+        result = await queryService.getOverview(boardId, migrationProjectId);
+      } else if (req.method === "PUT" && action === "viewport") {
+        const payload = await readJson(req);
+        const viewport = payload?.viewport && typeof payload.viewport === "object" ? payload.viewport : payload;
+        result = await repository.setUserViewport({ boardId, userId, viewport });
+      } else if (req.method === "GET" && action === "operations") {
+        const raw = await queryService.listOperationsSince(boardId, Object.fromEntries(url.searchParams), migrationProjectId);
+        result = raw?.state === "migrating"
+          ? raw
+          : {
+            boardRevision: Number(raw?.boardRevision || 0),
+            operations: collaborationOperations(raw?.operations),
+            fullRefreshRequired: Boolean(raw?.fullRefreshRequired),
+          };
       } else if (req.method === "GET" && action === "viewport") {
         result = await queryService.queryViewport(boardId, Object.fromEntries(url.searchParams), migrationProjectId);
       } else if (req.method === "GET" && action === "node") {
@@ -268,27 +283,63 @@ function createCanvasStorageHttpApi({
         result = await queryService.getNodes(boardId, url.searchParams.getAll("nodeId"), migrationProjectId);
       } else if (req.method === "POST" && action === "operations") {
         const payload = await readJson(req);
-        if (boardAccess?.resource?.ownerUserId !== userId && (payload.operations || []).some(operation => operation.type === "board.patch" && operation.after?.title !== undefined)) {
+        const incomingOps = Array.isArray(payload?.operations) ? payload.operations : [];
+        if (boardAccess?.resource?.ownerUserId !== userId && incomingOps.some(operation => operation.type === "board.patch" && operation.after?.title !== undefined)) {
           sendJson(res, 403, { error: "只有画布所有者可以修改画布名称。", code: "forbidden" });
           return true;
         }
-        result = await withMediaMutation(async () => {
-          await validateCanvasMediaReferences(userId, (payload.operations || []).filter((op) => op.type === "node.upsert").map((op) => op.after));
-          return commandService.apply(boardId, payload);
-        });
-        const renamedTitle = (payload.operations || [])
-          .filter((op) => op.type === "board.patch" && op.after?.title !== undefined)
-          .map((op) => String(op.after.title).trim())
-          .filter(Boolean)
-          .pop();
-        if (renamedTitle && boardAccess?.resource?.id && boardAccess.resource.ownerUserId === userId) {
-          db.updateResource(boardAccess.resource.id, { title: renamedTitle });
+        // Separate per-user camera viewport patches from shared board revisions.
+        let personalViewport = null;
+        const sharedInputOps = [];
+        for (const operation of incomingOps) {
+          if (operation?.type === "board.patch" && operation.after && Object.prototype.hasOwnProperty.call(operation.after, "viewport")) {
+            personalViewport = operation.after.viewport;
+            const { viewport: _ignoredViewport, ...restAfter } = operation.after;
+            if (Object.keys(restAfter).length > 0) {
+              sharedInputOps.push({ ...operation, after: restAfter });
+            }
+          } else {
+            sharedInputOps.push(operation);
+          }
         }
-        canvasCollabHub.broadcastPatch(boardId, {
-          boardRevision: Number(result?.boardRevision || 0),
-          operations: collaborationOperations(payload.operations),
-          actor: publicUser(req.auth.user),
-        }, String(payload?.clientId || ""));
+        if (personalViewport && typeof personalViewport === "object") {
+          await repository.setUserViewport({ boardId, userId, viewport: personalViewport });
+        }
+        if (incomingOps.length > 0 && sharedInputOps.length === 0) {
+          const meta = await queryService.getMeta(boardId, migrationProjectId, userId);
+          const currentRevision = Number(meta?.revision || 0);
+          result = {
+            boardRevision: currentRevision,
+            results: incomingOps.map((operation) => ({
+              operationId: String(operation?.operationId || ""),
+              status: "applied",
+              boardRevision: currentRevision,
+              entityId: String(operation?.entityId || boardId),
+              entityRevision: currentRevision,
+            })),
+          };
+        } else {
+          result = await withMediaMutation(async () => {
+            await validateCanvasMediaReferences(userId, sharedInputOps.filter((op) => op.type === "node.upsert").map((op) => op.after));
+            return commandService.apply(boardId, { ...payload, operations: sharedInputOps });
+          });
+          const renamedTitle = sharedInputOps
+            .filter((op) => op.type === "board.patch" && op.after?.title !== undefined)
+            .map((op) => String(op.after.title).trim())
+            .filter(Boolean)
+            .pop();
+          if (renamedTitle && boardAccess?.resource?.id && boardAccess.resource.ownerUserId === userId) {
+            db.updateResource(boardAccess.resource.id, { title: renamedTitle });
+          }
+          const sharedCollabOps = collaborationOperations(sharedInputOps);
+          if (sharedCollabOps.length > 0) {
+            canvasCollabHub.broadcastPatch(boardId, {
+              boardRevision: Number(result?.boardRevision || 0),
+              operations: sharedCollabOps,
+              actor: publicUser(req.auth.user),
+            }, String(payload?.clientId || ""));
+          }
+        }
       } else if (req.method === "POST" && action === "trash") {
         const body = await readJson(req);
         result = await withMediaMutation(async () => {
