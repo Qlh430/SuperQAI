@@ -539,6 +539,7 @@ const canvasCollabState = {
   boardId: "",
   users: [],
   cursors: new Map(),
+  edgeLayer: null,
   cursorPruneTimer: 0,
   reloading: false,
 };
@@ -5452,6 +5453,7 @@ function ensureCanvasMarkup() {
           <svg class="canvas-connections canvas-connections-overlay" id="canvasConnectionsOverlay" aria-hidden="true"></svg>
           <div class="canvas-collab-cursors is-idle" id="canvasCollabCursors" aria-hidden="true"></div>
         </div>
+        <div class="canvas-collab-edge-indicators is-idle" id="canvasCollabEdgeIndicators" aria-label="画布视角外协作者方向指示"></div>
         <div class="canvas-selection-box" id="canvasSelectionBox" hidden>
           <div class="canvas-selection-tools">
             <button type="button" class="canvas-selection-tool" data-selection-action="group"><i data-lucide="group" aria-hidden="true"></i><span>打组</span></button>
@@ -5755,6 +5757,7 @@ function initializeCanvasBoard() {
     renderCanvasSceneLayer();
     canvasVirtualizer.schedule();
     scheduleCanvasMinimapRender();
+    updateCanvasCollabEdgeIndicators();
   });
   initializeCanvasImageActions(viewport, nodeImageInput);
 
@@ -7025,8 +7028,12 @@ function setCanvasImageDependencyState(node, state) {
   if (state === "running") node.dataset.imageDependencyState = "running";
   else node.dataset.imageDependencyState = state === "completed" ? "completed" : "failed";
   refreshCanvasDownstreamNodes(node.dataset.id);
-  scheduleCanvasSave();
   syncCanvasImageDependencyModel(node);
+  try {
+    scheduleCanvasSave();
+  } catch (saveError) {
+    console.warn("[canvas] scheduleCanvasSave failed in setCanvasImageDependencyState:", saveError);
+  }
 }
 
 function syncCanvasImageDependencyModel(node) {
@@ -18152,7 +18159,13 @@ async function createCanvasImageJob(requestBody, node, guard, snapshot, localPho
   if (snapshot) node.dataset.imageJobSnapshot = JSON.stringify({ taskId: data.job.id, snapshot });
   else delete node.dataset.imageJobSnapshot;
   syncCanvasImageJobProgress(node, data.job);
-  if (snapshot) scheduleCanvasSave();
+  if (snapshot) {
+    try {
+      scheduleCanvasSave();
+    } catch (saveError) {
+      console.warn("[canvas] scheduleCanvasSave failed after image job created:", saveError);
+    }
+  }
   return data.job;
 }
 
@@ -18500,12 +18513,12 @@ async function runCanvasImageEditRequest(node, options) {
   if (referenceError) return referenceError;
 
   const runButton = node.querySelector(".canvas-node-run");
-  setCanvasImageDependencyState(node, "running");
-  setCanvasImageNodeGenerationState(node, true);
-  setCanvasNodeStatus(node, "编辑中...");
   const attemptedModelIds = new Set();
   let fallback = null;
   try {
+    setCanvasImageDependencyState(node, "running");
+    setCanvasImageNodeGenerationState(node, true);
+    setCanvasNodeStatus(node, "编辑中...");
     const validatesDimensionsOnSubmit = !guard && usesCanvasImageResolutionTiers(node, activeModel)
       && node.querySelector(".canvas-node-size")?.value !== "custom";
     if (autoFailover && !automaticSelection
@@ -21959,29 +21972,181 @@ function renderCanvasCollabPresence() {
   label.textContent = `${users.length} 人协作中`;
 }
 
+function canvasCollabEdgeLayer() {
+  const viewport = document.querySelector("#infiniteCanvas");
+  if (!viewport) return null;
+  if (!canvasCollabState.edgeLayer?.isConnected) {
+    const existing = viewport.querySelector("#canvasCollabEdgeIndicators");
+    if (existing) {
+      canvasCollabState.edgeLayer = existing;
+    } else {
+      const layer = document.createElement("div");
+      layer.id = "canvasCollabEdgeIndicators";
+      layer.className = "canvas-collab-edge-indicators is-idle";
+      layer.setAttribute("aria-label", "画布视角外协作者方向指示");
+      viewport.append(layer);
+      canvasCollabState.edgeLayer = layer;
+    }
+  }
+  return canvasCollabState.edgeLayer;
+}
+
+function computeCollabEdgeIndicator(worldX, worldY, view, margins = {}) {
+  const vw = Math.max(1, Number(view?.width) || 1280);
+  const vh = Math.max(1, Number(view?.height) || 720);
+  const scale = Math.max(0.000001, Number(view?.scale) || 1);
+  const sx = (Number(view?.x) || 0) + Number(worldX) * scale;
+  const sy = (Number(view?.y) || 0) + Number(worldY) * scale;
+  if (sx >= 0 && sx <= vw && sy >= 0 && sy <= vh) {
+    return { inside: true, sx, sy, edge: "", x: sx, y: sy, angleDeg: 0 };
+  }
+  const padLeft = Math.max(8, Number(margins.left) || 16);
+  const padRight = Math.max(8, Number(margins.right) || 16);
+  const padTop = Math.max(8, Number(margins.top) || 72);
+  const padBottom = Math.max(8, Number(margins.bottom) || 28);
+  const minX = Math.min(padLeft, vw / 2 - 4);
+  const maxX = Math.max(vw - padRight, vw / 2 + 4);
+  const minY = Math.min(padTop, vh / 2 - 4);
+  const maxY = Math.max(vh - padBottom, vh / 2 + 4);
+  const cx = vw / 2;
+  const cy = vh / 2;
+  const dx = sx - cx;
+  const dy = sy - cy;
+  const angleDeg = (Math.atan2(dy, dx) * 180) / Math.PI;
+  const tx = dx > 0 ? (maxX - cx) / dx : dx < 0 ? (minX - cx) / dx : Infinity;
+  const ty = dy > 0 ? (maxY - cy) / dy : dy < 0 ? (minY - cy) / dy : Infinity;
+  const t = Math.min(tx, ty);
+  const edge = tx <= ty ? (dx >= 0 ? "right" : "left") : (dy >= 0 ? "bottom" : "top");
+  const x = Math.max(minX, Math.min(maxX, cx + dx * t));
+  const y = Math.max(minY, Math.min(maxY, cy + dy * t));
+  return { inside: false, sx, sy, edge, x, y, angleDeg };
+}
+
+function declutterCollabEdgeIndicators(items, bounds) {
+  if (!Array.isArray(items) || items.length < 2) return items || [];
+  const byEdge = { left: [], right: [], top: [], bottom: [] };
+  for (const item of items) {
+    if (byEdge[item.edge]) byEdge[item.edge].push(item);
+  }
+  const spreadAxis = (list, key, minVal, maxVal, minGap) => {
+    if (list.length < 2) return;
+    list.sort((a, b) => a[key] - b[key]);
+    for (let i = 1; i < list.length; i += 1) {
+      if (list[i][key] - list[i - 1][key] < minGap) {
+        list[i][key] = list[i - 1][key] + minGap;
+      }
+    }
+    const overflow = list[list.length - 1][key] - maxVal;
+    if (overflow > 0) {
+      for (let i = list.length - 1; i >= 0; i -= 1) {
+        list[i][key] = Math.max(minVal, list[i][key] - overflow);
+        if (i < list.length - 1 && list[i + 1][key] - list[i][key] < minGap) {
+          list[i][key] = Math.max(minVal, list[i + 1][key] - minGap);
+        }
+      }
+    }
+  };
+  spreadAxis(byEdge.left, "y", bounds.minY, bounds.maxY, 36);
+  spreadAxis(byEdge.right, "y", bounds.minY, bounds.maxY, 36);
+  spreadAxis(byEdge.top, "x", bounds.minX, bounds.maxX, 108);
+  spreadAxis(byEdge.bottom, "x", bounds.minX, bounds.maxX, 108);
+  return items;
+}
+
+function focusCanvasOnWorldPoint(worldX, worldY) {
+  const viewport = document.querySelector("#infiniteCanvas");
+  if (!viewport) return;
+  const vw = Math.max(1, viewport.clientWidth || window.innerWidth || 1280);
+  const vh = Math.max(1, viewport.clientHeight || window.innerHeight || 720);
+  const scale = Math.max(0.000001, Number(canvasState.scale) || 1);
+  canvasState.x = Math.round(vw / 2 - Number(worldX) * scale);
+  canvasState.y = Math.round(vh / 2 - Number(worldY) * scale);
+  applyCanvasTransform({ saveViewport: true });
+}
+
+function updateCanvasCollabEdgeIndicators(now = Date.now()) {
+  const edgeLayer = canvasCollabEdgeLayer();
+  if (!edgeLayer) return;
+  const viewport = document.querySelector("#infiniteCanvas");
+  if (!viewport || document.querySelector("#canvasEditorScreen")?.hidden) {
+    edgeLayer.classList.add("is-idle");
+    return;
+  }
+  const vw = Math.max(1, viewport.clientWidth || window.innerWidth || 1280);
+  const vh = Math.max(1, viewport.clientHeight || window.innerHeight || 720);
+  const compact = vw <= 768;
+  const margins = { left: compact ? 10 : 16, right: compact ? 10 : 16, top: compact ? 64 : 72, bottom: 58 };
+  const ttl = Number(window.CanvasCollabClient?.CURSOR_TTL_MS) || 6000;
+  const view = { x: canvasState.x, y: canvasState.y, scale: canvasState.scale, width: vw, height: vh };
+  const offscreen = [];
+  for (const entry of canvasCollabState.cursors.values()) {
+    if (!Number.isFinite(entry.x) || !Number.isFinite(entry.y)) continue;
+    const pos = computeCollabEdgeIndicator(entry.x, entry.y, view, margins);
+    const stale = now - entry.seenAt > ttl;
+    if (pos.inside) {
+      if (entry.element) {
+        entry.element.hidden = false;
+        entry.element.classList.toggle("is-stale", stale);
+      }
+      if (entry.edgeElement) entry.edgeElement.hidden = true;
+    } else {
+      if (entry.element) entry.element.hidden = true;
+      offscreen.push({ entry, edge: pos.edge, x: pos.x, y: pos.y, angleDeg: pos.angleDeg, stale });
+    }
+  }
+  const bounds = {
+    minX: Math.min(margins.left + 44, vw / 2 - 4),
+    maxX: Math.max(vw - margins.right - 44, vw / 2 + 4),
+    minY: Math.min(margins.top + 16, vh / 2 - 4),
+    maxY: Math.max(vh - margins.bottom - 16, vh / 2 + 4),
+  };
+  declutterCollabEdgeIndicators(offscreen, bounds);
+  for (const item of offscreen) {
+    const { entry, edge, x, y, angleDeg, stale } = item;
+    if (!entry.edgeElement) continue;
+    entry.edgeElement.hidden = false;
+    entry.edgeElement.dataset.edge = edge;
+    entry.edgeElement.classList.toggle("is-stale", stale);
+    entry.edgeElement.style.left = `${Math.round(x)}px`;
+    entry.edgeElement.style.top = `${Math.round(y)}px`;
+    if (entry.edgeArrow) {
+      entry.edgeArrow.style.transform = `rotate(${(angleDeg + 90).toFixed(1)}deg)`;
+    }
+  }
+  edgeLayer.classList.toggle("is-idle", offscreen.length === 0);
+}
+
 function pruneCanvasCollabCursors(now = Date.now()) {
   const layer = canvasCollabState.cursorLayer;
   const ttl = Number(window.CanvasCollabClient?.CURSOR_TTL_MS) || 6000;
+  const onlineIds = new Set((canvasCollabState.users || []).map((user) => String(user?.clientId || "")).filter(Boolean));
+  const onlineTtl = 180_000;
   for (const [clientId, cursor] of canvasCollabState.cursors) {
-    if (now - cursor.seenAt <= ttl) continue;
+    const isOnline = onlineIds.has(String(clientId));
+    const maxAge = isOnline ? onlineTtl : ttl;
+    if (now - cursor.seenAt <= maxAge) continue;
     canvasCollabState.cursors.delete(clientId);
     cursor.element?.remove();
+    cursor.edgeElement?.remove();
   }
   if (!canvasCollabState.cursors.size) {
     clearInterval(canvasCollabState.cursorPruneTimer);
     canvasCollabState.cursorPruneTimer = 0;
   }
   layer?.classList.toggle("is-idle", canvasCollabState.cursors.size === 0);
+  updateCanvasCollabEdgeIndicators(now);
 }
 
 function renderCanvasCollabCursor(cursor) {
   const layer = canvasCollabCursorLayer();
   if (!layer) return;
+  const edgeLayer = canvasCollabEdgeLayer();
+  const hue = String(canvasCollabHue(cursor.userId || cursor.username || cursor.clientId));
   let entry = canvasCollabState.cursors.get(cursor.clientId);
   if (!entry) {
     const element = document.createElement("div");
     element.className = "canvas-collab-cursor";
-    element.style.setProperty("--collab-hue", String(canvasCollabHue(cursor.userId || cursor.username || cursor.clientId)));
+    element.style.setProperty("--collab-hue", hue);
     const dot = document.createElement("i");
     dot.className = "canvas-collab-cursor-dot";
     dot.innerHTML = '<i data-lucide="mouse-pointer-2"></i>';
@@ -21989,7 +22154,38 @@ function renderCanvasCollabCursor(cursor) {
     name.className = "canvas-collab-cursor-name";
     element.append(dot, name);
     layer.append(element);
-    entry = { element, name, seenAt: cursor.seenAt };
+
+    let edgeElement = null;
+    let edgeArrow = null;
+    let edgeName = null;
+    if (edgeLayer) {
+      edgeElement = document.createElement("button");
+      edgeElement.type = "button";
+      edgeElement.className = "canvas-collab-edge-indicator";
+      edgeElement.hidden = true;
+      edgeElement.style.setProperty("--collab-hue", hue);
+      edgeElement.dataset.clientId = String(cursor.clientId || "");
+      edgeArrow = document.createElement("span");
+      edgeArrow.className = "canvas-collab-edge-arrow";
+      edgeArrow.setAttribute("aria-hidden", "true");
+      edgeArrow.innerHTML = '<svg viewBox="0 0 18 18" width="16" height="16" focusable="false"><path d="M9 1.6L15.4 15.6L9 12.2L2.6 15.6Z" fill="currentColor" stroke="rgba(12,12,11,0.78)" stroke-width="1.4" stroke-linejoin="round"/></svg>';
+      edgeName = document.createElement("span");
+      edgeName.className = "canvas-collab-edge-name";
+      edgeElement.append(edgeArrow, edgeName);
+      edgeElement.addEventListener("pointerdown", (event) => {
+        event.stopPropagation();
+      });
+      edgeElement.addEventListener("click", (event) => {
+        event.stopPropagation();
+        const current = canvasCollabState.cursors.get(cursor.clientId);
+        if (current && Number.isFinite(current.x) && Number.isFinite(current.y)) {
+          focusCanvasOnWorldPoint(current.x, current.y);
+        }
+      });
+      edgeLayer.append(edgeElement);
+    }
+
+    entry = { element, name, edgeElement, edgeArrow, edgeName, hue, x: Number(cursor.x) || 0, y: Number(cursor.y) || 0, seenAt: cursor.seenAt };
     canvasCollabState.cursors.set(cursor.clientId, entry);
   }
   // The layer ships idle-hidden and is normally revealed by the prune pass, but
@@ -21998,22 +22194,40 @@ function renderCanvasCollabCursor(cursor) {
   layer.classList.remove("is-idle");
   const label = canvasCollabUserName(cursor);
   if (entry.name.textContent !== label) entry.name.textContent = label;
+  if (entry.edgeName && entry.edgeName.textContent !== label) entry.edgeName.textContent = label;
+  if (entry.edgeElement) {
+    const tip = `定位到 ${label} 的当前位置`;
+    if (entry.edgeElement.title !== tip) {
+      entry.edgeElement.title = tip;
+      entry.edgeElement.setAttribute("aria-label", tip);
+    }
+  }
+  entry.hue = hue;
+  entry.x = Number(cursor.x) || 0;
+  entry.y = Number(cursor.y) || 0;
   entry.seenAt = cursor.seenAt;
   entry.element.dataset.nodeId = cursor.nodeId || "";
   entry.element.classList.toggle("is-over-node", Boolean(cursor.nodeId));
-  entry.element.style.transform = `translate(${cursor.x}px, ${cursor.y}px) scale(var(--collab-inverse-scale, 1))`;
+  entry.element.style.transform = `translate(${entry.x}px, ${entry.y}px) scale(var(--collab-inverse-scale, 1))`;
   window.lucide?.createIcons({ attrs: { "aria-hidden": "true", "stroke-width": 1.8 } });
+  updateCanvasCollabEdgeIndicators(entry.seenAt || Date.now());
+  scheduleCanvasMinimapRender();
   if (!canvasCollabState.cursorPruneTimer) {
     canvasCollabState.cursorPruneTimer = window.setInterval(() => pruneCanvasCollabCursors(), 1500);
   }
 }
 
 function clearCanvasCollabCursors() {
-  for (const cursor of canvasCollabState.cursors.values()) cursor.element?.remove();
+  for (const cursor of canvasCollabState.cursors.values()) {
+    cursor.element?.remove();
+    cursor.edgeElement?.remove();
+  }
   canvasCollabState.cursors.clear();
   clearInterval(canvasCollabState.cursorPruneTimer);
   canvasCollabState.cursorPruneTimer = 0;
   canvasCollabCursorLayer()?.classList.add("is-idle");
+  canvasCollabEdgeLayer()?.classList.add("is-idle");
+  scheduleCanvasMinimapRender();
 }
 
 /**
@@ -22181,7 +22395,24 @@ function ensureCanvasCollabClient(boardId) {
     onUsers: (users, info) => {
       canvasCollabState.users = users;
       renderCanvasCollabPresence();
-      if (!users.length) clearCanvasCollabCursors();
+      if (!users.length) {
+        clearCanvasCollabCursors();
+      } else {
+        const activeIds = new Set(users.map((user) => String(user?.clientId || "")).filter(Boolean));
+        let removed = false;
+        for (const [clientId, entry] of canvasCollabState.cursors) {
+          if (activeIds.has(String(clientId))) continue;
+          canvasCollabState.cursors.delete(clientId);
+          entry.element?.remove();
+          entry.edgeElement?.remove();
+          removed = true;
+        }
+        if (removed) {
+          canvasCollabState.cursorLayer?.classList.toggle("is-idle", canvasCollabState.cursors.size === 0);
+          updateCanvasCollabEdgeIndicators();
+          scheduleCanvasMinimapRender();
+        }
+      }
       const revision = Number(info?.revision);
       if (Number.isFinite(revision) && revision > Number(canvasState.activeBoardRevision || 0)) {
         void reloadCanvasBoardForCollaboration();
@@ -22437,8 +22668,6 @@ function scheduleCanvasSave(node = null) {
   }
   const scoped = window.NeonCanvasPerformanceFlags?.dirtySave !== false && node?.dataset?.id;
   collectCanvasDirtyOperations({ nodeIds: scoped ? new Set([String(node.dataset.id)]) : null });
-  if (next.type === "node.upsert" && next.after) syncCanvasOverviewNode(next.after);
-  else if (next.type === "node.delete") removeCanvasOverviewNode(entityId);
   scheduleCanvasMinimapRender();
   canvasState.hasUnsavedChanges = true;
   clearTimeout(canvasState.saveTimer);
@@ -32312,6 +32541,7 @@ function applyCanvasTransformNow() {
   if (minimapZoom && minimapZoom.textContent !== zoomLabel) minimapZoom.textContent = zoomLabel;
   reprojectCanvasSceneLayer();
   scheduleCanvasMinimapRender();
+  updateCanvasCollabEdgeIndicators();
   updateCanvasSelectionFrame();
   window.FloraGeneratorComposer?.syncViewport?.();
   const toolNode = canvasImageToolInteraction?.node;
@@ -32653,6 +32883,21 @@ function renderCanvasMinimap() {
       ctx.fillStyle = "rgba(245, 246, 240, 0.28)";
       ctx.fillRect(x, y, w, h);
     }
+  }
+
+  // Draw active collaborator positions as matching colored dots on the minimap.
+  for (const cursor of canvasCollabState.cursors.values()) {
+    if (!Number.isFinite(cursor.x) || !Number.isFinite(cursor.y)) continue;
+    const cx = toMapX(cursor.x);
+    const cy = toMapY(cursor.y);
+    if (cx < -6 || cx > cssW + 6 || cy < -6 || cy > cssH + 6) continue;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 3.2, 0, Math.PI * 2);
+    ctx.fillStyle = `hsl(${cursor.hue || "180"} 74% 58%)`;
+    ctx.fill();
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = "rgba(12, 12, 11, 0.85)";
+    ctx.stroke();
   }
 
   // Draw current viewport indicator frame.

@@ -343,3 +343,128 @@ test("computeCanvasCenterFitTransform centers off-origin canvas content cleanly 
   assert.match(script, /id="canvasMinimap"/);
   assert.match(script, /function initializeCanvasMinimap\(\)/);
 });
+
+test("scheduleCanvasSave executes cleanly without undefined next/entityId and image job paths isolate save failures", () => {
+  const script = fs.readFileSync(path.join(root, "neon-workbench/design-sources/script-before-save-bridge.js"), "utf8");
+  const saveFnSource = script.slice(
+    script.indexOf("function scheduleCanvasSave("),
+    script.indexOf("\nfunction startCanvasAutoSave("),
+  );
+  assert.ok(!/\bnext\b/.test(saveFnSource), "scheduleCanvasSave must never reference undefined next");
+  assert.ok(!/\bentityId\b/.test(saveFnSource), "scheduleCanvasSave must never reference undefined entityId");
+
+  const calls = [];
+  let scheduledFn = null;
+  let scheduledDelay = 0;
+  const scope = {
+    Set,
+    String,
+    window: { NeonCanvasPerformanceFlags: { dirtySave: true } },
+    canvasState: { isRestoring: false, selectionDragging: false, hasUnsavedChanges: false, saveTimer: null },
+    isActiveCanvasBoardReadOnly: () => false,
+    collectCanvasDirtyOperations: opts => calls.push(["collect", opts]),
+    scheduleCanvasMinimapRender: () => calls.push(["minimap"]),
+    saveCanvasBoardNow: () => calls.push(["saveNow"]),
+    clearTimeout: () => calls.push(["clearTimeout"]),
+    setTimeout: (fn, delay) => {
+      scheduledFn = fn;
+      scheduledDelay = delay;
+      calls.push(["setTimeout", delay]);
+      return 123;
+    },
+  };
+  vm.createContext(scope);
+  vm.runInContext(saveFnSource, scope);
+
+  // Execute scheduleCanvasSave() with both null and scoped node — must never throw ReferenceError
+  scope.scheduleCanvasSave();
+  assert.equal(scope.canvasState.hasUnsavedChanges, true);
+  assert.equal(scheduledDelay, 500);
+  assert.equal(typeof scheduledFn, "function");
+  assert.ok(calls.some(([k]) => k === "collect"));
+  assert.ok(calls.some(([k]) => k === "minimap"));
+
+  scope.scheduleCanvasSave({ dataset: { id: "node-img-1" } });
+  const scopedCall = calls.filter(([k]) => k === "collect").at(-1);
+  assert.ok(scopedCall[1].nodeIds instanceof Set && scopedCall[1].nodeIds.has("node-img-1"));
+
+  // Execute setCanvasImageDependencyState() when scheduleCanvasSave throws: model must still sync and no exception escapes
+  const depFnSource = script.slice(
+    script.indexOf("function setCanvasImageDependencyState("),
+    script.indexOf("\nfunction syncCanvasImageDependencyModel("),
+  );
+  const depCalls = [];
+  const depScope = {
+    console: { warn: () => depCalls.push("warn") },
+    refreshCanvasDownstreamNodes: id => depCalls.push(`refresh:${id}`),
+    syncCanvasImageDependencyModel: n => depCalls.push(`sync:${n.dataset.imageDependencyState}`),
+    scheduleCanvasSave: () => { throw new Error("transient save error"); },
+  };
+  vm.createContext(depScope);
+  vm.runInContext(depFnSource, depScope);
+  const fakeNode = { dataset: { id: "img-42", imageDependencyState: "" } };
+  depScope.setCanvasImageDependencyState(fakeNode, "running");
+  assert.equal(fakeNode.dataset.imageDependencyState, "running");
+  assert.deepEqual(depCalls, ["refresh:img-42", "sync:running", "warn"]);
+
+  // Verify createCanvasImageJob wraps scheduleCanvasSave in try/catch after job creation
+  const createJobSlice = script.slice(
+    script.indexOf("syncCanvasImageJobProgress(node, data.job);"),
+    script.indexOf("async function waitForCanvasImageJob("),
+  );
+  assert.match(createJobSlice, /try\s*\{\s*scheduleCanvasSave\(\);\s*\}\s*catch/);
+});
+
+test("computeCollabEdgeIndicator projects off-screen collaborators onto viewport edges and declutters overlaps", () => {
+  const script = fs.readFileSync(path.join(root, "neon-workbench/design-sources/script-before-save-bridge.js"), "utf8");
+  const fnSource = script.slice(
+    script.indexOf("function computeCollabEdgeIndicator("),
+    script.indexOf("\nfunction focusCanvasOnWorldPoint("),
+  );
+  const scope = { Math, Number, Array };
+  vm.createContext(scope);
+  vm.runInContext(fnSource, scope);
+
+  const view = { x: 0, y: 0, scale: 1, width: 1440, height: 900 };
+  const margins = { left: 16, right: 16, top: 72, bottom: 28 };
+
+  // Inside viewport -> no edge badge
+  const inside = scope.computeCollabEdgeIndicator(500, 400, view, margins);
+  assert.equal(inside.inside, true);
+
+  // Far right -> clamped to right edge pointing right (~0 deg)
+  const right = scope.computeCollabEdgeIndicator(4000, 450, view, margins);
+  assert.equal(right.inside, false);
+  assert.equal(right.edge, "right");
+  assert.equal(Math.round(right.x), 1440 - 16);
+  assert.ok(Math.abs(right.angleDeg) < 2, `expected ~0 deg right arrow, got ${right.angleDeg}`);
+
+  // Far left -> clamped to left edge pointing left (~180/-180 deg)
+  const left = scope.computeCollabEdgeIndicator(-2000, 450, view, margins);
+  assert.equal(left.inside, false);
+  assert.equal(left.edge, "left");
+  assert.equal(Math.round(left.x), 16);
+  assert.ok(Math.abs(Math.abs(left.angleDeg) - 180) < 2);
+
+  // Far top -> clamped to top edge pointing up (~-90 deg)
+  const top = scope.computeCollabEdgeIndicator(720, -1500, view, margins);
+  assert.equal(top.inside, false);
+  assert.equal(top.edge, "top");
+  assert.equal(Math.round(top.y), 72);
+  assert.ok(Math.abs(top.angleDeg + 90) < 2);
+
+  // Far bottom -> clamped to bottom edge pointing down (~+90 deg)
+  const bottom = scope.computeCollabEdgeIndicator(720, 2600, view, margins);
+  assert.equal(bottom.inside, false);
+  assert.equal(bottom.edge, "bottom");
+  assert.equal(Math.round(bottom.y), 900 - 28);
+  assert.ok(Math.abs(bottom.angleDeg - 90) < 2);
+
+  // Overlapping collaborators on same right edge -> cleanly separated by >= 36px
+  const items = [
+    { id: "a", edge: "right", x: 1424, y: 450 },
+    { id: "b", edge: "right", x: 1424, y: 452 },
+  ];
+  scope.declutterCollabEdgeIndicators(items, { minX: 60, maxX: 1380, minY: 88, maxY: 856 });
+  assert.ok(Math.abs(items[1].y - items[0].y) >= 36, `expected >= 36px separation, got ${Math.abs(items[1].y - items[0].y)}`);
+});
