@@ -1178,6 +1178,10 @@ function hitTestCanvasScene(x, y) {
 }
 
 function scheduleCanvasSceneRender() {
+  if (canvasSceneTextureRenderTimer) {
+    clearTimeout(canvasSceneTextureRenderTimer);
+    canvasSceneTextureRenderTimer = 0;
+  }
   if (canvasSceneRenderFrame) return;
   canvasSceneRenderFrame = requestAnimationFrame(() => {
     canvasSceneRenderFrame = 0;
@@ -1226,8 +1230,12 @@ function resolveCanvasSceneTexture(source, node, { cachedOnly = false } = {}) {
       displayedMaxSide: Math.max(existing.width, existing.height) * fit * displayUnit * (window.devicePixelRatio || 1),
     });
     const pixels = existing.width * existing.height;
-    if ((quality === "original" || existing.quality === "original" && visible) && (canvasSceneOriginalDemand.has(key)
-      || (canvasSceneOriginalDemand.size < 8 && canvasSceneOriginalPixels + pixels <= 64 * 1024 * 1024))) {
+    const priorityBudget = typeof canvasSceneOriginalPriorityKeys !== "undefined" ? canvasSceneOriginalPriorityKeys : null;
+    const withinBudget = priorityBudget
+      ? priorityBudget.has(key)
+      : (canvasSceneOriginalDemand.has(key)
+        || (canvasSceneOriginalDemand.size < 8 && canvasSceneOriginalPixels + pixels <= 64 * 1024 * 1024));
+    if (quality === "original" && withinBudget) {
       if (!canvasSceneOriginalDemand.has(key)) canvasSceneOriginalPixels += pixels;
       canvasSceneOriginalDemand.add(key);
       if (existing.quality !== "original" && !canvasMediaScheduler.isPending(existing.originalTaskKey)
@@ -1255,7 +1263,7 @@ function resolveCanvasSceneTexture(source, node, { cachedOnly = false } = {}) {
                 if (canvasSceneTextureCache.get(key) === existing && canvasSceneOriginalDemand.has(key)) {
                   existing.image = image;
                   existing.quality = "original";
-                  scheduleCanvasSceneTextureRender();
+                  (typeof scheduleCanvasSceneTextureRender === "function" ? scheduleCanvasSceneTextureRender : scheduleCanvasSceneRender)();
                 }
                 finish();
               };
@@ -1310,7 +1318,7 @@ function resolveCanvasSceneTexture(source, node, { cachedOnly = false } = {}) {
                 entry.width = image.naturalWidth;
                 entry.height = image.naturalHeight;
                 canvasImageDimensions.set(key, { width: entry.width, height: entry.height });
-                scheduleCanvasSceneTextureRender();
+                (typeof scheduleCanvasSceneTextureRender === "function" ? scheduleCanvasSceneTextureRender : scheduleCanvasSceneRender)();
               } else {
                 entry.state = "error";
                 entry.retryAfter = Date.now() + 60_000;
@@ -1347,7 +1355,7 @@ function resolveCanvasSceneTexture(source, node, { cachedOnly = false } = {}) {
       entry.width = Number(item.width) || image.naturalWidth;
       entry.height = Number(item.height) || image.naturalHeight;
       canvasImageDimensions.set(key, { width: entry.width, height: entry.height });
-      scheduleCanvasSceneTextureRender();
+      (typeof scheduleCanvasSceneTextureRender === "function" ? scheduleCanvasSceneTextureRender : scheduleCanvasSceneRender)();
     };
     image.onerror = fallbackToOriginal;
     image.src = thumbnailUrl;
@@ -1361,6 +1369,66 @@ function resolveCanvasSceneTexture(source, node, { cachedOnly = false } = {}) {
     }
   }
   return null;
+}
+
+let canvasSceneOriginalPriorityKeys = null;
+
+function selectCanvasSceneOriginalPriorityKeys(visualNodes, viewport, displayUnit) {
+  const vw = Number(viewport?.clientWidth || 0);
+  const vh = Number(viewport?.clientHeight || 0);
+  if (vw <= 0 || vh <= 0 || !window.ImageLoadingRules) return new Set();
+  const scale = Math.max(0.000001, Number(canvasState.scale) || 1);
+  const dpr = window.devicePixelRatio || 1;
+  const centerX = vw / 2;
+  const centerY = vh / 2;
+  const bestByKey = new Map();
+  for (const node of visualNodes) {
+    const key = String(node?.previewSource || node?.imageSrc || node?.resultSrc || node?.result?.src || "");
+    if (!key) continue;
+    const existing = canvasSceneTextureCache.get(key);
+    if (existing?.state !== "ready") continue;
+    const left = canvasState.x + Number(node?.x || 0) * scale;
+    const top = canvasState.y + Number(node?.y || 0) * scale;
+    const width = Number(node?.width || 0) * scale;
+    const height = Number(node?.height || 0) * scale;
+    const visLeft = Math.max(0, left);
+    const visTop = Math.max(0, top);
+    const visRight = Math.min(vw, left + width);
+    const visBottom = Math.min(vh, top + height);
+    if (visRight <= visLeft || visBottom <= visTop) continue;
+    const fit = Math.min(width / existing.width, height / existing.height);
+    const quality = window.ImageLoadingRules.chooseCanvasImageQuality({
+      visible: true,
+      scale,
+      detailReady: canvasDetailReady,
+      currentQuality: existing.quality,
+      displayedMaxSide: Math.max(existing.width, existing.height) * fit * displayUnit * dpr,
+    });
+    if (quality !== "original") continue;
+    const visibleArea = (visRight - visLeft) * (visBottom - visTop);
+    const dx = (visLeft + visRight) / 2 - centerX;
+    const dy = (visTop + visBottom) / 2 - centerY;
+    const centerDistSq = dx * dx + dy * dy;
+    const pixels = existing.width * existing.height;
+    const prev = bestByKey.get(key);
+    if (!prev || visibleArea > prev.visibleArea || (visibleArea === prev.visibleArea && centerDistSq < prev.centerDistSq)) {
+      bestByKey.set(key, { key, visibleArea, centerDistSq, pixels, isOriginal: existing.quality === "original" });
+    }
+  }
+  const ranked = [...bestByKey.values()].sort((a, b) => (
+    b.visibleArea - a.visibleArea
+    || a.centerDistSq - b.centerDistSq
+    || Number(b.isOriginal) - Number(a.isOriginal)
+  ));
+  const allowed = new Set();
+  let totalPixels = 0;
+  for (const item of ranked) {
+    if (allowed.size >= 8) break;
+    if (totalPixels + item.pixels > 64 * 1024 * 1024) continue;
+    allowed.add(item.key);
+    totalPixels += item.pixels;
+  }
+  return allowed;
 }
 
 function renderCanvasSceneLayer() {
@@ -1417,6 +1485,7 @@ function renderCanvasSceneLayer() {
     activeRows.reverse();
   }
   const interaction = activeRows.length ? ensureCanvasInteractionLayer() : canvasInteractionLayer;
+  canvasSceneOriginalPriorityKeys = selectCanvasSceneOriginalPriorityKeys(visualNodes, viewport, displayUnit);
   const renderOptions = {
     visualNodes: baseRows,
     visualConnections: getCanvasSceneConnectionSegments(page),
@@ -1432,15 +1501,19 @@ function renderCanvasSceneLayer() {
     resolveNodeVisualGeometry,
     resolveNodeLabel: node => window.FloraNodeTags?.resolve(node.nodeLabelId),
   };
-  layer.render(renderOptions);
-  if (interaction) {
-    interaction.canvas.parentElement.hidden = activeRows.length === 0;
-    if (activeRows.length) {
-      interaction.devicePixelRatio = layer.devicePixelRatio;
-      interaction.resize(width, height, padding);
-      interaction.render({...renderOptions, visualNodes:activeRows, visualConnections:[]});
-      syncCanvasInteractionTransform();
-    } else releaseCanvasInteractionLayer();
+  try {
+    layer.render(renderOptions);
+    if (interaction) {
+      interaction.canvas.parentElement.hidden = activeRows.length === 0;
+      if (activeRows.length) {
+        interaction.devicePixelRatio = layer.devicePixelRatio;
+        interaction.resize(width, height, padding);
+        interaction.render({...renderOptions, visualNodes:activeRows, visualConnections:[]});
+        syncCanvasInteractionTransform();
+      } else releaseCanvasInteractionLayer();
+    }
+  } finally {
+    canvasSceneOriginalPriorityKeys = null;
   }
   syncCanvasConnectionLayers();
   canvasVirtualStore.mountedElements().forEach(node => {
@@ -5644,7 +5717,11 @@ function initializeCanvasBoard() {
   if (!viewport || !plane || !imageInput || !nodeImageInput || !nodeVideoInput || !nodeAudioInput || !nodeAssetInput || !nodeMenu || !connectMenu || !imageMenu || !contextMenu) return;
   window.CanvasFeatureRegistry?.syncControls();
   ensureCanvasSceneLayer();
-  window.addEventListener("resize", renderCanvasSceneLayer);
+  getCachedCanvasViewportSize(viewport);
+  window.addEventListener("resize", () => {
+    renderCanvasSceneLayer();
+    canvasVirtualizer.schedule();
+  });
   initializeCanvasImageActions(viewport, nodeImageInput);
 
   plane.addEventListener("focusin", (event) => {
@@ -14153,7 +14230,17 @@ function getCachedCanvasViewportSize(viewport) {
     canvasViewportSize = { width: viewport.clientWidth, height: viewport.clientHeight };
     if (typeof ResizeObserver === "function") {
       canvasViewportSizeObserver = new ResizeObserver(() => {
-        canvasViewportSize = { width: viewport.clientWidth, height: viewport.clientHeight };
+        const prevWidth = canvasViewportSize.width;
+        const prevHeight = canvasViewportSize.height;
+        const nextWidth = viewport.clientWidth;
+        const nextHeight = viewport.clientHeight;
+        canvasViewportSize = { width: nextWidth, height: nextHeight };
+        if ((prevWidth <= 0 || prevHeight <= 0) && nextWidth > 0 && nextHeight > 0 && canvasState.activeBoardId && !canvasState.isRestoring) {
+          scheduleCanvasSceneRender();
+          canvasVirtualizer.schedule();
+          scheduleCanvasConnectionRender({ trailing: false });
+          scheduleCanvasImageQualityUpdate();
+        }
       });
       canvasViewportSizeObserver.observe(viewport);
     }
@@ -20082,15 +20169,16 @@ async function runCanvasImageTool(node, tool, options = {}) {
       return fail(message, "cancelled", "cancelled", { task_id: taskId, submission_attempted: submitted });
     }
     const reason = String(error?.message || "任务没有完成。");
+    const formattedFailure = reason.startsWith(`${toolLabel}失败`) ? reason : `${toolLabel}失败：${reason}`;
     if (pending.isConnected || node.isConnected) {
       if (activateSource) selectCanvasNode(node);
-      setCanvasNodeStatus(node, `${toolLabel}失败：${reason}`);
-      setCanvasStatus(`${toolLabel}失败：${reason}`);
+      setCanvasNodeStatus(node, formattedFailure);
+      setCanvasStatus(formattedFailure);
     }
     const retry = tool === "outpaint" && submitted && !error.retrySafe
       ? { taskId, requestId, snapshot: JSON.stringify({ geometry: options.geometry, prompt: options.prompt || "" }) }
       : undefined;
-    return fail(`${toolLabel}失败：${reason}`, error?.code || "tool_failed", "failed", {
+    return fail(formattedFailure, error?.code || "tool_failed", "failed", {
       task_id: taskId, submission_attempted: submitted, outpaint_retry: retry,
     });
   } finally {
@@ -21075,6 +21163,7 @@ function clearCanvasPlane() {
   if (plane) window.imageResources?.disconnect(plane);
   clearTimeout(canvasDetailTimer);
   canvasDetailTimer = 0;
+  canvasMediaScheduler.setInteractionActive(false);
   clearTimeout(canvasVirtualRefreshTimer);
   canvasVirtualRefreshTimer = 0;
   canvasDetailReady = false;
@@ -22753,7 +22842,9 @@ function completeCanvasBoardRestore(context, { refsAlreadyRefreshed = false } = 
   // Unlock the detail pass here instead of waiting for the user to pan or zoom:
   // before this, a freshly opened board never reached the idle state, so images
   // that rely on the quality pass stayed empty until the first gesture.
+  canvasMediaScheduler.setInteractionActive(false);
   canvasDetailReady = true;
+  scheduleCanvasSceneRender();
   scheduleCanvasImageQualityUpdate();
   warmCanvasViewportThumbnails();
   scheduleCanvasThumbnailSweep();
@@ -30231,6 +30322,8 @@ async function beginCanvasGroupResize(event, group) {
       forward.forEach(op => stageCanvasOperation(op));
       scheduleCanvasSave();
     }
+    scheduleCanvasImageQualityUpdate();
+    scheduleCanvasSceneRender();
   };
   const move = next => { if (next.pointerId === event.pointerId) { latest = next; paint(); } };
   const stop = next => {
@@ -30355,6 +30448,8 @@ async function beginCanvasSelectionResize(event) {
       forward.forEach(op => stageCanvasOperation(op));
       scheduleCanvasSave();
     }
+    scheduleCanvasImageQualityUpdate();
+    scheduleCanvasSceneRender();
   };
   const move = next => { latest = next; paint(); };
   const stop = () => { ended = true; finish(); };
@@ -30506,6 +30601,8 @@ function beginCanvasNodeResize(event) {
       stageCanvasOperation(operation);
     }
     scheduleCanvasSave();
+    scheduleCanvasImageQualityUpdate();
+    scheduleCanvasSceneRender();
   };
   window.addEventListener("pointermove", move);
   window.addEventListener("pointerup", up, { once: true });

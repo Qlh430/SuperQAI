@@ -214,7 +214,7 @@ modules["canvas-image-job-repeat"] = [["design-sources/script-before-save-bridge
 modules["canvas-viewport-resilience"] = [
   ["design-sources/script-before-save-bridge.js", "script.js"],
   ...modulePairs(["canvas-virtualizer.js", "canvas-representation-host.js", "canvas-scene-layer.js"]),
-  ...["canvas-viewport-data-source.js", "canvas-paged-store.js"].map(file => [`../host-sources/app/${file}`, file]),
+  ...["canvas-viewport-data-source.js", "canvas-paged-store.js", "image-loading-rules.js"].map(file => [`../host-sources/app/${file}`, file]),
 ]
 modules["canvas-text-scroll"] = modulePairs(["canvas-representation-host.js", "canvas-node-visuals.js"])
 modules["canvas-fullscreen-original-preview"] = [["design-sources/script-before-save-bridge.js", "script.js"]]
@@ -417,7 +417,10 @@ modules["release-host-sync"] = [
   "desktop/portable-launcher-migration.js", "desktop/portable-launcher/BenDo.exe",
   "desktop/rollback-retention.js", "desktop/update-install.js", "desktop/updater.js", "desktop/component-state.js",
   "desktop/runtime-retention.js", "desktop/update-helper.js", "desktop/update-files.js",
+  "desktop/update-ipc.js", "desktop/preload.js",
   "canvas-node-preview-rules.js",
+  "image-loading-rules.js",
+  "workflows/klein-adaptive-lighting-relight.json",
   "canvas-agent-conversation-store.js", "canvas-agent-core.js", "canvas-agent-http-api.js",
   "canvas-agent-runtime.js", "canvas-agent-conversation.js", "canvas-agent-capabilities.js", "skills/canvas-agent-core/SKILL.md",
   "canvas-query-service.js",
@@ -429,7 +432,7 @@ modules["release-host-sync"] = [
   "skills/poster-design/references/creative-brief.md", "skills/poster-design/references/festival-poster.md",
   "skills/poster-design/references/poster-playbook.md",
 ].map(name => [`../host-sources/app/${name}`, name]).concat(modulePairs([
-  "comfy-workflow-task-service.js", "media-generation-http-api.js",
+  "comfy-workflow-task-service.js", "klein-relight-workflow.cjs", "media-generation-http-api.js",
   "comfyui-client.js", "qwen-tts-reference.cjs", "audio-output-persistence.js",
   "h3-commerce-workflow.js", "minimax-h3-task-service.js",
   "flora-generator-composer.js",

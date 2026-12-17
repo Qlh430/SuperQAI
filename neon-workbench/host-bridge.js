@@ -232,6 +232,7 @@
     engineKind = kind;
     returnButton.textContent = "返回工作台";
     frame.hidden = true;
+    window.dispatchEvent(new Event("resize"));
   }
   async function invoke(event) {
     if (!frame || event.source !== frame.contentWindow || event.origin !== location.origin) return;

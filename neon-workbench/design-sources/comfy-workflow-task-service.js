@@ -783,14 +783,14 @@ function createComfyWorkflowTaskService({
     });
   }
 
-  async function prepareMediaToolWorkflow(type, comfyUrl) {
+  async function prepareMediaToolWorkflow(type, comfyUrl, { withInfo = false } = {}) {
     const file = getWorkflowFile(type);
     if (!file || !fs.existsSync(file)) throw new Error("当前宿主缺少任务工作流模板。");
     const template = JSON.parse(fs.readFileSync(file, "utf8"));
     const info = await comfyClient.fetchObjectInfo(comfyUrl);
-    if (type === "kandinsky-video-sr") return videoSr.prepareVideoSrWorkflow(template, info);
+    if (type === "kandinsky-video-sr") return withInfo ? { template: videoSr.prepareVideoSrWorkflow(template, info), info } : videoSr.prepareVideoSrWorkflow(template, info);
     relight.assertKleinRelightCapabilities(template, info);
-    return template;
+    return withInfo ? { template, info } : template;
   }
 
   async function uploadOriginalMedia(taskId, comfyUrl, file, mime) {
@@ -816,7 +816,7 @@ function createComfyWorkflowTaskService({
     const profile = relight.KLEIN_RELIGHT_PROFILES[payload.profile];
     if (!profile) throw new Error("溶图强度无效。");
     updateWorkflowTask(taskId, { status: "running", message: "正在检查溶图工作流和原图…" });
-    const template = await prepareMediaToolWorkflow("klein-relight", comfyUrl);
+    const { template, info: objectInfo } = await prepareMediaToolWorkflow("klein-relight", comfyUrl, { withInfo: true });
     const fileSize = (await fs.promises.stat(payload.originalFile)).size;
     if (!fileSize || fileSize > maxMediaUploadBytes) throw new Error("原图为空或超过宿主的媒体传输大小限制。");
     const source = getImageDimensionsFromBuffer(await fs.promises.readFile(payload.originalFile));
@@ -825,22 +825,79 @@ function createComfyWorkflowTaskService({
     const seed = crypto.randomInt(0, 2 ** 32);
     updateWorkflowTask(taskId, { stage: "upload", message: "正在上传原图到 ComfyUI…" });
     const imageName = await uploadOriginalMedia(taskId, comfyUrl, payload.originalFile);
-    const workflow = relight.addKleinRelightGate(relight.buildKleinRelightWorkflow(template, {
-      profile: profile.id, seed, imageName, outputPrefix: prefix,
-    }));
-    const { promptId, history } = await submitMediaTool(taskId, comfyUrl, workflow);
-    const target = relight.extractRecognitionText(history, "63");
+    const submitAttempt = async (attemptPrefix, gateOptions = {}) => {
+      const workflow = relight.addKleinRelightGate(relight.buildKleinRelightWorkflow(template, {
+        profile: profile.id, seed, imageName, outputPrefix: attemptPrefix,
+      }), gateOptions);
+      return submitMediaTool(taskId, comfyUrl, workflow);
+    };
+
+    let activePrefix = prefix;
+    let { promptId, history } = await submitAttempt(activePrefix);
+    let target = relight.extractRecognitionText(history, "63");
+    const hasRecognizedTarget = Boolean(target && !/\bunknown\b/i.test(target));
+    const detections = relight.extractFlorenceDetections(history, "90009");
+    const analysis = relight.analyzeFlorenceDetections(detections, source.width, source.height);
+    const hasOutput = Boolean(history.outputs?.["19"]?.images?.length);
+    const hasGrownMask = Boolean(history.outputs?.["74"]?.images?.length);
+    const shouldFilterOversized = hasRecognizedTarget
+      && analysis.oversizedIndices.length > 0
+      && analysis.validIndices.length > 0;
+    const shouldShrinkGrowthForLargeSubject = !hasOutput
+      && hasRecognizedTarget
+      && hasGrownMask
+      && analysis.oversizedIndices.length === 0
+      && analysis.validIndices.length > 0
+      && analysis.recommendedGrowth < 25;
+
+    if (shouldFilterOversized || shouldShrinkGrowthForLargeSubject) {
+      updateWorkflowTask(taskId, {
+        stage: "submit",
+        message: shouldFilterOversized
+          ? `检测到误框背景区域，正在精准过滤产品区域（${target}）并重试溶图…`
+          : `主体占画面较大，正在收窄遮罩外扩比例并重试溶图…`,
+      });
+      activePrefix = `${prefix}_f1`;
+      ({ promptId, history } = await submitAttempt(activePrefix, {
+        outputMaskSelect: analysis.validIndices.join(","),
+        growthPercent: analysis.recommendedGrowth,
+        checkRawMaskOnly: true,
+      }));
+      target = relight.extractRecognitionText(history, "63") || target;
+    }
+
+    if (!history.outputs?.["19"]?.images?.length
+      && hasRecognizedTarget
+      && relight.supportsFlorenceTask(objectInfo, relight.FLORENCE_SEGMENTATION_TASK)) {
+      updateWorkflowTask(taskId, {
+        stage: "submit",
+        message: `常规框选未命中有效产品区域（${target}），正在切换精细分割重试溶图…`,
+      });
+      activePrefix = `${prefix}_seg`;
+      ({ promptId, history } = await submitAttempt(activePrefix, {
+        florenceTask: relight.FLORENCE_SEGMENTATION_TASK,
+        outputMaskSelect: "",
+        growthPercent: 12,
+        checkRawMaskOnly: false,
+      }));
+      target = relight.extractRecognitionText(history, "63") || target;
+    }
+
     if (!history.outputs?.["19"]?.images?.length) {
-      throw Object.assign(new Error(!target || /\bunknown\b/i.test(target)
-        ? "未能识别可溶图的产品，已停止局部采样。"
-        : "产品定位未得到有效遮罩，或工作流未返回最终图片。"), { retrySafe: true });
+      const finalHasGrownMask = Boolean(history.outputs?.["74"]?.images?.length);
+      const failureMessage = !target || /\bunknown\b/i.test(target)
+        ? "未能识别画面中的主体产品，已停止局部采样。"
+        : !finalHasGrownMask
+          ? `已识别产品（${target}），但未定位到有效产品区域。`
+          : `产品定位区域过大（几乎覆盖全图，识别词：${target}），已停止溶图以防破坏背景。`;
+      throw Object.assign(new Error(failureMessage), { retrySafe: true });
     }
     const sample = await comfyClient.readHistoryImageDimensions(comfyUrl, history, "90004", getImageDimensionsFromBuffer);
     if (!sample?.width || !sample?.height || Math.max(sample.width, sample.height) > 2048) {
       throw new Error("无法验证溶图局部采样尺寸或采样长边超过 2048px。");
     }
     updateWorkflowTask(taskId, { stage: "save", message: "正在保存并核对原分辨率溶图结果…" });
-    const images = await comfyClient.saveHistoryImages(comfyUrl, history, `${prefix}_`, ["19"], {
+    const images = await comfyClient.saveHistoryImages(comfyUrl, history, `${activePrefix}_`, ["19"], {
       strictPreferred: true, lastOnly: true, taskId, ownerUserId: mediaTaskService.get(taskId)?.ownerUserId,
     });
     const output = images[0] && getImageReferenceDimensions(images[0]);

@@ -11,8 +11,11 @@ const { execFile } = require("node:child_process");
 const { safePath, validateConstraints, verifyPublisher, verifyNativeCompatibility } = require("./update-validation");
 
 const UPDATE_SOURCE = "https://api.github.com/repos/Qlh430/SuperQAI/releases/latest";
+const LATEST_RELEASE_PAGE = "https://github.com/Qlh430/SuperQAI/releases/latest";
 const ASSET_PREFIX = "https://github.com/Qlh430/SuperQAI/releases/download/";
 const ASSET_API_PREFIX = "https://api.github.com/repos/Qlh430/SuperQAI/releases/assets/";
+const RELEASE_TAG_PATH_RE = /^\/Qlh430\/SuperQAI\/releases\/tag\/(v\d+\.\d+\.\d+)$/;
+const NON_FALLBACK_RE = /磁盘空间不足|已有更新|不能覆盖正在运行/;
 const UPDATER_VERSION = 1;
 const VERSION_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
 const FILE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,180}$/;
@@ -68,8 +71,8 @@ function approvedAssetUrl(value) {
 }
 
 function trustedAssetUrl(asset) {
-  if (approvedAssetApiUrl(asset?.url)) return asset.url;
   if (approvedBrowserAssetUrl(asset?.browser_download_url)) return asset.browser_download_url;
+  if (approvedAssetApiUrl(asset?.url)) return asset.url;
   return "";
 }
 
@@ -344,8 +347,154 @@ function normalizeComponentRollback(value) {
   };
 }
 
-async function readResponseBytes(response, maxBytes) {
-  if (!response?.ok) throw new Error(`下载失败（HTTP ${response?.status || 0}）。`);
+function measurePathBytes(target) {
+  let stat;
+  try { stat = fs.lstatSync(target); } catch { return 0; }
+  if (stat.isSymbolicLink()) return 0;
+  if (stat.isFile()) return Number(stat.size || 0);
+  if (!stat.isDirectory()) return 0;
+  let total = 0;
+  let entries;
+  try { entries = fs.readdirSync(target, { withFileTypes: true }); } catch { return 0; }
+  for (const entry of entries) {
+    if (entry.isSymbolicLink()) continue;
+    total += measurePathBytes(path.join(target, entry.name));
+  }
+  return total;
+}
+
+function getUpdateStorageSummary(portableRoot) {
+  if (!portableRoot) return null;
+  const root = path.resolve(portableRoot);
+  const busy = fs.existsSync(inside(root, ".ai-runtime/updates/install.json")) ||
+    fs.existsSync(inside(root, ".ai-runtime/updates/helper.json")) ||
+    fs.existsSync(inside(root, ".ai-runtime/updates/ready.json"));
+  const rollback = require("./rollback-retention");
+  const runtimeRetention = require("./runtime-retention");
+  let active = "";
+  let previous = "";
+  try { active = runtimeName(fs.readFileSync(inside(root, ".ai-runtime/.active-runtime"), "utf8").trim()); } catch {}
+  try { previous = runtimeName(fs.readFileSync(inside(root, ".ai-runtime/.previous-runtime"), "utf8").trim()); } catch {}
+  const protectedRuntimeNames = [...new Set([active, previous].filter(Boolean))];
+  const protectedRuntimeBytes = protectedRuntimeNames.reduce((sum, name) => sum + measurePathBytes(inside(root, `.ai-runtime/versions/${name}`)), 0);
+
+  const cacheEntries = busy ? [] : pruneOrphanedUpdateArtifacts(root, { dryRun: true, minimumAgeMs: 0 });
+  const cacheBytes = cacheEntries.reduce((sum, relative) => sum + measurePathBytes(inside(root, `.ai-runtime/updates/${relative}`)), 0);
+
+  const rollbackNormal = busy ? { removed: [], kept: [], protected: [] } : rollback.pruneRollbackSnapshots(root, { dryRun: true, minimumAgeMs: 0 });
+  const rollbackWithFailed = busy ? { removed: [], kept: [], protected: [] } : rollback.pruneRollbackSnapshots(root, {
+    dryRun: true,
+    minimumAgeMs: 0,
+    keepFailed: 0,
+    allowConfirmedFailedCleanup: true,
+  });
+  const normalRollbackSet = new Set(rollbackNormal.removed || []);
+  const failedRollbackIds = (rollbackWithFailed.removed || []).filter(id => !normalRollbackSet.has(id));
+  const reclaimableSuccessfulRollbackBytes = [...normalRollbackSet].reduce((sum, id) => sum + measurePathBytes(inside(root, `.ai-runtime/rollback/${id}`)), 0);
+  const failedRollbackBytes = failedRollbackIds.reduce((sum, id) => sum + measurePathBytes(inside(root, `.ai-runtime/rollback/${id}`)), 0);
+
+  const runtimeNormal = busy ? { removed: [], kept: [] } : runtimeRetention.pruneRuntimeSnapshots(root, { dryRun: true, minimumAgeMs: 0 });
+  const reclaimableRuntimeNames = runtimeNormal.removed || [];
+  const reclaimableRuntimeBytes = reclaimableRuntimeNames.reduce((sum, name) => sum + measurePathBytes(inside(root, `.ai-runtime/versions/${name}`)), 0);
+
+  // Estimate extra old runtimes currently pinned solely by removable failed rollback snapshots.
+  const pinnedByFailedSet = new Set();
+  for (const id of failedRollbackIds) {
+    try {
+      const meta = readJson(inside(root, `.ai-runtime/rollback/${id}/components/meta.json`));
+      for (const candidate of [meta?.previousRuntime, meta?.candidateRuntime]) {
+        const clean = candidate ? runtimeName(candidate) : "";
+        if (clean && !protectedRuntimeNames.includes(clean) && !reclaimableRuntimeNames.includes(clean) && fs.existsSync(inside(root, `.ai-runtime/versions/${clean}`))) {
+          pinnedByFailedSet.add(clean);
+        }
+      }
+    } catch {}
+  }
+  const pinnedByFailedRuntimes = [...pinnedByFailedSet].sort();
+  const pinnedByFailedRuntimeBytes = pinnedByFailedRuntimes.reduce((sum, name) => sum + measurePathBytes(inside(root, `.ai-runtime/versions/${name}`)), 0);
+
+  const safeReclaimableBytes = cacheBytes + reclaimableSuccessfulRollbackBytes + reclaimableRuntimeBytes;
+  const failedReclaimableBytes = failedRollbackBytes + pinnedByFailedRuntimeBytes;
+  return {
+    busy,
+    activeRuntime: active,
+    previousRuntime: previous,
+    protectedRuntimes: protectedRuntimeNames,
+    protectedRuntimeBytes,
+    cacheCount: cacheEntries.length,
+    cacheBytes,
+    reclaimableRollbackCount: normalRollbackSet.size,
+    reclaimableRollbackBytes: reclaimableSuccessfulRollbackBytes,
+    reclaimableRuntimeCount: reclaimableRuntimeNames.length,
+    reclaimableRuntimeNames,
+    reclaimableRuntimeBytes,
+    failedRollbackCount: failedRollbackIds.length,
+    failedRollbackBytes,
+    pinnedByFailedRuntimes,
+    pinnedByFailedRuntimeBytes,
+    safeReclaimableBytes,
+    failedReclaimableBytes,
+    totalReclaimableBytes: safeReclaimableBytes + failedReclaimableBytes,
+  };
+}
+
+function cleanupUpdateStorage(portableRoot, options = {}) {
+  const root = path.resolve(portableRoot);
+  if (fs.existsSync(inside(root, ".ai-runtime/updates/install.json")) ||
+      fs.existsSync(inside(root, ".ai-runtime/updates/helper.json")) ||
+      fs.existsSync(inside(root, ".ai-runtime/updates/ready.json"))) {
+    throw new Error("当前有更新待安装或正在进行，请完成重启后再清理更新缓存。");
+  }
+  const includeFailedRollbacks = options.includeFailedRollbacks === true;
+  const runtimeDirBytes = () => (
+    measurePathBytes(inside(root, ".ai-runtime/updates")) +
+    measurePathBytes(inside(root, ".ai-runtime/rollback")) +
+    measurePathBytes(inside(root, ".ai-runtime/versions"))
+  );
+  const bytesBefore = runtimeDirBytes();
+  const removedCaches = pruneOrphanedUpdateArtifacts(root, { minimumAgeMs: 0 });
+  const rollback = require("./rollback-retention");
+  const rollbackResult = rollback.pruneRollbackSnapshots(root, {
+    minimumAgeMs: 0,
+    ...(includeFailedRollbacks ? { keepFailed: 0, allowConfirmedFailedCleanup: true } : {}),
+  });
+  const runtimeResult = require("./runtime-retention").pruneRuntimeSnapshots(root, { minimumAgeMs: 0 });
+  const bytesAfter = runtimeDirBytes();
+  const after = getUpdateStorageSummary(root);
+  const freedBytes = Math.max(0, bytesBefore - bytesAfter);
+  return {
+    includeFailedRollbacks,
+    freedBytes,
+    removedCaches,
+    removedRollbacks: rollbackResult.removed || [],
+    removedRuntimes: runtimeResult.removed || [],
+    errors: [...(rollbackResult.errors || []), ...(runtimeResult.errors || [])],
+    summary: after,
+  };
+}
+
+function isGitHubRateLimit(response, url = "") {
+  if (Number(response?.status) !== 403) return false;
+  const remaining = String(response?.headers?.get?.("x-ratelimit-remaining") || "").trim();
+  if (remaining === "0") return true;
+  let host = "";
+  try { host = new URL(String(url || response?.url || "")).hostname; } catch {}
+  return host === "api.github.com";
+}
+
+function httpFailure(response, url = "") {
+  const status = Number(response?.status || 0);
+  if (isGitHubRateLimit(response, url)) {
+    return Object.assign(
+      new Error("当前网络或代理节点触发 GitHub 频率限制（HTTP 403），请切换节点或稍后重试。"),
+      { code: "GITHUB_RATE_LIMIT", status: 403 },
+    );
+  }
+  return Object.assign(new Error(`下载失败（HTTP ${status}）。`), { code: `HTTP_${status}`, status });
+}
+
+async function readResponseBytes(response, maxBytes, url = "") {
+  if (!response?.ok) throw httpFailure(response, url);
   const chunks = []; let total = 0;
   for await (const value of response.body || []) {
     const chunk = Buffer.from(value); total += chunk.length;
@@ -452,9 +601,7 @@ async function downloadFile(url, destination, manifest, options = {}) {
         },
       });
       if (!response?.ok) {
-        const error = new Error(`下载失败（HTTP ${response?.status || 0}）。`);
-        error.code = `HTTP_${response?.status || 0}`;
-        throw error;
+        throw httpFailure(response, url);
       }
       let start = existing;
       if (start > 0 && response.status !== 206) {
@@ -602,6 +749,7 @@ function createUpdater(options = {}) {
           notes: prepared.notes,
           progress: 1,
           error: null,
+          ...(ready.componentUpdate ? { size: ready.componentUpdate.downloadSize, componentUpdate: ready.componentUpdate, updateMode: "component" } : { updateMode: componentRollback ? "rollback" : "full" }),
           componentRollback,
         };
       }
@@ -609,15 +757,85 @@ function createUpdater(options = {}) {
   }
   const requestBytes = async (url, limit, accept = "application/json") => {
     let response;
+    let isApiHost = false;
+    try { isApiHost = new URL(url).hostname === "api.github.com"; } catch {}
     try {
-      response = await fetchImpl(url, { signal: AbortSignal.timeout(30_000), headers: { Accept: accept, "User-Agent": "AI-OS-Updater/1", "X-GitHub-Api-Version": "2022-11-28" } });
+      response = await fetchImpl(url, {
+        signal: AbortSignal.timeout(30_000),
+        headers: {
+          Accept: accept,
+          "User-Agent": "AI-OS-Updater/1",
+          ...(isApiHost ? { "X-GitHub-Api-Version": "2022-11-28" } : {}),
+        },
+      });
     } catch (error) {
       throw networkFailure(error, url);
     }
     if (response.status === 404) { const error = new Error("GitHub Releases 尚未发布可用更新。"); error.code = "UNPUBLISHED"; throw error; }
-    return readResponseBytes(response, limit);
+    return readResponseBytes(response, limit, url);
   };
   const requestJson = async (...args) => JSON.parse((await requestBytes(...args)).toString("utf8"));
+  const fetchLatestReleaseViaWeb = async () => {
+    let response;
+    try {
+      response = await fetchImpl(LATEST_RELEASE_PAGE, {
+        redirect: "follow",
+        signal: AbortSignal.timeout(30_000),
+        headers: { Accept: "text/html", "User-Agent": "AI-OS-Updater/1" },
+      });
+    } catch (error) {
+      throw networkFailure(error, LATEST_RELEASE_PAGE);
+    }
+    if (response.status === 404) {
+      const error = new Error("GitHub Releases 尚未发布可用更新。");
+      error.code = "UNPUBLISHED";
+      throw error;
+    }
+    let finalUrl = String(response.url || "");
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers?.get?.("location");
+      if (location) finalUrl = new URL(location, LATEST_RELEASE_PAGE).href;
+    } else if (!response.ok) {
+      throw httpFailure(response, LATEST_RELEASE_PAGE);
+    }
+    let parsed = null;
+    try { parsed = new URL(finalUrl); } catch {}
+    const match = parsed && parsed.protocol === "https:" && parsed.hostname === "github.com"
+      ? RELEASE_TAG_PATH_RE.exec(parsed.pathname)
+      : null;
+    if (!match) throw new Error("无法从 GitHub Releases 页面识别最新正式版本。");
+    const tag = match[1];
+    const version = parseVersion(tag);
+    if (version.pre || compareVersions(version.text, currentVersion) <= 0) return null;
+    const assetEntry = (name, size) => ({
+      name,
+      ...(size != null ? { size } : {}),
+      browser_download_url: `${ASSET_PREFIX}${tag}/${name}`,
+    });
+    const manifestUrl = `${ASSET_PREFIX}${tag}/ai-os-update.json`;
+    const signedManifest = await requestJson(manifestUrl, 64_000, "application/octet-stream");
+    const assets = new Map([["ai-os-update.json", assetEntry("ai-os-update.json")]]);
+    if (FILE_RE.test(String(signedManifest?.fileName || ""))) {
+      assets.set(signedManifest.fileName, assetEntry(signedManifest.fileName, signedManifest.size));
+    }
+    if (FILE_RE.test(String(signedManifest?.components?.fileName || ""))) {
+      assets.set(signedManifest.components.fileName, assetEntry(signedManifest.components.fileName, signedManifest.components.size));
+    }
+    let notes = "";
+    try {
+      notes = (await requestBytes(`${ASSET_PREFIX}${tag}/RELEASE_NOTES_ZH.md`, 128_000, "text/plain")).toString("utf8").trim();
+    } catch {}
+    return {
+      version: version.text,
+      tag,
+      notes,
+      publishedAt: null,
+      manifestUrl,
+      assets,
+      webFallback: true,
+      preloadedSignedManifest: signedManifest,
+    };
+  };
   const run = (name, fn) => {
     if (operation) return operationName === name ? operation : Promise.reject(new Error("更新操作正在进行，请稍候。"));
     operationName = name;
@@ -629,10 +847,18 @@ function createUpdater(options = {}) {
     if (prepared) return publish({status:"ready", progress:1, error:null});
     return run("check", async () => {
       info = null;
-      publish({ status: "checking", error: null, progress: 0, availableVersion: null, notes: "" });
-      const release = parseRelease(await requestJson(UPDATE_SOURCE, 2_000_000), currentVersion);
+      publish({ status: "checking", error: null, progress: 0, availableVersion: null, notes: "", fallbackToFull: false });
+      let release;
+      try {
+        release = parseRelease(await requestJson(UPDATE_SOURCE, 2_000_000), currentVersion);
+      } catch (error) {
+        if (error?.code !== "GITHUB_RATE_LIMIT") throw error;
+        release = await fetchLatestReleaseViaWeb();
+      }
       if (!release) return publish({ status: "up-to-date" });
-      const signedManifest = await requestJson(release.manifestUrl, 64_000, "application/octet-stream");
+      const signedManifest = release.webFallback && release.preloadedSignedManifest
+        ? release.preloadedSignedManifest
+        : await requestJson(release.manifestUrl, 64_000, "application/octet-stream");
       const authenticationMode = verifyReleaseAuthentication(signedManifest, release, options.trustPolicy || require('./update-trust.json'), options.trustedKeys);
       const manifest = validateManifest(signedManifest, release);
       let componentManifest = null;
@@ -641,8 +867,21 @@ function createUpdater(options = {}) {
       if (manifest.componentManifestAsset) {
         componentManifestBytes = await requestBytes(manifest.componentManifestAsset.url, 10_000_000, "application/octet-stream");
         if (componentManifestBytes.length !== manifest.componentManifestAsset.size || crypto.createHash("sha256").update(componentManifestBytes).digest("hex") !== manifest.componentManifestAsset.sha256.toLowerCase()) throw new Error("组件清单大小或 SHA-256 校验失败。");
+        const parsedComponentManifest = JSON.parse(componentManifestBytes.toString("utf8"));
+        if (release.webFallback && Array.isArray(parsedComponentManifest?.components)) {
+          for (const component of parsedComponentManifest.components) {
+            const fileName = String(component?.asset?.fileName || "");
+            if (FILE_RE.test(fileName) && !release.assets.has(fileName)) {
+              release.assets.set(fileName, {
+                name: fileName,
+                ...(component?.asset?.size != null ? { size: component.asset.size } : {}),
+                browser_download_url: `${ASSET_PREFIX}${release.tag}/${fileName}`,
+              });
+            }
+          }
+        }
         componentManifest = validateComponentManifest(
-          JSON.parse(componentManifestBytes.toString("utf8")),
+          parsedComponentManifest,
           release,
           manifest.componentManifestAsset,
         );
@@ -666,6 +905,8 @@ function createUpdater(options = {}) {
         size: componentUpdate?.downloadSize || manifest.size,
         fullSize: manifest.size,
         componentUpdate,
+        updateMode: componentUpdate ? "component" : "full",
+        fallbackToFull: false,
       });
     });
   }
@@ -677,6 +918,10 @@ function createUpdater(options = {}) {
       status: "downloading",
       progress: 0,
       error: null,
+      size: plan.downloadSize,
+      fullSize: info.manifest.size,
+      updateMode: "component",
+      fallbackToFull: false,
       componentUpdate: {
         changedCount: plan.changed.length,
         totalCount: info.componentManifest.components.length,
@@ -759,7 +1004,7 @@ function createUpdater(options = {}) {
         },
       };
       atomicWrite(file("ready.json"), prepared);
-      return publish({ status: "ready", progress: 1, componentUpdate: prepared.componentUpdate });
+      return publish({ status: "ready", progress: 1, size: plan.downloadSize, fullSize: info.manifest.size, componentUpdate: prepared.componentUpdate, updateMode: "component", fallbackToFull: false });
     } finally {
       removeInside(portableRoot, path.relative(portableRoot, staging).split(path.sep).join("/"));
       removeInside(portableRoot, componentCache);
@@ -776,17 +1021,29 @@ function createUpdater(options = {}) {
         : null;
       pruneOrphanedUpdateArtifacts(portableRoot);
       preflightUpdateSpace(portableRoot, info, componentPlan);
+      let fallbackToFull = false;
       if (componentPlan && !componentPlan.requiresFullUpdate && componentPlan.changed.length) {
         try {
           return await downloadComponentUpdate(componentPlan);
         } catch (error) {
-          if (!error?.installedRuntimeMismatch) throw error;
-          // Installed runtime has modified/missing unchanged files; fall back safely to full verified runtime ZIP.
+          if (NON_FALLBACK_RE.test(String(error?.message || "")) || error?.code === "GITHUB_RATE_LIMIT") throw error;
+          // Any component-level download/extract/copy/manifest/runtime mismatch falls back safely to full verified runtime ZIP.
+          fallbackToFull = true;
+          try { removeInside(portableRoot, `.ai-runtime/updates/components/${info.release.version}`); } catch {}
           preflightUpdateSpace(portableRoot, info, null);
         }
       }
       const zip = file(info.manifest.fileName);
-      publish({ status: "downloading", progress: 0, error: null });
+      publish({
+        status: "downloading",
+        progress: 0,
+        error: null,
+        size: info.manifest.size,
+        fullSize: info.manifest.size,
+        componentUpdate: null,
+        updateMode: "full",
+        fallbackToFull,
+      });
       let lastProgress = 0;
       await downloadFile(info.manifest.url, zip, info.manifest, { fetchImpl, onProgress: progress => {
         if (Date.now() - lastProgress > 100 || progress === 1) { lastProgress = Date.now(); publish({progress}); }
@@ -809,7 +1066,16 @@ function createUpdater(options = {}) {
         await renameWithRetry(extracted, destination);
         prepared = { candidate, version: info.release.version, notes: info.release.notes, authorization: { manifest: info.signedManifest, release: serializedRelease(info.release) } };
         atomicWrite(file("ready.json"), prepared);
-        return publish({ status: "ready", progress: 1 });
+        try { removeInside(portableRoot, `.ai-runtime/updates/${info.manifest.fileName}`); } catch {}
+        return publish({
+          status: "ready",
+          progress: 1,
+          size: info.manifest.size,
+          fullSize: info.manifest.size,
+          componentUpdate: null,
+          updateMode: "full",
+          fallbackToFull,
+        });
       } finally {
         removeInside(portableRoot, path.relative(portableRoot, staging).split(path.sep).join("/"));
       }
@@ -867,18 +1133,33 @@ function createUpdater(options = {}) {
       return clone(status);
     });
   }
-  return Object.freeze({ getStatus: () => clone(status), subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); }, check, download, stage: download, rollbackComponent, restart });
+  function getStorageSummary() {
+    if (!portableRoot) return null;
+    return getUpdateStorageSummary(portableRoot);
+  }
+  function cleanupStorage(cleanupOptions = {}) {
+    ensurePortable();
+    if (operation) throw new Error("更新操作正在进行，请稍候。");
+    return cleanupUpdateStorage(portableRoot, {
+      includeFailedRollbacks: cleanupOptions?.includeFailedRollbacks === true,
+    });
+  }
+  return Object.freeze({ getStatus: () => clone(status), subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); }, check, download, stage: download, rollbackComponent, restart, getStorageSummary, cleanupStorage });
 }
 module.exports = {
   UPDATE_SOURCE,
+  LATEST_RELEASE_PAGE,
   compareVersions,
   parseRelease,
+  trustedAssetUrl,
   validateManifest,
   validateComponentManifest,
   readInstalledComponentManifest,
   selectChangedComponents,
   preflightUpdateSpace,
   pruneOrphanedUpdateArtifacts,
+  getUpdateStorageSummary,
+  cleanupUpdateStorage,
   downloadFile,
   renameWithRetry,
   createUpdater,

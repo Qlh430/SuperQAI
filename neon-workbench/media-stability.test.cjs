@@ -28,3 +28,51 @@ test('media with real results uses the lightweight hover port without requiring 
  assert.equal(scope.supports({kind:'comfy',renderer:'image-generator'}),false);
  assert.equal(scope.supports({kind:'note',resultSrc:'/note.png'}),false);
 });
+test('chooseCanvasImageQuality switches by on-screen device pixels with hysteresis instead of requiring scale >= 2',()=>{
+ const rules=require('../host-sources/app/image-loading-rules.js');
+ assert.equal(rules.ORIGINAL_UPGRADE_DEVICE_PX,704);
+ assert.equal(rules.ORIGINAL_DOWNGRADE_DEVICE_PX,544);
+ // Enlarged node at 61% zoom filling 2000 device px must upgrade to original when idle
+ assert.equal(rules.chooseCanvasImageQuality({visible:true,scale:0.61,detailReady:true,currentQuality:'thumbnail',displayedMaxSide:2000}),'original');
+ // HiDPI 100% zoom card at 750 device px upgrades when idle, stays thumbnail while panning
+ assert.equal(rules.chooseCanvasImageQuality({visible:true,scale:1,detailReady:true,currentQuality:'thumbnail',displayedMaxSide:750}),'original');
+ assert.equal(rules.chooseCanvasImageQuality({visible:true,scale:1,detailReady:false,currentQuality:'thumbnail',displayedMaxSide:750}),'thumbnail');
+ // Overview zoom with small on-screen nodes stays thumbnail
+ assert.equal(rules.chooseCanvasImageQuality({visible:true,scale:0.08,detailReady:true,currentQuality:'thumbnail',displayedMaxSide:450}),'thumbnail');
+ // Hysteresis: 704 stays thumbnail, 705 upgrades; original holds down to 544 (even during pan), downgrades at 543
+ assert.equal(rules.chooseCanvasImageQuality({visible:true,scale:1,detailReady:true,currentQuality:'thumbnail',displayedMaxSide:704}),'thumbnail');
+ assert.equal(rules.chooseCanvasImageQuality({visible:true,scale:1,detailReady:true,currentQuality:'thumbnail',displayedMaxSide:705}),'original');
+ assert.equal(rules.chooseCanvasImageQuality({visible:true,scale:0.5,detailReady:false,currentQuality:'original',displayedMaxSide:600}),'original');
+ assert.equal(rules.chooseCanvasImageQuality({visible:true,scale:0.5,detailReady:false,currentQuality:'original',displayedMaxSide:544}),'original');
+ assert.equal(rules.chooseCanvasImageQuality({visible:true,scale:0.5,detailReady:false,currentQuality:'original',displayedMaxSide:543}),'thumbnail');
+ assert.equal(rules.chooseCanvasImageQuality({visible:false,scale:2,detailReady:true,currentQuality:'original',displayedMaxSide:2000}),'unloaded');
+});
+test('scene original budget prioritizes largest visible centered nodes over zOrder edge nodes',()=>{
+ const rules=require('../host-sources/app/image-loading-rules.js');
+ const source=fs.readFileSync(__dirname+'/design-sources/script-before-save-bridge.js','utf8');
+ const fn=source.slice(source.indexOf('function selectCanvasSceneOriginalPriorityKeys('),source.indexOf('\nfunction renderCanvasSceneLayer('));
+ const cache=new Map();
+ const nodes=[];
+ // Put 9 smaller edge nodes first in zOrder, and 1 huge centered node last
+ for(let i=0;i<9;i++){
+  const key=`/edge-${i}.png`;
+  cache.set(key,{state:'ready',quality:'thumbnail',width:2000,height:1500});
+  nodes.push({id:`e${i}`,previewSource:key,x:i*20,y:0,width:760,height:570});
+ }
+ cache.set('/hero-center.png',{state:'ready',quality:'thumbnail',width:2336,height:1752});
+ nodes.push({id:'hero',previewSource:'/hero-center.png',x:100,y:50,width:1400,height:1050});
+ const scope={Map,Set,Math,Number,String,canvasState:{x:0,y:0,scale:1},canvasDetailReady:true,canvasSceneTextureCache:cache,window:{devicePixelRatio:1,ImageLoadingRules:rules}};
+ vm.createContext(scope);vm.runInContext(fn,scope);
+ const selected=scope.selectCanvasSceneOriginalPriorityKeys(nodes,{clientWidth:1600,clientHeight:1200},1);
+ assert.equal(selected.size,8);
+ assert.ok(selected.has('/hero-center.png'),'largest centered node must win original slot over earlier zOrder edge nodes');
+});
+test('manual node, selection and group resize finish handlers trigger quality and scene refresh',()=>{
+ const source=fs.readFileSync(__dirname+'/design-sources/script-before-save-bridge.js','utf8');
+ for(const marker of ['label: "调整组框"','label: "整体缩放节点"','label: "缩放节点"']){
+  const idx=source.indexOf(marker);
+  assert.ok(idx>0,`missing ${marker}`);
+  const tail=source.slice(idx,idx+500);
+  assert.match(tail,/scheduleCanvasImageQualityUpdate\(\);\s*scheduleCanvasSceneRender\(\);/,`${marker} must refresh image quality and scene layer on finish`);
+ }
+});

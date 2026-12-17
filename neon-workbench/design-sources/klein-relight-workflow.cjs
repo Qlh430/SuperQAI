@@ -141,10 +141,25 @@ function listNodeInputSchema(info, name) {
 }
 
 const GATE_NODES = ["RegexMatch", "GoohaiRouteBlocker", "easy isMaskEmpty", "InvertMask", "PreviewImage"];
+const FLORENCE_GROUNDING_TASK = "caption_to_phrase_grounding";
+const FLORENCE_SEGMENTATION_TASK = "referring_expression_segmentation";
+const OVERSIZED_BOX_AREA_RATIO = 0.72;
+const MIN_BOX_AREA_RATIO = 0.0015;
 
-function addKleinRelightGate(workflow) {
+function addKleinRelightGate(workflow, options = {}) {
   const blocker = (value, condition) => ({ class_type: "GoohaiRouteBlocker",
     inputs: { any: value, "是否阻断": condition, "阻断模式": "中断后续分支" } });
+  const florenceTask = options.florenceTask === FLORENCE_SEGMENTATION_TASK
+    ? FLORENCE_SEGMENTATION_TASK
+    : FLORENCE_GROUNDING_TASK;
+  workflow["51"].inputs.task = florenceTask;
+  if (typeof options.outputMaskSelect === "string") {
+    workflow["51"].inputs.output_mask_select = options.outputMaskSelect;
+  }
+  const growth = Number(options.growthPercent);
+  if (Number.isFinite(growth) && growth >= 0 && growth <= 100 && workflow["72"]?.inputs) {
+    workflow["72"].inputs["生长百分比"] = Math.round(growth);
+  }
   workflow["90001"] = { class_type: "RegexMatch", inputs: {
     string: ["62", 0], regex_pattern: "^\\s*$|\\bUNKNOWN\\b", case_insensitive: true, multiline: false, dotall: false,
   } };
@@ -153,12 +168,135 @@ function addKleinRelightGate(workflow) {
   workflow["90003"] = { class_type: "easy isMaskEmpty", inputs: { mask: ["51", 1] } };
   workflow["90005"] = blocker(["51", 1], ["90003", 0]);
   workflow["72"].inputs["遮罩"] = ["90005", 0];
-  workflow["90006"] = { class_type: "InvertMask", inputs: { mask: ["72", 0] } };
+  const fullMaskCheckSource = options.checkRawMaskOnly ? ["90005", 0] : ["72", 0];
+  workflow["90006"] = { class_type: "InvertMask", inputs: { mask: fullMaskCheckSource } };
   workflow["90007"] = { class_type: "easy isMaskEmpty", inputs: { mask: ["90006", 0] } };
   workflow["90008"] = blocker(["72", 0], ["90007", 0]);
   workflow["64"].inputs["遮罩"] = ["90008", 0];
   workflow["90004"] = { class_type: "PreviewImage", inputs: { images: ["66", 0] } };
+  workflow["90009"] = { class_type: "PreviewAny", inputs: { source: ["51", 3] } };
   return workflow;
+}
+
+function supportsFlorenceTask(objectInfo, taskName) {
+  const choices = schemaChoices(listNodeInputSchema(objectInfo?.Florence2Run, "task"));
+  return choices.includes(taskName);
+}
+
+function parseFlorenceDataPayload(raw) {
+  if (!raw) return null;
+  if (typeof raw === "object") return raw;
+  const text = String(raw).trim();
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch {}
+  // PreviewAny in ComfyUI often emits Python repr with single quotes and True/False/None.
+  try {
+    const normalized = text
+      .replace(/\bNone\b/g, "null")
+      .replace(/\bTrue\b/g, "true")
+      .replace(/\bFalse\b/g, "false")
+      .replace(/'([^'\\]*(?:\\.[^'\\]*)*)'/g, (_, inner) => JSON.stringify(inner.replace(/\\'/g, "'")));
+    return JSON.parse(normalized);
+  } catch {}
+  const bboxesMatch = /["']?bboxes["']?\s*:\s*(\[\[[\s\S]*?\]\])/.exec(text);
+  if (bboxesMatch) {
+    try {
+      return { bboxes: JSON.parse(bboxesMatch[1]), labels: [] };
+    } catch {}
+  }
+  return null;
+}
+
+function extractFlorenceDetections(history, previewNodeId = "90009") {
+  const output = history?.outputs?.[previewNodeId];
+  if (!output) return [];
+  const candidates = [];
+  const visit = value => {
+    if (value == null) return;
+    if (typeof value === "string") {
+      const parsed = parseFlorenceDataPayload(value);
+      if (parsed) candidates.push(parsed);
+      return;
+    }
+    if (Array.isArray(value)) {
+      if (value.some(item => item && typeof item === "object" && Array.isArray(item.bboxes))) {
+        candidates.push(...value);
+      } else {
+        value.forEach(visit);
+      }
+      return;
+    }
+    if (typeof value === "object") {
+      if (Array.isArray(value.bboxes)) {
+        candidates.push(value);
+        return;
+      }
+      for (const key of ["text", "string", "strings", "ui"]) {
+        if (value[key] !== undefined) visit(value[key]);
+      }
+    }
+  };
+  visit(output);
+  const detections = [];
+  for (const item of candidates) {
+    const entries = Array.isArray(item) ? item : [item];
+    for (const entry of entries) {
+      if (!entry || typeof entry !== "object" || !Array.isArray(entry.bboxes)) continue;
+      const labels = Array.isArray(entry.labels) ? entry.labels : [];
+      entry.bboxes.forEach((box, index) => {
+        if (!Array.isArray(box) || box.length < 4) return;
+        const coords = box.slice(0, 4).map(Number);
+        if (coords.some(n => !Number.isFinite(n))) return;
+        detections.push({
+          index,
+          bbox: coords,
+          label: String(labels[index] || ""),
+        });
+      });
+      if (detections.length) return detections;
+    }
+  }
+  return detections;
+}
+
+function analyzeFlorenceDetections(detections, sourceWidth, sourceHeight) {
+  const width = Number(sourceWidth || 0);
+  const height = Number(sourceHeight || 0);
+  const totalArea = width * height;
+  if (!Array.isArray(detections) || !detections.length || !Number.isFinite(totalArea) || totalArea <= 0) {
+    return { total: 0, validIndices: [], oversizedIndices: [], maxValidAreaRatio: 0, recommendedGrowth: 25 };
+  }
+  const valid = [];
+  const oversized = [];
+  for (const item of detections) {
+    const [rawX1, rawY1, rawX2, rawY2] = item.bbox;
+    const x1 = Math.max(0, Math.min(width, Math.min(rawX1, rawX2)));
+    const y1 = Math.max(0, Math.min(height, Math.min(rawY1, rawY2)));
+    const x2 = Math.max(0, Math.min(width, Math.max(rawX1, rawX2)));
+    const y2 = Math.max(0, Math.min(height, Math.max(rawY1, rawY2)));
+    const boxW = Math.max(0, x2 - x1);
+    const boxH = Math.max(0, y2 - y1);
+    const widthRatio = boxW / width;
+    const heightRatio = boxH / height;
+    const areaRatio = (boxW * boxH) / totalArea;
+    const enriched = { ...item, widthRatio, heightRatio, areaRatio };
+    if (areaRatio >= OVERSIZED_BOX_AREA_RATIO || (widthRatio >= 0.92 && heightRatio >= 0.85)) {
+      oversized.push(enriched);
+    } else if (areaRatio >= MIN_BOX_AREA_RATIO) {
+      valid.push(enriched);
+    }
+  }
+  const maxValidAreaRatio = valid.reduce((max, item) => Math.max(max, item.areaRatio), 0);
+  const recommendedGrowth = maxValidAreaRatio >= 0.5 ? 10 : maxValidAreaRatio >= 0.35 ? 15 : 25;
+  return {
+    total: detections.length,
+    validIndices: valid.map(item => item.index),
+    oversizedIndices: oversized.map(item => item.index),
+    maxValidAreaRatio,
+    recommendedGrowth,
+  };
 }
 
 function schemaChoices(schema) {
@@ -306,10 +444,15 @@ module.exports = {
   KLEIN_RELIGHT_NODES,
   KLEIN_RELIGHT_MODELS,
   KLEIN_RELIGHT_PROFILES,
+  FLORENCE_GROUNDING_TASK,
+  FLORENCE_SEGMENTATION_TASK,
   validateKleinRelightTemplate,
   validateKleinRelightCapabilities,
   buildKleinRelightWorkflow,
   addKleinRelightGate,
+  supportsFlorenceTask,
+  extractFlorenceDetections,
+  analyzeFlorenceDetections,
   assertKleinRelightCapabilities,
   buildKleinRelightPreflightWorkflow,
   extractRecognitionText,

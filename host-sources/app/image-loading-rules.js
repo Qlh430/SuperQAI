@@ -6,6 +6,8 @@
   const DETAIL_SCALE = 2;
   const DETAIL_IDLE_MS = 300;
   const THUMBNAIL_MAX_SIDE = 640;
+  const ORIGINAL_UPGRADE_DEVICE_PX = Math.round(THUMBNAIL_MAX_SIDE * 1.1);
+  const ORIGINAL_DOWNGRADE_DEVICE_PX = Math.round(THUMBNAIL_MAX_SIDE * 0.85);
   const THUMBNAIL_QUALITY = 0.76;
 
   function getCanvasVisibleRect(viewport, transform, margin = 240) {
@@ -32,14 +34,16 @@
     );
   }
 
-  function chooseCanvasImageQuality({ visible, scale, detailReady, currentQuality, displayedMaxSide }) {
+  function chooseCanvasImageQuality({ visible, detailReady, currentQuality, displayedMaxSide }) {
     if (!visible) return "unloaded";
     if (!["thumbnail", "original"].includes(currentQuality)) return "thumbnail";
     const displayedDevicePixels = Math.floor(Number(displayedMaxSide));
-    const needsOriginal = Number(scale) >= DETAIL_SCALE
-      && displayedDevicePixels > THUMBNAIL_MAX_SIDE;
-    if (!needsOriginal) return "thumbnail";
-    return Boolean(detailReady) || currentQuality === "original" ? "original" : "thumbnail";
+    if (!Number.isFinite(displayedDevicePixels) || displayedDevicePixels <= 0) return "thumbnail";
+    if (currentQuality === "original") {
+      return displayedDevicePixels >= ORIGINAL_DOWNGRADE_DEVICE_PX ? "original" : "thumbnail";
+    }
+    if (displayedDevicePixels <= ORIGINAL_UPGRADE_DEVICE_PX) return "thumbnail";
+    return Boolean(detailReady) ? "original" : "thumbnail";
   }
 
   function shouldGenerateThumbnail({ width, height, bytes }) {
@@ -51,6 +55,8 @@
     DETAIL_SCALE,
     DETAIL_IDLE_MS,
     THUMBNAIL_MAX_SIDE,
+    ORIGINAL_UPGRADE_DEVICE_PX,
+    ORIGINAL_DOWNGRADE_DEVICE_PX,
     THUMBNAIL_QUALITY,
     getCanvasVisibleRect,
     rectsIntersect,

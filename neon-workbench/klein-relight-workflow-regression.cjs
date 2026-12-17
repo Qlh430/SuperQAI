@@ -5,15 +5,33 @@ const path = require("node:path");
 const {
   KLEIN_RELIGHT_PROFILES,
   KLEIN_RELIGHT_VERSION,
+  FLORENCE_GROUNDING_TASK,
+  FLORENCE_SEGMENTATION_TASK,
+  addKleinRelightGate,
+  extractFlorenceDetections,
+  analyzeFlorenceDetections,
+  supportsFlorenceTask,
   buildKleinRelightPreflightWorkflow,
   buildKleinRelightWorkflow,
   assertKleinRelightPreflight,
   validateKleinRelightCapabilities,
   validateKleinRelightTemplate,
 } = require("./design-sources/klein-relight-workflow.cjs");
+const vm = require("node:vm");
+const { createRequire } = require("node:module");
+function loadComfyWorkflowTaskService() {
+  const filePath = path.resolve(__dirname, "./design-sources/comfy-workflow-task-service.js");
+  const code = fs.readFileSync(filePath, "utf8");
+  const mod = { exports: {} };
+  const localRequire = createRequire(filePath);
+  const fn = vm.runInThisContext(`(function(exports, require, module, __filename, __dirname) {\n${code}\n})`, { filename: filePath });
+  fn(mod.exports, localRequire, mod, filePath, path.dirname(filePath));
+  return mod.exports;
+}
+const { createComfyWorkflowTaskService } = loadComfyWorkflowTaskService();
 
 const templatePath = process.env.KLEIN_RELIGHT_TEMPLATE
-  || "Q:/AI下载/Klein自适应光照溶图打光_.json";
+  || path.resolve(__dirname, "../host-sources/app/workflows/klein-adaptive-lighting-relight.json");
 const template = JSON.parse(fs.readFileSync(templatePath, "utf8"));
 
 function objectInfoFor(workflow, options = {}) {
@@ -133,4 +151,175 @@ assert.deepEqual(
   { target: "red handbag", maskPixels: 2, pixels: 6 },
 );
 
-console.log(JSON.stringify({ profiles: Object.keys(KLEIN_RELIGHT_PROFILES), template: path.basename(templatePath), cases: 6 }));
+// Verify Qwen3-VL prompt keeps UNKNOWN and visually specific examples
+assert.match(template["55"].inputs.text, /white quilted tablet sleeve with pink corners/);
+assert.match(template["55"].inputs.text, /UNKNOWN/);
+
+// Verify gate diagnostic output 90009, selective mask override, raw-mask check, and growth override
+const gatedDefault = addKleinRelightGate(buildKleinRelightWorkflow(template, {
+  profile: "medium", imageName: "in.png", outputPrefix: "p1", seed: 42,
+}));
+assert.deepEqual(gatedDefault["90009"], { class_type: "PreviewAny", inputs: { source: ["51", 3] } });
+assert.deepEqual(gatedDefault["90006"].inputs.mask, ["72", 0]);
+const gatedFiltered = addKleinRelightGate(buildKleinRelightWorkflow(template, {
+  profile: "medium", imageName: "in.png", outputPrefix: "p2", seed: 42,
+}), { outputMaskSelect: "1", growthPercent: 10, checkRawMaskOnly: true });
+assert.equal(gatedFiltered["51"].inputs.output_mask_select, "1");
+assert.equal(gatedFiltered["72"].inputs["生长百分比"], 10);
+assert.deepEqual(gatedFiltered["90006"].inputs.mask, ["90005", 0]);
+
+// Verify Python repr and JSON parsing + exact ComfyUI_00728_.png (2763x1256) oversized box filtering
+const pythonReprHistory = {
+  outputs: {
+    "90009": {
+      text: ["[{'bboxes': [[1.0, 0.0, 2427.0, 1254.0], [690.0, 410.0, 1790.0, 1020.0]], 'labels': ['tablet case', 'tablet case']}]"],
+    },
+  },
+};
+const parsedDetections = extractFlorenceDetections(pythonReprHistory, "90009");
+assert.equal(parsedDetections.length, 2);
+const analyzed = analyzeFlorenceDetections(parsedDetections, 2763, 1256);
+assert.deepEqual(analyzed.oversizedIndices, [0]);
+assert.deepEqual(analyzed.validIndices, [1]);
+assert.equal(analyzed.recommendedGrowth, 25);
+
+// Verify large legitimate close-up subject shrinks growth percent dynamically
+const closeUpAnalyzed = analyzeFlorenceDetections([{ index: 0, bbox: [200, 100, 1800, 1100], label: "bottle" }], 2000, 1400);
+assert.deepEqual(closeUpAnalyzed.oversizedIndices, []);
+assert.deepEqual(closeUpAnalyzed.validIndices, [0]);
+assert.equal(closeUpAnalyzed.recommendedGrowth, 10);
+
+// End-to-end service tests: oversized bbox filter retry, segmentation fallback, and clear failure reasons
+(async () => {
+  const os = require("node:os");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bendo-relight-qa-"));
+  const imgFile = path.join(tmpDir, "ComfyUI_00728_.png");
+  // Minimal 1x1 PNG header bytes, with dimensions supplied via stubbed getImageDimensionsFromBuffer
+  fs.writeFileSync(imgFile, Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13]));
+  const baseInfo = objectInfoFor(template);
+  baseInfo.Florence2Run.input.required.task = [[FLORENCE_GROUNDING_TASK, FLORENCE_SEGMENTATION_TASK], {}];
+  for (const gateType of ["RegexMatch", "GoohaiRouteBlocker", "easy isMaskEmpty", "InvertMask", "PreviewImage"]) {
+    baseInfo[gateType] = { input: { required: {}, optional: {}, hidden: {} } };
+  }
+  assert.equal(supportsFlorenceTask(baseInfo, FLORENCE_SEGMENTATION_TASK), true);
+
+  async function runScenario(histories) {
+    const tasks = new Map();
+    const submittedWorkflows = [];
+    let callIdx = 0;
+    const service = createComfyWorkflowTaskService({
+      mediaTaskService: { get: id => tasks.get(id), set: (id, v) => tasks.set(id, v) },
+      registerMedia: async () => ({ id: "asset-relit-1" }),
+      updateTask: (id, patch) => tasks.set(id, { ...(tasks.get(id) || {}), ...patch }),
+      cleanupTasks: () => {},
+      workflowFiles: {
+        ttp: templatePath, seedvr2: templatePath, shoeSwap: templatePath,
+        outpaint: templatePath, runninghubOutpaint: templatePath,
+        flux2KleinEdit: templatePath, qwenEditAngle: templatePath,
+        qwenImage21Redraw: templatePath, removeBackground: templatePath,
+        kandinskySr: templatePath, kandinskyVideoSr: templatePath,
+        kleinRelight: templatePath,
+      },
+      comfyClient: {
+        normalizeUrl: () => "http://127.0.0.1:8188",
+        fetchObjectInfo: async () => baseInfo,
+        uploadFile: async () => ({ name: "uploaded_00728.png", subfolder: "" }),
+        submitPrompt: async (_url, wf) => { submittedWorkflows.push(wf); return `prompt-${submittedWorkflows.length}`; },
+        waitForHistory: async () => histories[callIdx++] || { outputs: {} },
+        readHistoryImageDimensions: async () => ({ width: 1536, height: 1024 }),
+        saveHistoryImages: async () => ["/output/relit_result.png"],
+      },
+      comfyBackgroundRemoval: {},
+      getImageReferenceDimensions: () => ({ width: 2763, height: 1256 }),
+      getImageDimensionsFromBuffer: () => ({ width: 2763, height: 1256 }),
+      resolveOriginalImage: async () => ({ file: imgFile, assetId: "src-asset-1" }),
+      maxMediaUploadBytes: 50 * 1024 * 1024,
+      runRunningHubOutpaintTask: async () => {},
+      readJson: async () => ({ image: "/output/src.png", profile: "medium" }),
+      sendJson: () => {},
+      formatErrorMessage: err => String(err?.message || err),
+    });
+    const req = { method: "POST", url: "/api/klein-relight", headers: {}, auth: { user: { id: "u1" } } };
+    await service.handleUpscale(req, {}, "klein-relight");
+    const taskId = [...tasks.keys()][0];
+    for (let i = 0; i < 50; i++) {
+      const current = tasks.get(taskId);
+      if (current && ["success", "failed"].includes(current.status)) {
+        return { task: current, submittedWorkflows };
+      }
+      await new Promise(r => setTimeout(r, 10));
+    }
+    throw new Error("task timed out");
+  }
+
+  try {
+    // Scenario 1: 87.77% false box + 25% product box -> blocked by 90008 -> auto retry with output_mask_select="1" -> success!
+    const s1 = await runScenario([
+      {
+        outputs: {
+          "63": { text: ["tablet case"] },
+          "74": { images: [{ filename: "mask74.png" }] },
+          "90009": pythonReprHistory.outputs["90009"],
+        },
+      },
+      {
+        outputs: {
+          "63": { text: ["tablet case"] },
+          "74": { images: [{ filename: "mask74_r1.png" }] },
+          "19": { images: [{ filename: "final_r1.png" }] },
+          "90004": { images: [{ filename: "sample_r1.png" }] },
+        },
+      },
+    ]);
+    assert.equal(s1.task.status, "success", JSON.stringify(s1.task));
+    assert.equal(s1.submittedWorkflows.length, 2);
+    assert.equal(s1.submittedWorkflows[1]["51"].inputs.output_mask_select, "1");
+    assert.deepEqual(s1.submittedWorkflows[1]["90006"].inputs.mask, ["90005", 0]);
+
+    // Scenario 2: Empty mask (90005 blocked) -> auto fallback to referring_expression_segmentation -> success!
+    const s2 = await runScenario([
+      { outputs: { "63": { text: ["white quilted tablet sleeve"] } } },
+      {
+        outputs: {
+          "63": { text: ["white quilted tablet sleeve"] },
+          "74": { images: [{ filename: "mask74_seg.png" }] },
+          "19": { images: [{ filename: "final_seg.png" }] },
+          "90004": { images: [{ filename: "sample_seg.png" }] },
+        },
+      },
+    ]);
+    assert.equal(s2.task.status, "success", JSON.stringify(s2.task));
+    assert.equal(s2.submittedWorkflows.length, 2);
+    assert.equal(s2.submittedWorkflows[1]["51"].inputs.task, FLORENCE_SEGMENTATION_TASK);
+    assert.equal(s2.submittedWorkflows[1]["72"].inputs["生长百分比"], 12);
+
+    // Scenario 3: Both passes blocked by oversized mask (74 present, 19 missing) -> exact Chinese reason with target
+    const s3 = await runScenario([
+      { outputs: { "63": { text: ["tablet case"] }, "74": { images: [{ filename: "m1.png" }] } } },
+      { outputs: { "63": { text: ["tablet case"] }, "74": { images: [{ filename: "m2.png" }] } } },
+    ]);
+    assert.equal(s3.task.status, "failed");
+    assert.match(s3.task.error, /产品定位区域过大.*tablet case/);
+
+    // Scenario 4: Both passes blocked by empty mask (74 missing) -> exact Chinese reason with target
+    const s4 = await runScenario([
+      { outputs: { "63": { text: ["silver watch"] } } },
+      { outputs: { "63": { text: ["silver watch"] } } },
+    ]);
+    assert.equal(s4.task.status, "failed");
+    assert.match(s4.task.error, /已识别产品（silver watch），但未定位到有效产品区域/);
+
+    // Scenario 5: UNKNOWN -> immediate stop without wasted retries
+    const s5 = await runScenario([{ outputs: { "63": { text: ["UNKNOWN"] } } }]);
+    assert.equal(s5.task.status, "failed");
+    assert.equal(s5.submittedWorkflows.length, 1);
+    assert.match(s5.task.error, /未能识别画面中的主体产品/);
+
+    console.log(JSON.stringify({ profiles: Object.keys(KLEIN_RELIGHT_PROFILES), template: path.basename(templatePath), cases: 14, scenarios: 5, ok: true }));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+})().catch(err => {
+  console.error(err);
+  process.exitCode = 1;
+});

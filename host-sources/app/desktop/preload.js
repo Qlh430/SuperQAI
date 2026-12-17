@@ -18,6 +18,8 @@ contextBridge.exposeInMainWorld("aiOsHost", Object.freeze({
   downloadUpdate: () => ipcRenderer.invoke("host.downloadUpdate"),
   rollbackComponent: (componentId) => ipcRenderer.invoke("host.rollbackComponent", String(componentId || "")),
   restartToUpdate: () => ipcRenderer.invoke("host.restartToUpdate"),
+  getUpdateStorageSummary: () => ipcRenderer.invoke("host.getUpdateStorageSummary"),
+  cleanupUpdateStorage: (options) => ipcRenderer.invoke("host.cleanupUpdateStorage", { includeFailedRollbacks: Boolean(options?.includeFailedRollbacks) }),
   onUpdateStatus: (callback) => {
     if (typeof callback !== "function") return () => {};
     const listener = (_event, status) => callback(status);

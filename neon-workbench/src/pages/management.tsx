@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react"
-import { Download, KeyRound, LogOut, Plus, RefreshCw, RotateCcw, Server, ShieldCheck, Users } from "lucide-react"
+import { Download, HardDrive, KeyRound, LogOut, Plus, RefreshCw, RotateCcw, Server, ShieldCheck, Trash2, Users } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
@@ -71,6 +71,34 @@ export function SettingsPage({ user, notify }: Props) {
     {editor && <ProviderEditor key={editor.id || "new"} provider={editor} protocols={protocols} modelProtocols={modelProtocols} onClose={() => setEditor(null)} onSaved={load} notify={notify} />}</>
 }
 
+type UpdateStorageSummary = {
+  busy?: boolean
+  activeRuntime?: string
+  previousRuntime?: string
+  protectedRuntimes?: string[]
+  protectedRuntimeBytes?: number
+  cacheCount?: number
+  cacheBytes?: number
+  reclaimableRollbackCount?: number
+  reclaimableRollbackBytes?: number
+  reclaimableRuntimeCount?: number
+  reclaimableRuntimeNames?: string[]
+  reclaimableRuntimeBytes?: number
+  failedRollbackCount?: number
+  failedRollbackBytes?: number
+  pinnedByFailedRuntimes?: string[]
+  pinnedByFailedRuntimeBytes?: number
+  safeReclaimableBytes?: number
+  failedReclaimableBytes?: number
+  totalReclaimableBytes?: number
+}
+type UpdateStorageCleanupResult = {
+  freedBytes?: number
+  removedCaches?: string[]
+  removedRollbacks?: string[]
+  removedRuntimes?: string[]
+  summary?: UpdateStorageSummary | null
+}
 type HostBridge = {
   getAutostart?: () => Promise<{ enabled?: boolean }>
   setAutostart?: (enabled: boolean) => Promise<{ enabled?: boolean }>
@@ -78,10 +106,12 @@ type HostBridge = {
   checkForUpdates?: () => Promise<Record<string, unknown>>
   downloadUpdate?: () => Promise<Record<string, unknown>>
   restartToUpdate?: () => Promise<Record<string, unknown>>
+  getUpdateStorageSummary?: () => Promise<UpdateStorageSummary | null>
+  cleanupUpdateStorage?: (options?: { includeFailedRollbacks?: boolean }) => Promise<UpdateStorageCleanupResult>
   onUpdateStatus?: (callback: (status: UpdateState) => void) => () => void
 }
-type UpdateState = Record<string, any> & { status?: string; currentVersion?: string; availableVersion?: string; progress?: number; error?: string; notes?: string; size?: number | null; fullSize?: number | null; componentUpdate?: { changedCount?: number; totalCount?: number; downloadSize?: number } | null }
-const updateLabels: Record<string, string> = { idle: "尚未检查", checking: "检查中", available: "发现更新", downloading: "下载中", downloaded: "已准备更新", preparing: "准备中", ready: "可以重启", restarting: "正在重启", error: "更新异常", development: "开发环境", unavailable: "当前不可用", unpublished: "尚无可用更新", "up-to-date": "已是最新", up_to_date: "已是最新" }
+type UpdateState = Record<string, any> & { status?: string; currentVersion?: string; availableVersion?: string; progress?: number; error?: string; notes?: string; size?: number | null; fullSize?: number | null; updateMode?: string; fallbackToFull?: boolean; componentUpdate?: { changedCount?: number; totalCount?: number; downloadSize?: number } | null }
+const updateLabels: Record<string, string> = { idle: "尚未检查", checking: "检查中", available: "发现更新", downloading: "下载中", downloaded: "已准备更新", preparing: "准备中", ready: "可以重启", restarting: "正在重启", updated: "更新完成", "rolled-back": "已回退上一版本", error: "更新异常", development: "开发环境", unavailable: "当前不可用", unpublished: "尚无可用更新", "up-to-date": "已是最新", up_to_date: "已是最新" }
 function hostError(error: unknown) {
   const message = error instanceof Error ? error.message : typeof error === "string" ? error : ""
   return /[\u4e00-\u9fff]/.test(message) ? message : "主机操作失败，请检查服务状态后重试。"
@@ -104,36 +134,106 @@ function SystemPage() {
   const [data, setData] = useState<Record<string, unknown> | null>(null)
   const [autostart, setAutostart] = useState(false)
   const [update, setUpdate] = useState<UpdateState | null>(null)
+  const [storage, setStorage] = useState<UpdateStorageSummary | null>(null)
+  const [cleanupOpen, setCleanupOpen] = useState(false)
+  const [includeFailed, setIncludeFailed] = useState(false)
+  const [cleanupNotice, setCleanupNotice] = useState("")
   const [error, setError] = useState("")
   const [action, setAction] = useState("")
   const load = useCallback(async () => { setError(""); try { setData(await request("/api/system/health")) } catch (e) { setError(hostError(e)) } }, [])
+  const refreshStorage = useCallback(async () => {
+    const bridge = getHostBridge()
+    if (!bridge?.getUpdateStorageSummary) return
+    try { setStorage(await bridge.getUpdateStorageSummary()) } catch { /* Optional on older desktop shells. */ }
+  }, [])
   useEffect(() => {
     void load()
     const bridge = getHostBridge()
     if (!bridge) return
-    void Promise.allSettled([bridge.getAutostart?.(), bridge.getUpdateStatus?.()]).then(([auto, current]) => {
+    void Promise.allSettled([bridge.getAutostart?.(), bridge.getUpdateStatus?.(), bridge.getUpdateStorageSummary?.()]).then(([auto, current, summary]) => {
       if (auto.status === "fulfilled") setAutostart(Boolean(auto.value?.enabled))
       else setError("读取自动启动状态失败，请重新打开系统设置。")
       if (current.status === "fulfilled") setUpdate(current.value as UpdateState)
       else setError("读取应用更新状态失败，请重新打开系统设置。")
+      if (summary.status === "fulfilled" && summary.value) setStorage(summary.value as UpdateStorageSummary)
     })
-    return bridge.onUpdateStatus?.(status => setUpdate(status))
-  }, [load])
+    return bridge.onUpdateStatus?.(status => {
+      setUpdate(status)
+      if (["ready", "idle", "updated", "up-to-date"].includes(status?.status || "")) void refreshStorage()
+    })
+  }, [load, refreshStorage])
   const runHostAction = async (name: string, fn?: () => Promise<Record<string, unknown>>) => {
     if (!fn) return
     setAction(name); setError("")
     try { setUpdate((await fn()) as UpdateState) } catch (e) { setError(hostError(e)) } finally { setAction("") }
   }
+  const runStorageCleanup = async () => {
+    const bridge = getHostBridge()
+    if (!bridge?.cleanupUpdateStorage) return
+    setAction("cleanup"); setError(""); setCleanupNotice("")
+    try {
+      const result = await bridge.cleanupUpdateStorage({ includeFailedRollbacks: includeFailed })
+      if (result.summary) setStorage(result.summary)
+      else await refreshStorage()
+      const freed = updateSize(result.freedBytes)
+      const count = (result.removedCaches?.length || 0) + (result.removedRollbacks?.length || 0) + (result.removedRuntimes?.length || 0)
+      setCleanupNotice(count > 0 ? `已清理 ${count} 项历史更新文件${freed ? `，释放约 ${freed}` : ""}。当前与上一回退版本及用户数据保持不变。` : "当前没有可清理的历史更新缓存。")
+      setCleanupOpen(false)
+      setIncludeFailed(false)
+    } catch (e) {
+      setError(hostError(e))
+    } finally {
+      setAction("")
+    }
+  }
   const bridge = getHostBridge()
   const status = update?.status || "idle"
   const progress = Math.max(0, Math.min(100, Math.round(Number(update?.progress || 0) * 100)))
+  const isComponentMode = Boolean(update?.componentUpdate?.changedCount) && update?.updateMode !== "full"
+  const downloadLabel = isComponentMode ? "预计下载（增量组件更新）" : "预计下载（完整运行时包）"
+  const showFallbackNotice = Boolean(update?.fallbackToFull) && ["downloading", "downloaded", "preparing", "ready"].includes(status)
+  const hasReclaimable = Boolean(storage && ((storage.totalReclaimableBytes || 0) > 0 || (storage.cacheCount || 0) > 0 || (storage.reclaimableRollbackCount || 0) > 0 || (storage.reclaimableRuntimeCount || 0) > 0 || (storage.failedRollbackCount || 0) > 0))
+  const plannedBytes = storage ? (storage.safeReclaimableBytes || 0) + (includeFailed ? (storage.failedReclaimableBytes || 0) : 0) : 0
   return error && !data ? <ErrorPanel message={error} onRetry={() => void load()} /> : !data ? <Busy /> : <div className="grid gap-6 lg:grid-cols-2">
     <Card><CardHeader><CardTitle>运行状态</CardTitle><CardDescription>来自当前本机服务的状态信息</CardDescription></CardHeader><CardContent><dl className="space-y-3">{Object.entries(data).filter(([, v]) => typeof v !== "object").map(([key, value]) => <div key={key} className="flex justify-between gap-4 border-b border-border pb-3 text-sm"><dt className="text-muted-foreground">{{ status: "服务状态", version: "版本", uptime: "运行时长", ok: "服务可用", platform: "系统平台", port: "服务端口" }[key] || "运行信息"}</dt><dd className="break-all">{typeof value === "boolean" ? value ? "正常" : "异常" : String(value)}</dd></div>)}</dl><Button className="mt-5" variant="outline" onClick={() => void load()}><RefreshCw className="size-4" />刷新状态</Button></CardContent></Card>
     <Card><CardHeader><CardTitle>主机管理</CardTitle><CardDescription>仅影响运行 BenDo 的这台 Windows 主机。</CardDescription></CardHeader><CardContent className="space-y-5">
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
       <div className="flex items-center justify-between gap-4"><div><h3 className="text-sm font-medium">开机自动启动</h3><p className="mt-1 text-xs leading-5 text-muted-foreground">登录 Windows 后自动运行主机服务，关闭不会停止当前服务。</p></div><Switch aria-label="开机自动启动" checked={autostart} disabled={!bridge?.setAutostart || action === "autostart"} onCheckedChange={async enabled => { if (!bridge?.setAutostart) return; setAction("autostart"); try { const next = await bridge.setAutostart(enabled); setAutostart(Boolean(next.enabled)); } catch (e) { setError(hostError(e)) } finally { setAction("") } }} /></div>
-      <div className="border-t border-border pt-5"><div className="flex items-start justify-between gap-4"><div><h3 className="text-sm font-medium">在线更新</h3><p className="mt-1 text-xs leading-5 text-muted-foreground">{bridge ? "下载完成后可在空闲时重启应用完成更新。" : "当前运行环境不提供桌面更新桥接。"}</p></div><span className="rounded-full bg-secondary px-2 py-1 text-xs text-muted-foreground">{updateLabels[status] || "状态待确认"}</span></div>{update && <div className="mt-4 grid gap-2 text-xs text-muted-foreground"><div className="flex justify-between gap-4"><span>当前版本</span><strong className="text-foreground">{update.currentVersion || "—"}</strong></div>{update.availableVersion && <div className="flex justify-between gap-4"><span>可用版本</span><strong className="text-primary">{update.availableVersion}</strong></div>}{["available", "downloading", "downloaded", "preparing", "ready"].includes(status) && updateSize(update.size) && <div className="flex justify-between gap-4"><span>{update.componentUpdate?.changedCount ? "预计下载（变化组件）" : "预计下载"}</span><strong className="text-foreground">{updateSize(update.size)}{update.componentUpdate?.changedCount && update.componentUpdate.totalCount ? ` · ${update.componentUpdate.changedCount}/${update.componentUpdate.totalCount} 个组件` : ""}</strong></div>}{["downloading", "downloaded", "preparing", "ready"].includes(status) && <div className="space-y-2"><div className="flex justify-between gap-4 text-xs text-muted-foreground"><span>{status === "downloading" ? "下载更新" : status === "preparing" ? "准备安装" : "更新进度"}</span><strong className="text-foreground">{progress}%</strong></div><progress className="h-2 w-full accent-primary" max="100" value={progress} aria-label="更新进度" aria-valuenow={progress} aria-valuetext={`${progress}%`}>{progress}%</progress></div>}{update.error && <p className="text-destructive" role="alert">{hostError(update.error)}</p>}{update.notes && <p>{update.notes}</p>}</div>}<div className="mt-4 flex flex-wrap gap-3">{bridge?.checkForUpdates && !["checking", "downloading", "preparing", "restarting"].includes(status) && <Button variant="outline" disabled={Boolean(action)} onClick={() => void runHostAction("check", bridge.checkForUpdates)}><RefreshCw className="size-4" />检查更新</Button>}{bridge?.downloadUpdate && status === "available" && <Button disabled={Boolean(action)} onClick={() => void runHostAction("download", bridge.downloadUpdate)}><Download className="size-4" />下载并准备更新</Button>}{bridge?.restartToUpdate && ["downloaded", "ready"].includes(status) && <Button disabled={Boolean(action)} onClick={() => void runHostAction("restart", bridge.restartToUpdate)}><RotateCcw className="size-4" />重启并完成更新</Button>}</div></div>
+      <div className="border-t border-border pt-5"><div className="flex items-start justify-between gap-4"><div><h3 className="text-sm font-medium">在线更新</h3><p className="mt-1 text-xs leading-5 text-muted-foreground">{bridge ? "下载完成后可在空闲时重启应用完成更新。" : "当前运行环境不提供桌面更新桥接。"}</p></div><span className="rounded-full bg-secondary px-2 py-1 text-xs text-muted-foreground">{updateLabels[status] || "状态待确认"}</span></div>{update && <div className="mt-4 grid gap-2 text-xs text-muted-foreground"><div className="flex justify-between gap-4"><span>当前版本</span><strong className="text-foreground">{update.currentVersion || "—"}</strong></div>{update.availableVersion && <div className="flex justify-between gap-4"><span>可用版本</span><strong className="text-primary">{update.availableVersion}</strong></div>}{["available", "downloading", "downloaded", "preparing", "ready"].includes(status) && updateSize(update.size) && <div className="flex justify-between gap-4"><span>{downloadLabel}</span><strong className="text-foreground">{updateSize(update.size)}{isComponentMode && update.componentUpdate?.changedCount && update.componentUpdate.totalCount ? ` · ${update.componentUpdate.changedCount}/${update.componentUpdate.totalCount} 个组件` : ""}</strong></div>}{showFallbackNotice && <p className="rounded-md bg-secondary/60 px-2.5 py-2 text-xs leading-5 text-muted-foreground">已自动切换为完整官方安装包（约 {updateSize(update.fullSize || update.size) || "完整运行环境"}），仍执行完整 SHA-256 与兼容性校验。</p>}{["downloading", "downloaded", "preparing", "ready"].includes(status) && <div className="space-y-2"><div className="flex justify-between gap-4 text-xs text-muted-foreground"><span>{status === "downloading" ? "下载更新" : status === "preparing" ? "准备安装" : "更新进度"}</span><strong className="text-foreground">{progress}%</strong></div><progress className="h-2 w-full accent-primary" max="100" value={progress} aria-label="更新进度" aria-valuenow={progress} aria-valuetext={`${progress}%`}>{progress}%</progress></div>}{update.error && <p className="text-destructive" role="alert">{hostError(update.error)}</p>}{update.notes && <p className="whitespace-pre-line">{update.notes}</p>}</div>}<div className="mt-4 flex flex-wrap gap-3">{bridge?.checkForUpdates && !["checking", "downloading", "preparing", "restarting"].includes(status) && <Button variant="outline" disabled={Boolean(action)} onClick={() => void runHostAction("check", bridge.checkForUpdates)}><RefreshCw className="size-4" />检查更新</Button>}{bridge?.downloadUpdate && status === "available" && <Button disabled={Boolean(action)} onClick={() => void runHostAction("download", bridge.downloadUpdate)}><Download className="size-4" />下载并准备更新</Button>}{bridge?.restartToUpdate && ["downloaded", "ready"].includes(status) && <Button disabled={Boolean(action)} onClick={() => void runHostAction("restart", bridge.restartToUpdate)}><RotateCcw className="size-4" />重启并完成更新</Button>}</div></div>
+      {bridge?.getUpdateStorageSummary && storage && <div className="border-t border-border pt-5">
+        <div className="flex items-start justify-between gap-4"><div><h3 className="flex items-center gap-1.5 text-sm font-medium"><HardDrive className="size-4 text-muted-foreground" />更新存储与旧版本</h3><p className="mt-1 text-xs leading-5 text-muted-foreground">保留当前版本与上一可用回退版本，绝不触碰项目、画布与媒体数据。</p></div><span className="rounded-full bg-secondary px-2 py-1 text-xs text-muted-foreground">{hasReclaimable ? `可释放 ${updateSize(storage.totalReclaimableBytes) || "少量空间"}` : "空间整洁"}</span></div>
+        <div className="mt-4 grid gap-2 text-xs text-muted-foreground">
+          <div className="flex justify-between gap-4"><span>保留版本（{storage.protectedRuntimes?.length || 0} 套）</span><strong className="text-foreground">{updateSize(storage.protectedRuntimeBytes) || "—"}</strong></div>
+          <div className="flex justify-between gap-4"><span>可清理更新缓存与旧版本</span><strong className="text-foreground">{updateSize(storage.safeReclaimableBytes) || "0 MB"}</strong></div>
+          {(storage.failedRollbackCount || 0) > 0 && <div className="flex justify-between gap-4"><span>历史失败回滚快照（{storage.failedRollbackCount} 份{(storage.pinnedByFailedRuntimes?.length || 0) > 0 ? `，关联 ${storage.pinnedByFailedRuntimes?.length} 个旧版本` : ""}）</span><strong className="text-foreground">{updateSize(storage.failedReclaimableBytes) || "—"}</strong></div>}
+          {cleanupNotice && <p className="rounded-md bg-secondary/60 px-2.5 py-2 text-xs leading-5 text-foreground">{cleanupNotice}</p>}
+        </div>
+        <div className="mt-4 flex flex-wrap gap-3">
+          <Button variant="outline" size="sm" disabled={Boolean(action)} onClick={() => void refreshStorage()}><RefreshCw className="size-3.5" />重新统计</Button>
+          {bridge.cleanupUpdateStorage && <Button variant="outline" size="sm" disabled={Boolean(action) || Boolean(storage.busy) || !hasReclaimable || ["downloading", "preparing", "restarting"].includes(status)} onClick={() => { setIncludeFailed(false); setCleanupOpen(true) }}><Trash2 className="size-3.5" />清理更新缓存与旧版本</Button>}
+        </div>
+      </div>}
     </CardContent></Card>
+    <Modal open={cleanupOpen} title="清理更新缓存与旧版本" description="仅清理 .ai-runtime 中的历史更新冗余文件，始终保留当前版本、上一回退版本及全部用户数据。" onClose={() => { if (action !== "cleanup") setCleanupOpen(false) }}>
+      <div className="space-y-4 text-sm">
+        <div className="space-y-2 rounded-lg border border-border bg-secondary/30 p-3 text-xs text-muted-foreground">
+          <div className="flex justify-between gap-4"><span>常规更新缓存与旧版本</span><strong className="text-foreground">{updateSize(storage?.safeReclaimableBytes) || "0 MB"}</strong></div>
+          {(storage?.failedRollbackCount || 0) > 0 && <div className="flex justify-between gap-4"><span>历史失败回滚快照及关联旧版本</span><strong className="text-foreground">{updateSize(storage?.failedReclaimableBytes) || "0 MB"}</strong></div>}
+          <div className="flex justify-between gap-4 border-t border-border pt-2"><span>本次预计释放</span><strong className="text-primary">{updateSize(plannedBytes) || "0 MB"}</strong></div>
+        </div>
+        {(storage?.failedRollbackCount || 0) > 0 && <div className="flex items-start justify-between gap-4 rounded-lg border border-border p-3">
+          <div className="space-y-1">
+            <p className="text-xs font-medium text-foreground">同时清理历史失败回滚快照（{storage?.failedRollbackCount} 份）</p>
+            <p className="text-xs leading-5 text-muted-foreground">确认当前版本运行正常且无需从历史失败记录恢复数据后再开启；将一并释放被其锁定的旧程序版本（{storage?.pinnedByFailedRuntimes?.join("、") || "无额外版本"}）。</p>
+          </div>
+          <Switch aria-label="同时清理历史失败回滚快照" checked={includeFailed} disabled={action === "cleanup"} onCheckedChange={setIncludeFailed} />
+        </div>}
+        <div className="flex justify-end gap-3">
+          <Button variant="outline" disabled={action === "cleanup"} onClick={() => setCleanupOpen(false)}>取消</Button>
+          <Button disabled={action === "cleanup" || (plannedBytes <= 0 && !includeFailed && (storage?.cacheCount || 0) === 0 && (storage?.reclaimableRollbackCount || 0) === 0 && (storage?.reclaimableRuntimeCount || 0) === 0)} onClick={() => void runStorageCleanup()}>{action === "cleanup" ? "正在清理…" : "确认清理"}</Button>
+        </div>
+      </div>
+    </Modal>
   </div>
 }
 

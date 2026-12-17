@@ -2,7 +2,7 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
-const { inside, readJson, removeInside } = require("./update-files");
+const { inside, readJson, removeInside, updateResultMatchesRuntime, runtimeName } = require("./update-files");
 
 const TRANSACTION_ID_RE = /^[a-f0-9]{24}$/;
 const DEFAULT_KEEP_SUCCESSFUL = 1;
@@ -77,6 +77,59 @@ function knownSnapshot(directory) {
   return visit(directory);
 }
 
+function safeNoSymlinkTree(directory) {
+  for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+    if (entry.isSymbolicLink()) return false;
+    const target = path.join(directory, entry.name);
+    if (entry.isDirectory()) {
+      if (!safeNoSymlinkTree(target)) return false;
+    } else if (!entry.isFile()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function knownFailedRecoverySnapshot(directory) {
+  const allowedTopDirs = new Set(["database", "components", "failed-data", "data", "restore-data"]);
+  const allowedTopFiles = new Set(["RECOVERY.txt"]);
+  const allowedDbFiles = new Set(["manifest.json", "system.sqlite", "canvas.db"]);
+  const failedDbRe = /^(?:retry-\d+-)?failed-(?:system\.sqlite|canvas\.db)(?:-wal|-shm)?$/;
+  const allowedComponentFiles = new Set(["meta.json", "state.json"]);
+  for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+    if (entry.isSymbolicLink()) return false;
+    const full = path.join(directory, entry.name);
+    if (entry.isDirectory()) {
+      if (!allowedTopDirs.has(entry.name)) return false;
+      if (entry.name === "database") {
+        for (const sub of fs.readdirSync(full, { withFileTypes: true })) {
+          if (sub.isSymbolicLink() || !sub.isFile()) return false;
+          if (!allowedDbFiles.has(sub.name) && !failedDbRe.test(sub.name)) return false;
+        }
+      } else if (entry.name === "components") {
+        for (const sub of fs.readdirSync(full, { withFileTypes: true })) {
+          if (sub.isSymbolicLink() || !sub.isFile() || !allowedComponentFiles.has(sub.name)) return false;
+        }
+      } else if (!safeNoSymlinkTree(full)) {
+        return false;
+      }
+    } else if (entry.isFile()) {
+      if (!allowedTopFiles.has(entry.name)) return false;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+function readActiveRuntimeSafe(root) {
+  try {
+    return runtimeName(fs.readFileSync(inside(root, ".ai-runtime/.active-runtime"), "utf8").trim());
+  } catch {
+    return "";
+  }
+}
+
 function retentionCount(value, fallback, maximum) {
   const number = Number(value);
   if (!Number.isSafeInteger(number) || number < 0) return fallback;
@@ -90,7 +143,13 @@ function pruneRollbackSnapshots(root, options = {}) {
     return { skipped: "update-in-progress", protected: [], kept: [], removed: [], errors: [] };
   }
 
+  const allowConfirmedFailedCleanup = options.allowConfirmedFailedCleanup === true;
+  if (allowConfirmedFailedCleanup && fs.existsSync(inside(portableRoot, ".ai-runtime/updates/ready.json"))) {
+    return { skipped: "update-ready", protected: [], kept: [], removed: [], errors: [] };
+  }
   const latest = readLatestResult(portableRoot);
+  const activeRuntime = readActiveRuntimeSafe(portableRoot);
+  const latestMatchesActive = Boolean(latest && activeRuntime && updateResultMatchesRuntime(latest, activeRuntime));
   const transactions = listTransactions(portableRoot);
   if (latest && TRANSACTION_ID_RE.test(String(latest.id || ""))) {
     const current = transactions.find((transaction) => transaction.id === latest.id);
@@ -102,14 +161,35 @@ function pruneRollbackSnapshots(root, options = {}) {
   const minimumAgeMs = retentionCount(options.minimumAgeMs, DEFAULT_MINIMUM_AGE_MS, 365 * 24 * 60 * 60_000);
   const now = Number.isFinite(Number(options.now)) ? Number(options.now) : Date.now();
   const protectedIds = new Set(
-    latest && TRANSACTION_ID_RE.test(String(latest.id || "")) ? [String(latest.id)] : [],
+    latest && TRANSACTION_ID_RE.test(String(latest.id || "")) && (!allowConfirmedFailedCleanup || latestMatchesActive)
+      ? [String(latest.id)]
+      : [],
   );
   const keepIds = new Set(protectedIds);
   // These snapshots can contain projects created after the pre-update snapshot.
   // A count/age policy must never silently delete unrecovered user writes.
-  for (const transaction of transactions) if (hasFailedData(inside(portableRoot, `.ai-runtime/rollback/${transaction.id}`)) ||
-      !knownSnapshot(inside(portableRoot, `.ai-runtime/rollback/${transaction.id}`))) {
-    protectedIds.add(transaction.id); keepIds.add(transaction.id);
+  for (const transaction of transactions) {
+    const dir = inside(portableRoot, `.ai-runtime/rollback/${transaction.id}`);
+    const hasFailed = hasFailedData(dir);
+    if (allowConfirmedFailedCleanup) {
+      if (hasFailed) {
+        if (!knownFailedRecoverySnapshot(dir)) {
+          protectedIds.add(transaction.id);
+          keepIds.add(transaction.id);
+        } else if (latestMatchesActive && String(latest?.id || "") === transaction.id && ["rolled-back", "error"].includes(String(latest?.status || ""))) {
+          protectedIds.add(transaction.id);
+          keepIds.add(transaction.id);
+        }
+      } else if (!knownSnapshot(dir)) {
+        protectedIds.add(transaction.id);
+        keepIds.add(transaction.id);
+      }
+      continue;
+    }
+    if (hasFailed || !knownSnapshot(dir)) {
+      protectedIds.add(transaction.id);
+      keepIds.add(transaction.id);
+    }
   }
 
   for (const [kind, count] of [["successful", keepSuccessful], ["failed", keepFailed]]) {
@@ -156,5 +236,8 @@ module.exports = {
   DEFAULT_KEEP_SUCCESSFUL,
   DEFAULT_KEEP_FAILED,
   DEFAULT_MINIMUM_AGE_MS,
+  hasFailedData,
+  knownFailedRecoverySnapshot,
+  listTransactions,
   pruneRollbackSnapshots,
 };
