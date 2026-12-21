@@ -18,6 +18,9 @@ const PROTOCOL_ALIASES = Object.freeze({
   google: "gemini",
   midjourney: "midjourney",
   "apimart-midjourney": "midjourney",
+  "apimart-videos": "apimart-video",
+  "seedance-video": "openai-videos",
+  "openai-video": "openai-videos",
   "audio.speech": "audio-speech",
 });
 const MODEL_EXECUTION_VERSION = 1;
@@ -111,12 +114,12 @@ function normalizeModelExecution(value, base) {
 // discovery. Model profiles own only the API request and response shape. The
 // runtime IDs below are retained so existing saved configurations keep working.
 const COMPATIBLE_MODEL_PROTOCOLS = Object.freeze({
-  openai: ["openai", "openai-responses", "openai-images", "video-adapter", "audio-adapter", "audio-speech"],
+  openai: ["openai", "openai-responses", "openai-images", "apimart-video", "openai-videos", "video-adapter", "audio-adapter", "audio-speech"],
   anthropic: ["anthropic"],
   gemini: ["gemini"],
   // `apimart` remains listed for old saved model profiles. New Midjourney
   // models use the dedicated profile below, which fixes their task endpoint.
-  apimart: ["midjourney", "apimart", "openai", "openai-responses", "openai-images", "anthropic", "gemini"],
+  apimart: ["midjourney", "apimart", "apimart-video", "openai-videos", "video-adapter", "openai", "openai-responses", "openai-images", "anthropic", "gemini"],
   runninghub: ["runninghub"],
   "image-relay": ["image-relay"],
   comfyui: ["comfyui"],
@@ -313,6 +316,48 @@ const DEFINITIONS = Object.freeze({
     summary: "ComfyUI 本地工作流适配器。",
     categories: ["image", "video"],
     adapterId: "comfyui",
+  },
+  "apimart-video": {
+    id: "apimart-video",
+    label: "APIMART 视频协议",
+    displayGroup: "视频",
+    modelLabel: "APIMART 异步视频",
+    platformVisible: false,
+    modelVisible: true,
+    summary: "APIMART 及兼容中转站的异步视频生成（POST /v1/videos/generations + GET /v1/tasks/{taskId}），支持 Seedance 2.0 / 2.5 参数与多模态参考。",
+    categories: ["video"],
+    auth: { type: "bearer", header: "authorization", prefix: "Bearer " },
+    adapterId: "apimart-video",
+    operationCatalog: [{
+      id: "videos.generations",
+      intent: "video.generate",
+      label: "异步视频生成",
+      method: "POST",
+      path: "/v1/videos/generations",
+      mode: "task-or-result",
+      parameters: ["model", "prompt", "size", "resolution", "duration", "generate_audio", "output_format", "omni_reference_task_type", "seed", "return_last_frame", "watermark", "tools", "image_urls", "image_with_roles", "video_urls", "audio_urls"],
+    }],
+  },
+  "openai-videos": {
+    id: "openai-videos",
+    label: "OpenAI Videos 视频协议",
+    displayGroup: "视频",
+    modelLabel: "OpenAI Videos / Seedance 兼容",
+    platformVisible: false,
+    modelVisible: true,
+    summary: "OpenAI Videos 兼容异步视频协议（POST /v1/videos + GET /v1/videos/{taskId}，自动通过 /v1/files/upload 直传本机素材，兼容 api.seedance.nz 等站点）。",
+    categories: ["video"],
+    auth: { type: "bearer", header: "authorization", prefix: "Bearer " },
+    adapterId: "openai-videos",
+    operationCatalog: [{
+      id: "videos.create",
+      intent: "video.generate",
+      label: "OpenAI Videos 视频生成",
+      method: "POST",
+      path: "/v1/videos",
+      mode: "task-or-result",
+      parameters: ["model", "prompt", "seconds", "images", "metadata.resolution", "metadata.ratio", "metadata.generate_audio", "metadata.seed", "metadata.return_last_frame", "metadata.omni_reference_task_type", "metadata.output_format", "metadata.content"],
+    }],
   },
   "video-adapter": {
     id: "video-adapter",
@@ -603,6 +648,7 @@ function createProtocolRegistry({ adapters = {}, getCustomProtocols = () => [] }
       if (raw === "generativelanguage.googleapis.com") candidates.push("gemini");
       if (raw === "apimart.ai" || raw.endsWith(".apimart.ai")) candidates.push("openai");
       if (raw === "apib.ai") candidates.push("openai");
+      if (raw === "seedance.nz" || raw.endsWith(".seedance.nz") || raw === "zzai.app" || raw.endsWith(".zzai.app")) candidates.push("openai");
       if (/runninghub/.test(raw)) candidates.push("runninghub");
       if (/^https?:\/\/(?:127\.0\.0\.1|localhost):8188(?:\/|$)/i.test(String(baseUrl))) candidates.push("comfyui");
       const current = platformProtocolId(currentProtocol);

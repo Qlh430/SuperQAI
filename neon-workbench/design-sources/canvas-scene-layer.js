@@ -56,6 +56,16 @@
     'repeat-2': 'm17 2 4 4-4 4M3 6h18M7 22l-4-4 4-4M21 18H3',
   });
 
+  const ICON_PATH2D_CACHE = new Map();
+  function getCachedIconPath(icon) {
+    const key = String(icon || "box");
+    if (!ICON_PATH2D_CACHE.has(key)) {
+      const raw = ICON_PATHS[key] || ICON_PATHS.box;
+      ICON_PATH2D_CACHE.set(key, typeof Path2D === "function" ? new Path2D(raw) : null);
+    }
+    return ICON_PATH2D_CACHE.get(key);
+  }
+
   function drawNodeIcon(context, icon, left, top, size, color) {
     const dimension = Math.max(1, finite(size, 12));
     context.save();
@@ -65,8 +75,8 @@
     context.lineWidth = 2.7;
     context.lineCap = 'round';
     context.lineJoin = 'round';
-    const path = ICON_PATHS[String(icon || '')] || ICON_PATHS.box;
-    if (typeof Path2D === 'function') context.stroke(new Path2D(path));
+    const cachedPath = getCachedIconPath(icon);
+    if (cachedPath) context.stroke(cachedPath);
     else { context.strokeRect(5, 5, 14, 14); context.beginPath(); context.moveTo(8, 12); context.lineTo(16, 12); context.stroke(); }
     context.restore();
   }
@@ -98,6 +108,8 @@
       this.height = 0;
       this.padding = 0;
       this.rasterWidth = 0;
+      this.themeCacheKey = "";
+      this.theme = { card: '#1a1a1a', border: '#2a2a2a', text: '#fff', muted: '#888', primary: '#00ff41', connectionStroke: 'rgba(136, 136, 136, 0.4)' };
       this.rasterHeight = 0;
       this.hitRegions = [];
       this.spriteCount = 0;
@@ -361,13 +373,36 @@
       return true;
     }
 
+    resolveTheme(force = false) {
+      const doc = this.canvas?.ownerDocument;
+      const rootEl = doc?.documentElement;
+      const bodyEl = doc?.body;
+      const nextKey = `${rootEl?.dataset?.theme || ""}|${rootEl?.className || ""}|${bodyEl?.className || ""}`;
+      if (!force && this.themeCacheKey === nextKey && this.theme) return this.theme;
+      const style = doc?.defaultView?.getComputedStyle?.(this.canvas);
+      const token = (name, fallback) => style?.getPropertyValue(`--canvas-neon-${name}`).trim() || fallback;
+      const muted = token('muted', '#888');
+      this.theme = {
+        card: token('card', '#1a1a1a'),
+        border: token('border', '#2a2a2a'),
+        text: token('text', '#fff'),
+        muted,
+        primary: token('primary', '#00ff41'),
+        connectionStroke: colorWithAlpha(muted, .4, "rgba(136, 136, 136, 0.4)"),
+      };
+      this.themeCacheKey = nextKey;
+      return this.theme;
+    }
+
+    invalidateTheme() {
+      this.themeCacheKey = "";
+    }
+
     render({ visualNodes = [], visualConnections = [], texturedNodeIds = [], selectedIds = new Set(), transform = {}, resolveTexture, resolveNodeBounds, resolveNodeLabel, resolveNodeVisualGeometry } = {}) {
       this.renderCount += 1;
       this.candidatesRead += visualNodes.length;
       const context = this.bufferContext;
-      const style = this.canvas.ownerDocument?.defaultView?.getComputedStyle?.(this.canvas);
-      const token = (name, fallback) => style?.getPropertyValue(`--canvas-neon-${name}`).trim() || fallback;
-      this.theme = {card:token('card','#1a1a1a'),border:token('border','#2a2a2a'),text:token('text','#fff'),muted:token('muted','#888'),primary:token('primary','#00ff41')};
+      this.resolveTheme();
       this.visualSummary = { icon: 0, title: 0, kind: 0, tag: 0, status: 0, colored: 0 };
       const drawTransform = {
         ...transform,
@@ -453,9 +488,7 @@
           });
         }
         if (renderedConnectionCount) {
-          const style = this.canvas.ownerDocument?.defaultView?.getComputedStyle?.(this.canvas);
-          const lineColor = style?.getPropertyValue("--canvas-neon-muted").trim();
-          context.strokeStyle = colorWithAlpha(lineColor, .4, "rgba(136, 136, 136, 0.4)");
+          context.strokeStyle = this.theme.connectionStroke || colorWithAlpha(this.theme.muted, .4, "rgba(136, 136, 136, 0.4)");
           const wireScale = Math.max(0.000001, finite(transform.scale, 1));
           context.lineWidth = 3 * wireScale;
           context.setLineDash([6 * wireScale, 6 * wireScale]);

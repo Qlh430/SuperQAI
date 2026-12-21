@@ -36,9 +36,81 @@
     const providerName = String(model?.providerName || "").trim();
     const displayName = String(model?.displayName || model?.name || model?.modelId || model?.id || "").trim();
     const suffix = providerName ? ` · ${providerName}` : "";
-    return suffix && displayName.endsWith(suffix)
-      ? displayName.slice(0, -suffix.length).trim()
-      : displayName;
+    if (suffix && displayName.endsWith(suffix)) {
+      return displayName.slice(0, -suffix.length).trim();
+    }
+    const dotIndex = displayName.lastIndexOf(" · ");
+    return dotIndex > 0 ? displayName.slice(0, dotIndex).trim() : displayName;
+  }
+
+  const VIDEO_FAMILY_RULES = Object.freeze([
+    { name: "Seedance", test: /seedance/i },
+    { name: "即梦", test: /jimeng|dreamina/i, protocol: "cli:jimeng" },
+    { name: "MiniMax", test: /minimax|hailuo|video-01/i },
+    { name: "可灵 Kling", test: /kling/i },
+    { name: "Veo", test: /(?:^|[^a-z])veo(?:[^a-z]|$)/i },
+    { name: "Sora", test: /(?:^|[^a-z])sora(?:[^a-z]|$)/i },
+    { name: "Runway", test: /runway|gen[-_]?[234]/i },
+    { name: "通义万相 Wan", test: /wanx|happywan|(?:^|[^a-z])wan(?:[-_ ]?\d|$)/i },
+    { name: "Vidu", test: /vidu/i },
+    { name: "PixVerse", test: /pixverse/i },
+    { name: "Luma", test: /luma|(?:^|[^a-z])ray[-_ ]?\d/i },
+    { name: "Pika", test: /(?:^|[^a-z])pika/i },
+  ]);
+
+  const IMAGE_FAMILY_RULES = Object.freeze([
+    { name: "Seedream", test: /seedream/i },
+    { name: "GPT Image", test: /gpt[-_ ]?image|dall[-_ ]?e/i },
+    { name: "Nano Banana", test: /nano[-_.]?banana|gemini/i },
+    { name: "Midjourney", test: /midjourney|^mj(?:[-_]|$)/i, modelProtocol: "midjourney" },
+    { name: "Flux", test: /flux/i },
+    { name: "即梦", test: /jimeng|dreamina/i, protocol: "cli:jimeng" },
+    { name: "通义 Qwen", test: /qwen|wanx/i },
+    { name: "Z-Image", test: /z[-_]?image/i },
+    { name: "Ideogram", test: /ideogram/i },
+    { name: "Recraft", test: /recraft/i },
+    { name: "可灵 Kolors", test: /kling|kolors/i },
+  ]);
+
+  function inferModelFamily(model, modelKind = "image") {
+    const rules = modelKind === "video" ? VIDEO_FAMILY_RULES : IMAGE_FAMILY_RULES;
+    const probe = [model?.modelId, model?.primaryName, model?.displayName, model?.name, model?.id]
+      .filter(Boolean).join(" ");
+    const providerProtocol = String(model?.providerProtocol || "").toLowerCase();
+    const modelProtocol = String(model?.modelProtocol || model?.protocol || "").toLowerCase();
+    for (const rule of rules) {
+      if (rule.protocol && providerProtocol === rule.protocol) return rule.name;
+      if (rule.modelProtocol && modelProtocol === rule.modelProtocol) return rule.name;
+      if (rule.test.test(probe)) return rule.name;
+    }
+    return "其他模型";
+  }
+
+  function videoCapabilityBadges(model) {
+    const vp = model?.videoParameters;
+    if (!vp || typeof vp !== "object") return ["视频生成"];
+    const badges = [];
+    const res = Array.isArray(vp.resolutions) ? vp.resolutions : [];
+    if (res.length) {
+      const rank = value => {
+        const v = String(value || "").toLowerCase();
+        if (v.includes("4k")) return 4000;
+        if (v.includes("2k")) return 2000;
+        if (v.includes("1080")) return 1080;
+        if (v.includes("720")) return 720;
+        if (v.includes("480")) return 480;
+        return 0;
+      };
+      const best = [...res].sort((a, b) => rank(b) - rank(a))[0] || res[res.length - 1];
+      const bestLabel = String(best || "").replace(/^native/i, "").toUpperCase();
+      badges.push(res.length > 1 ? `最高 ${bestLabel}` : bestLabel);
+    }
+    if (vp.duration?.min && vp.duration?.max) {
+      badges.push(`${vp.duration.min}–${vp.duration.max}秒`);
+    }
+    if (vp.controls?.generateAudio) badges.push("有声");
+    if ((vp.references?.maxVideos || 0) > 0) badges.push("多模态");
+    return badges.length ? badges : ["视频生成"];
   }
 
   function resolveModelId(models, value) {
@@ -59,23 +131,30 @@
   function normalizeCatalog(models, modelKind = "image") {
     return (Array.isArray(models) ? models : []).flatMap((model, index) => {
       const capabilities = unique(model?.capabilities);
-      if (modelKind !== "text" && !capabilities.some((value) => value === "image.generate" || value === "generation")) return [];
+      if (modelKind === "image" && !capabilities.some((value) => value === "image.generate" || value === "generation")) return [];
+      if (modelKind === "video" && capabilities.length && !capabilities.some((value) => value === "video.generate" || value === "video")) return [];
       const id = String(model?.id || "").trim();
       if (!id) return [];
       const providerName = String(model?.providerName || "未命名 API").trim() || "未命名 API";
       const health = healthFor(model?.state);
-      const badges = modelKind === "text" ? ["文字", capabilities.includes("llm.chat.vision") ? "视觉理解" : ""].filter(Boolean) : [
-        "文生图",
-        capabilities.some((value) => value === "image.edit" || value === "edit") ? "图片编辑" : "",
-        resolutionBadge(model?.resolutions),
-      ].filter(Boolean);
+      const badges = modelKind === "text"
+        ? ["文字", capabilities.includes("llm.chat.vision") ? "视觉理解" : ""].filter(Boolean)
+        : modelKind === "video"
+          ? videoCapabilityBadges(model)
+          : [
+            "文生图",
+            capabilities.some((value) => value === "image.edit" || value === "edit") ? "图片编辑" : "",
+            resolutionBadge(model?.resolutions),
+          ].filter(Boolean);
+      const cleanName = primaryName(model);
       return [{
         ...model,
         id,
-        modelId: String(model?.modelId || id).trim(),
+        modelId: String(model?.modelId || cleanName || id).trim(),
         providerId: String(model?.providerId || "").trim(),
         providerName,
-        primaryName: primaryName(model),
+        primaryName: cleanName,
+        family: inferModelFamily({ ...model, primaryName: cleanName }, modelKind),
         capabilities,
         resolutions: unique(model?.resolutions),
         badges,
@@ -205,8 +284,9 @@
     const select = options.select;
     const document = options.document || select?.ownerDocument;
     if (!select || !document) throw new TypeError("Image model picker requires a select element.");
-    const modelKind = options.modelKind === "text" ? "text" : "image";
-    const modelLabel = modelKind === "text" ? "文字模型" : "图片模型";
+    const modelKind = options.modelKind === "text" ? "text" : options.modelKind === "video" ? "video" : "image";
+    const modelLabel = modelKind === "text" ? "文字模型" : modelKind === "video" ? "视频模型" : "图片模型";
+    const allowAuto = options.allowAuto !== undefined ? Boolean(options.allowAuto) : modelKind !== "video";
     const storage = options.storage || document.defaultView?.localStorage;
     const scope = () => String(options.getScope?.() || "anonymous");
     const mount = options.mount || createElement(document, "div");
@@ -257,14 +337,19 @@
       button.dataset.modelFilter = value;
       filters.append(button);
     });
+    const body = createElement(document, "div", "image-model-picker-body");
+    const seriesNav = createElement(document, "aside", "image-model-series-nav");
+    seriesNav.setAttribute("aria-label", "模型系列");
+    seriesNav.hidden = true;
     const list = createElement(document, "div", "image-model-picker-list");
     list.setAttribute("role", "listbox");
+    body.append(seriesNav, list);
     const footer = createElement(document, "footer", "image-model-picker-footer");
     const summary = createElement(document, "span", "", "按站点分组显示");
     const manage = createElement(document, "button", "", "API 设置");
     manage.type = "button";
     footer.append(summary, manage);
-    popover.append(toolbar, filters, list, footer);
+    popover.append(toolbar, filters, body, footer);
     mount.append(trigger);
     document.body.append(popover);
     popover.addEventListener("pointerdown", (event) => event.stopPropagation());
@@ -273,8 +358,13 @@
 
     let models = [];
     let activeFilter = "recommended";
+    let activeSeries = "__all__";
     let flora = false;
     const collapsed = new Set();
+
+    function usesSeriesLayout() {
+      return flora && (modelKind === "image" || modelKind === "video");
+    }
 
     const floraHeader = createElement(document, "div", "flora-model-picker-heading");
     popover.prepend(floraHeader);
@@ -300,7 +390,7 @@
     }
 
     function isAutomatic() {
-      return select.dataset.modelSelection === "auto";
+      return allowAuto && select.dataset.modelSelection === "auto";
     }
 
     function renderTrigger() {
@@ -313,6 +403,10 @@
         const variant = options.getVariants(model).find(item => item.key === options.getVariant?.());
         if (variant) presentation.primaryText = variant.label;
       }
+      if (!isAutomatic() && !model) {
+        presentation.primaryText = modelKind === "video" ? "请先添加视频模型" : "请先添加模型";
+        presentation.secondaryText = "前往 API 设置添加";
+      }
       if (select.dataset.catalogUnavailable === "true") {
         presentation.primaryText = "请重新选择模型";
         presentation.secondaryText = "原模型已移除或能力不匹配";
@@ -322,7 +416,7 @@
         ? `${model?.providerName || ""}${model ? " · 当前推荐" : ""}`
         : presentation.secondaryText || presentation.badges.join(" · ");
       triggerStatus.dataset.state = isAutomatic() ? "auto" : presentation.health.tone;
-      trigger.title = `${triggerTitle.textContent}${triggerMeta.textContent ? ` · ${triggerMeta.textContent}` : ""}`;
+      trigger.title = `${triggerTitle.textContent}${model?.providerName && !isAutomatic() ? `（${model.providerName}）` : triggerMeta.textContent ? ` · ${triggerMeta.textContent}` : ""}`;
       trigger.setAttribute("aria-label", `选择${modelLabel}，当前：${triggerTitle.textContent}`);
       floraHeader.textContent = `选择模型：${triggerTitle.textContent}`;
     }
@@ -350,19 +444,24 @@
       const row = createElement(document, "div", "image-model-picker-row");
       row.dataset.modelId = model.id;
       if (variant) row.dataset.modelVariant = variant.key;
+      const isSelected = !isAutomatic() && select.value === model.id && (!variant || options.getVariant?.() === variant.key);
       row.setAttribute("role", "option");
-      row.setAttribute("aria-selected", String(!isAutomatic() && select.value === model.id && (!variant || options.getVariant?.() === variant.key)));
+      row.setAttribute("aria-selected", String(isSelected));
       const chooseButton = createElement(document, "button", "image-model-picker-choice");
       chooseButton.type = "button";
       const status = createElement(document, "i", "image-model-health-dot");
       status.dataset.state = model.health.tone;
       const copy = createElement(document, "span");
       const title = createElement(document, "strong", "", variant?.label || options.getDisplayName?.(model) || model.primaryName);
-      const detail = createElement(document, "small", "", [model.badges.join(" · "), model.health.label].filter(Boolean).join(" · "));
-      copy.append(title, detail);
+      const detailText = usesSeriesLayout()
+        ? model.badges.join(" · ")
+        : [model.badges.join(" · "), model.health.label].filter(Boolean).join(" · ");
+      const detail = createElement(document, "small", "", detailText);
+      copy.append(title);
+      if (detailText && (!flora || usesSeriesLayout())) copy.append(detail);
       if (flora) {
-        detail.remove();
         chooseButton.append(copy);
+        if (usesSeriesLayout() && isSelected) chooseButton.append(lucideIcon("check", "flora-model-option-check"));
       } else chooseButton.append(status, copy);
       chooseButton.addEventListener("click", () => choose(model.id, variant));
       const favorite = createElement(document, "button", "image-model-favorite", preferences().favorites.includes(model.id) ? "★" : "☆");
@@ -405,15 +504,107 @@
       return row;
     }
 
+    function buildSeriesEntries(availableModels) {
+      const rules = modelKind === "video" ? VIDEO_FAMILY_RULES : IMAGE_FAMILY_RULES;
+      const order = new Map(rules.map((rule, idx) => [rule.name, idx]));
+      const counts = new Map();
+      for (const model of availableModels) {
+        const family = model.family || inferModelFamily(model, modelKind);
+        counts.set(family, (counts.get(family) || 0) + 1);
+      }
+      return [...counts.entries()]
+        .sort(([a], [b]) => {
+          const rankA = order.has(a) ? order.get(a) : 999;
+          const rankB = order.has(b) ? order.get(b) : 999;
+          if (rankA !== rankB) return rankA - rankB;
+          if (a === "其他模型") return 1;
+          if (b === "其他模型") return -1;
+          return a.localeCompare(b, "zh-CN");
+        })
+        .map(([name, count]) => ({ name, count }));
+    }
+
+    function renderSeriesNav(availableModels, prefs) {
+      seriesNav.replaceChildren();
+      const seriesList = buildSeriesEntries(availableModels);
+      const validIds = new Set(["__all__", "__recent__", ...seriesList.map(item => item.name)]);
+      if (!validIds.has(activeSeries)) activeSeries = "__all__";
+      const makeNavButton = (id, label, iconName, count) => {
+        const btn = createElement(document, "button", "image-model-series-item");
+        btn.type = "button";
+        btn.dataset.seriesId = id;
+        const isActive = activeSeries === id && !search.value.trim();
+        btn.classList.toggle("is-active", isActive);
+        btn.setAttribute("aria-pressed", String(isActive));
+        if (iconName) btn.append(lucideIcon(iconName, "image-model-series-icon"));
+        const text = createElement(document, "span", "image-model-series-name", label);
+        btn.append(text);
+        if (isActive && id !== "__all__" && id !== "__recent__") {
+          btn.append(lucideIcon("chevron-right", "image-model-series-arrow"));
+        } else if (Number.isFinite(count) && count > 0) {
+          btn.append(createElement(document, "small", "image-model-series-count", String(count)));
+        }
+        btn.addEventListener("click", () => {
+          activeSeries = id;
+          if (search.value.trim()) search.value = "";
+          renderList();
+        });
+        return btn;
+      };
+      const recentCount = modelsForFilter(availableModels, "recent", prefs).length;
+      const topGroup = createElement(document, "div", "image-model-series-group");
+      topGroup.append(
+        makeNavButton("__all__", "所有模型", "layout-grid", availableModels.length),
+        makeNavButton("__recent__", "最近使用", "clock-3", recentCount),
+      );
+      seriesNav.append(topGroup);
+      if (seriesList.length) {
+        const heading = createElement(document, "div", "image-model-series-heading", "模型系列");
+        const familyGroup = createElement(document, "div", "image-model-series-group");
+        seriesList.forEach(({ name, count }) => {
+          familyGroup.append(makeNavButton(name, name, "", count));
+        });
+        seriesNav.append(heading, familyGroup);
+      }
+    }
+
     function renderList() {
       list.replaceChildren();
       const prefs = preferences();
-      const candidates = modelsForFilter(models, flora ? "all" : activeFilter, prefs);
-      const available = options.getDisplayModels?.(candidates, select.value) || candidates;
+      const seriesMode = usesSeriesLayout();
+      popover.classList.toggle("is-series-layout", seriesMode);
+      seriesNav.hidden = !seriesMode;
+      const baseCandidates = modelsForFilter(models, flora ? "all" : activeFilter, prefs);
+      const available = options.getDisplayModels?.(baseCandidates, select.value) || baseCandidates;
+      if (seriesMode) renderSeriesNav(available, prefs);
       const query = search.value.trim().toLowerCase();
-      const directMatches = new Set(filterModels(available, query, options.getDisplayName).map(model => model.id));
-      const queried = available.filter(model => directMatches.has(model.id) || (options.getVariants?.(model) || []).some(variant => variant.label.toLowerCase().includes(query)));
-      if (!search.value.trim() && ["recommended", "all"].includes(activeFilter)) list.append(createAutoRow());
+      let scoped = available;
+      if (seriesMode && !query) {
+        if (activeSeries === "__recent__") {
+          scoped = modelsForFilter(available, "recent", prefs);
+        } else if (activeSeries !== "__all__") {
+          scoped = available.filter(model => (model.family || inferModelFamily(model, modelKind)) === activeSeries);
+        }
+      }
+      const directMatches = new Set(filterModels(scoped, query, options.getDisplayName).map(model => model.id));
+      const queried = scoped.filter(model => directMatches.has(model.id) || (options.getVariants?.(model) || []).some(variant => variant.label.toLowerCase().includes(query)));
+      if (seriesMode) {
+        const paneTitle = query
+          ? `搜索结果`
+          : activeSeries === "__all__"
+            ? "所有模型"
+            : activeSeries === "__recent__"
+              ? "最近使用"
+              : activeSeries;
+        const paneHead = createElement(document, "div", "image-model-pane-head");
+        paneHead.append(
+          createElement(document, "span", "", paneTitle),
+          createElement(document, "small", "", `${queried.length} 个`),
+        );
+        list.append(paneHead);
+      }
+      const showAuto = allowAuto && !query && (seriesMode ? activeSeries === "__all__" : ["recommended", "all"].includes(activeFilter));
+      if (showAuto) list.append(createAutoRow());
       const groups = groupModels(queried);
       for (const group of groups) {
         const section = createElement(document, "section", "image-model-provider-group");
@@ -442,19 +633,29 @@
         section.append(groupButton, rows);
         list.append(section);
       }
-      if (!groups.length && !(models.length && !search.value.trim() && ["recommended", "all"].includes(activeFilter))) {
+      if (!groups.length && !(models.length && showAuto)) {
         const empty = createElement(document, "div", "image-model-picker-empty");
+        const emptyTitle = seriesMode && activeSeries === "__recent__" && !query
+          ? "暂无最近使用记录"
+          : activeFilter === "favorites"
+            ? "还没有收藏模型"
+            : "没有匹配的模型";
+        const emptyDesc = seriesMode && activeSeries === "__recent__" && !query
+          ? "选择并使用任意模型后会自动出现在这里"
+          : flora
+            ? models.length ? "换个模型或服务商名称搜索" : `请在 API 设置中添加${modelLabel}`
+            : "可切换筛选或搜索 API 站点名称";
         empty.append(
-          createElement(document, "strong", "", activeFilter === "favorites" ? "还没有收藏模型" : "没有匹配的模型"),
-          createElement(document, "span", "", flora ? models.length ? "换个模型或服务商名称搜索" : `请在API设置中添加${modelLabel}` : "可切换筛选或搜索 API 站点名称"),
+          createElement(document, "strong", "", emptyTitle),
+          createElement(document, "span", "", emptyDesc),
         );
         list.append(empty);
       }
       summary.textContent = `${queried.length} 个模型 · ${groups.length} 个站点`;
       const displayModels = options.getDisplayModels?.(models, select.value) || models;
       const choiceCount = displayModels.reduce((count, model) => count + Math.max(1, (options.getVariants?.(model) || []).length), 0);
-      searchWrap.hidden = flora && choiceCount <= 8;
-      toolbar.classList.toggle("is-compact", flora && choiceCount <= 8);
+      searchWrap.hidden = flora && !seriesMode && choiceCount <= 8;
+      toolbar.classList.toggle("is-compact", flora && !seriesMode && choiceCount <= 8);
       renderIcons();
       if (flora) positionPopover();
     }
@@ -470,13 +671,15 @@
       const viewportHeight = physicalViewportHeight / systemScale;
       const physicalTriggerRect = trigger.getBoundingClientRect();
       if (flora) {
+        const targetWidth = usesSeriesLayout() ? 580 : 440;
+        const targetMaxHeight = usesSeriesLayout() ? 520 : 560;
         popover.style.transform = "none";
         popover.style.position = "fixed";
         popover.style.right = "auto";
         popover.style.bottom = "auto";
         popover.style.height = "auto";
-        popover.style.width = `${Math.min(440, physicalViewportWidth - 32)}px`;
-        popover.style.maxHeight = `${Math.min(560, physicalViewportHeight - 32)}px`;
+        popover.style.width = `${Math.min(targetWidth, physicalViewportWidth - 32)}px`;
+        popover.style.maxHeight = `${Math.min(targetMaxHeight, physicalViewportHeight - 32)}px`;
         const height = popover.getBoundingClientRect().height;
         const above = physicalTriggerRect.top - height - 8;
         const below = physicalTriggerRect.bottom + 8;
@@ -655,6 +858,8 @@
   }
 
   return Object.freeze({
+    primaryName,
+    inferModelFamily,
     resolveModelId,
     normalizeCatalog,
     groupModels,

@@ -5,8 +5,30 @@ export type HistoryMedia = { entry: Resource; record?: RecordItem; source: strin
 export function historyTime(value?: string | number) { const time = new Date(value || 0).getTime(); return Number.isFinite(time) ? time : 0 }
 export function compareHistory(a: { time: string | number; key: string }, b: { time: string | number; key: string }) { return historyTime(b.time) - historyTime(a.time) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0) }
 export function collectHistoryJobs(resources: Resource[], userId: string): RecordItem[] {
-  return resources.filter(entry => entry.resource.ownerUserId === userId && entry.resource.refType === "image_job" && !entry.resource.deletedAt && !entry.resource.metadata?.historyHiddenFor?.includes(userId))
-    .map(entry => ({ id: entry.resource.refId || entry.resource.id, resourceId: entry.resource.id, type: "job", title: entry.resource.title, prompt: entry.resource.title, model: entry.resource.metadata?.model, status: entry.resource.metadata?.status, error: entry.resource.metadata?.error, boardId: entry.resource.metadata?.boardId, createdAt: entry.resource.createdAt, images: entry.resource.metadata?.resultImages || [] }))
+  return resources
+    .filter(entry => {
+      if (entry.resource.ownerUserId !== userId || entry.resource.deletedAt || entry.resource.metadata?.historyHiddenFor?.includes(userId)) return false
+      if (entry.resource.refType === "image_job") return true
+      if (entry.resource.refType === "video_job") {
+        const resultVideos = Array.isArray(entry.resource.metadata?.resultVideos) ? entry.resource.metadata.resultVideos : []
+        // 完成后对应的视频成品已由 output_media 卡片展示，此处仅展示进行中/待查/失败或尚无成品的视频任务
+        return !(entry.resource.metadata?.status === "success" && resultVideos.length > 0)
+      }
+      return false
+    })
+    .map(entry => ({
+      id: entry.resource.refId || entry.resource.id,
+      resourceId: entry.resource.id,
+      type: "job",
+      title: entry.resource.title,
+      prompt: entry.resource.metadata?.prompt || entry.resource.title,
+      model: entry.resource.metadata?.model,
+      status: entry.resource.metadata?.status,
+      error: entry.resource.metadata?.error,
+      boardId: entry.resource.metadata?.boardId,
+      createdAt: entry.resource.createdAt,
+      images: entry.resource.metadata?.resultImages || [],
+    }))
 }
 export function mediaKey(url: string) {
   try { const parsed = new URL(url, location.origin); return parsed.origin === location.origin ? decodeURIComponent(parsed.pathname) : parsed.href } catch { return url }

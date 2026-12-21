@@ -183,7 +183,18 @@
     const hasExtras = state.extras.some(element => !element.hidden && getComputedStyle(element).display !== "none"
       && !element.matches(".canvas-node-resolution-help, .canvas-custom-size-field"));
     const h3Caption = node.dataset.floraKind === "minimax-h3" ? h3ParameterSummary(node) : "";
-    const videoCaption = node.dataset.floraKind === "video-api" ? [node.dataset.apiVideoRatio, node.dataset.apiVideoResolution, node.dataset.apiVideoDuration ? `${node.dataset.apiVideoDuration}秒` : ""].filter(Boolean).join(" · ") : "";
+    const videoModeLabels = { t2v: "文生视频", i2v: "图生视频", first_last: "首尾帧", omni: "全能参考" };
+    const videoModeText = node.dataset.floraKind === "video-api"
+      ? (videoModeLabels[node.dataset.apiVideoGenMode] || "")
+      : "";
+    const videoCaption = node.dataset.floraKind === "video-api"
+      ? [
+        videoModeText,
+        node.dataset.apiVideoRatio === "adaptive" ? "自适应" : node.dataset.apiVideoRatio,
+        node.dataset.apiVideoResolution,
+        node.dataset.apiVideoDurationAuto === "true" ? "智能时长" : (node.dataset.apiVideoDuration ? `${node.dataset.apiVideoDuration}s` : ""),
+      ].filter(Boolean).join(" · ")
+      : "";
     const caption = node.dataset.floraKind === "audio-generator"
       ? "设置"
       : [sizeLabel, resolutionLabel].filter(Boolean).join(" · ") || videoCaption || h3Caption || "参数";
@@ -205,7 +216,7 @@
       renderChoices(state, size, state.sizeSection, "size");
       renderChoices(state, resolution, state.resolutionSection, "resolution");
     }
-    state.advancedTitle.hidden = !hasExtras || node.dataset.floraKind === "audio-generator" || node.dataset.minimaxH3Model === "h3-commerce";
+    state.advancedTitle.hidden = !hasExtras || node.dataset.floraKind === "audio-generator" || node.dataset.floraKind === "video-api" || node.dataset.minimaxH3Model === "h3-commerce";
     if (state.settings) {
       const available = !state.settings.container.hidden;
       state.settings.trigger.hidden = !available;

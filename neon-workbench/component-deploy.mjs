@@ -402,7 +402,9 @@ modules["skill-management-backend"] = [
 modules["release-host-sync"] = [
   "media-file-service.js", "media-http-api.js", "asset-library-http-api.js", "asset-library-service.js",
   "image-generation-service.js", "image-sync-service.js", "image-sync-http-api.js",
-  "api-video-http-service.js", "api-video-task-service.js", "background-removal-http-api.js", "runninghub-outpaint-service.js",
+  "api-video-http-service.js", "api-video-task-service.js", "media-task-service.js", "background-removal-http-api.js", "runninghub-outpaint-service.js",
+  "provider-catalog-service.js", "provider-catalog-http-api.js", "media-provider-bridge.js", "protocol-contracts.js",
+  "image-resolution-rules.js", "canvas-video-api-node-renderer.js",
   "server-image-thumbnails.js", "thumbnail-http-api.js",
   "static-http-api.js", "system-http-api.js",
   "backup-service.js", "canvas-image-info.js", "desktop/main.js", "desktop/icon.ico", "desktop/autostart.js", "desktop/migration.html",
@@ -439,6 +441,8 @@ modules["release-host-sync"] = [
   "system-db.js", "canvas-storage-http-api.js", "resource-access.js", "curated-asset-service.js",
   "canvas-media-gc-service.js", "image-thumbnail-store.js",
   "canvas-db-worker.js", "canvas-scene-rules.js",
+  "provider-protocol-engine.js", "provider-protocol-registry.js", "provider-model-rules.js", "media-protocol-adapters.js",
+  "flora-generator-parameters.js", "image-model-picker.js",
 ])).concat(
   ["SKILL.md", "agent.skill.json", "interaction.json", "references/photography-methods.md", "references/visual-method-catalog.md", "assets/cover.png"]
     .map(file => [
@@ -553,6 +557,12 @@ function inputPath(source, input, options) {
     : checkedPath(source, input, options)
 }
 for (const name of ["tool-crop", "tool-outpaint", "tool-angle", "tool-upscale", "node-image", "node-video", "node-audio", "node-text", "node-script", "node-upload"]) modules[name] = modulePairs([`canvas-features/${name}.js`])
+modules["node-video"].push(
+  ["../host-sources/app/canvas-video-api-node-renderer.js", "canvas-video-api-node-renderer.js"],
+  ["../host-sources/app/image-resolution-rules.js", "image-resolution-rules.js"],
+  ...modulePairs(["flora-generator-parameters.js", "flora-generator-composer.js", "image-model-picker.js"]),
+)
+hostInputs.add("../host-sources/app/canvas-video-api-node-renderer.js")
 modules[canvasInlineOutpaint] = [
   ["design-sources/script-before-save-bridge.js", "script.js"],
   ["design-sources/flora-node-shell.css", "flora-node-shell.css"],

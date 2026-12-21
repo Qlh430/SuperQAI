@@ -39,6 +39,14 @@ const PARAMETER_KEYS = Object.freeze([
   "fps",
   "commerce_mode",
   "commerce_prompt_b",
+  "generate_audio",
+  "return_last_frame",
+  "output_format",
+  "omni_reference_task_type",
+  "watermark",
+  "web_search",
+  "auto_route_suffix",
+  "reference_mode",
 ]);
 
 function invalidInput(message) {
@@ -90,8 +98,10 @@ function createMediaProviderBridge({ executor, adapters = {} } = {}) {
     // valid request for that one operation.
     const blend = String(params.midjourneyOperation || "").trim().toLowerCase() === "blend"
       && !String(input.prompt ?? "").trim();
-    const prompt = blend ? "" : normalizePrompt(input.prompt);
     const inputImages = normalizeInputImages(input);
+    const resumeOnly = Boolean(input.options?.resumeTask);
+    const i2vOptionalPrompt = intent === "video.generate" && inputImages.length > 0 && !String(input.prompt ?? "").trim();
+    const prompt = blend || resumeOnly || i2vOptionalPrompt ? String(input.prompt ?? "").trim() : normalizePrompt(input.prompt);
     if (intent === "image.edit" && !inputImages.length && !input.options?.resumeTask) {
       throw invalidInput("Image editing requires at least one input image.");
     }
@@ -100,7 +110,7 @@ function createMediaProviderBridge({ executor, adapters = {} } = {}) {
       ...(inputImages.length ? { inputImages } : {}),
       ...(input.mask ? { mask: input.mask } : {}),
     };
-    for (const key of ["images", "videos", "audios", "inputVideo", "inputAudio", "negativePrompt"]) {
+    for (const key of ["images", "videos", "audios", "inputVideos", "inputAudios", "inputVideo", "inputAudio", "negativePrompt"]) {
       if (input[key] !== undefined) canonicalInput[key] = input[key];
     }
     const adapter = adapters[operationName] || adapters[intent];

@@ -209,6 +209,7 @@ function createServerComposition({ host = {} } = {}) {
     registerSavedMedia,
     registerServerComponents,
     registerVideoOutput,
+    syncVideoJobResource,
     resolveResourcePreview,
     resolveResourceStats,
     sanitizeReferenceName,
@@ -1007,6 +1008,7 @@ const getApiVideoTaskService = createLazyValue(() => createApiVideoTaskService({
     timeoutMs: COMFY_DOWNLOAD_TIMEOUT_MS, ...options,
   }),
   registerVideoOutput,
+  syncVideoJobResource,
   waitForAbortableDelay,
   formatErrorMessage,
   sendJson,
@@ -1026,12 +1028,14 @@ const createMediaGenerationHttpApiComponent = () => {
     getPublicProviderModelCatalog,
     findPublicProviderCatalogModel,
     imageReferenceToFile,
+    mediaReferenceToFile,
     cleanupTasks: cleanupUpscaleTasks,
     isVideoMediaUrl,
     saveRemoteVideo: (remoteUrl, prefix, options) => saveRemoteVideo(remoteUrl, prefix, {
       timeoutMs: COMFY_DOWNLOAD_TIMEOUT_MS, ...options,
     }),
     registerVideoOutput,
+    syncVideoJobResource,
     providerExecutionHttpStatus,
     formatErrorMessage,
     crypto,
@@ -1039,6 +1043,7 @@ const createMediaGenerationHttpApiComponent = () => {
   return createMediaGenerationHttpApi({
     handleApiVideo: apiVideoHttpService.handleSubmit,
     handleApiVideoResume: apiVideoTaskService.handleResume,
+    handleApiVideoList: apiVideoTaskService.handleListTasks,
     handleMinimaxH3Video: (req, res) => getMinimaxH3TaskService().handleVideoRequest(req, res, {
       readJson,
       sendJson,

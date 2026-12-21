@@ -11,6 +11,7 @@ function requestPathname(req) {
 function createMediaGenerationHttpApi({
   handleApiVideo,
   handleApiVideoResume,
+  handleApiVideoList,
   handleMinimaxH3Video,
   handleH3CommerceCapabilities,
   handleH3CommerceVideo,
@@ -73,6 +74,11 @@ function createMediaGenerationHttpApi({
 
     if (req.method === "POST" && pathname === "/api/videos") {
       await handleApiVideo(req, res);
+      return true;
+    }
+
+    if (req.method === "GET" && pathname === "/api/videos/tasks" && typeof handleApiVideoList === "function") {
+      await handleApiVideoList(req, res);
       return true;
     }
 

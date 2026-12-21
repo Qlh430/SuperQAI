@@ -45,19 +45,34 @@ function catalogImagePresentation(model, imageCatalog) {
 function catalogVideoPresentation(model, imageResolutionRules = DefaultImageResolutionRules) {
   const jimeng = String(model?.providerProtocol || "").trim().toLowerCase() === "cli:jimeng";
   const modelId = String(model?.modelId || model?.id || "").trim();
-  const ladder = jimeng ? imageResolutionRules.videoDurationRangeFor(modelId) : null;
+  const profile = typeof imageResolutionRules.videoProfileFor === "function"
+    ? imageResolutionRules.videoProfileFor({
+      ...model,
+      id: modelId,
+      modelId,
+    })
+    : null;
+  const ladder = jimeng ? imageResolutionRules.videoDurationRangeFor(modelId) : profile?.duration || null;
   return {
     providerProtocol: model.providerProtocol,
     providerHost: model.providerHost,
     modelProtocol: model.modelProtocol,
+    modelProtocolRuntime: model.modelProtocolRuntime || profile?.runtimeProtocol || model.modelProtocol,
     resolutions: jimeng
       ? imageResolutionRules.videoResolutionsFor(modelId)
-      : Array.isArray(model.resolutions) ? [...model.resolutions] : [],
+      : Array.isArray(model.resolutions) && model.resolutions.length
+        ? [...model.resolutions]
+        : Array.isArray(profile?.resolutions) ? [...profile.resolutions] : [],
     ratios: jimeng
       ? imageResolutionRules.videoRatiosFor(modelId)
-      : Array.isArray(model.ratios) ? [...model.ratios] : [],
-    duration: ladder ? { min: ladder.min, max: ladder.max } : null,
-    platform: jimeng ? "jimeng" : String(model.platform || ""),
+      : Array.isArray(model.ratios) && model.ratios.length
+        ? [...model.ratios]
+        : Array.isArray(profile?.ratios) ? [...profile.ratios] : [],
+    duration: ladder
+      ? { min: ladder.min, max: ladder.max, ...(ladder.default ? { default: ladder.default } : {}), ...(ladder.supportsAuto ? { supportsAuto: true } : {}) }
+      : null,
+    platform: jimeng ? "jimeng" : String(model.platform || profile?.platform || ""),
+    ...(profile ? { videoParameters: profile } : {}),
   };
 }
 

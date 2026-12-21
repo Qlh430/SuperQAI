@@ -1447,3 +1447,780 @@ body.canvas-surface-open #aiOsLaunchpad {
     font-size: 11px !important;
   }
 }
+
+/* API video node dynamic Seedance parameter controls inside Flora popover */
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover:has(.canvas-api-video-duration-field) {
+  width: min(404px, calc(100vw - 24px)) !important;
+  max-height: min(76vh, 620px) !important;
+  gap: 12px !important;
+  padding: 16px !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover :is(.canvas-api-video-controls, .flora-media-parameters:has(.canvas-api-video-duration-field)) {
+  display: grid !important;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  align-items: start !important;
+  gap: 9px !important;
+  min-width: 0 !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover :is(.canvas-api-video-controls, .flora-media-parameters:has(.canvas-api-video-duration-field)) > .canvas-h3-field {
+  display: grid !important;
+  align-content: start !important;
+  gap: 6px !important;
+  margin: 0 !important;
+  min-width: 0 !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover :is(.canvas-api-video-controls, .flora-media-parameters:has(.canvas-api-video-duration-field)) > .canvas-h3-field[hidden] {
+  display: none !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover :is(.canvas-api-video-controls, .flora-media-parameters:has(.canvas-api-video-duration-field)) > .canvas-h3-field > span,
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-field-head > span {
+  font-size: 12px !important;
+  font-weight: 500 !important;
+  line-height: 16px !important;
+  color: var(--canvas-neon-muted, var(--neon-muted-foreground, #9ea39a)) !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover :is(.canvas-api-video-controls, .flora-media-parameters:has(.canvas-api-video-duration-field)) :is(select, input[type="number"]) {
+  flex: 0 0 auto !important;
+  height: 40px !important;
+  min-height: 40px !important;
+  max-height: 40px !important;
+  padding: 6px 10px !important;
+  font-size: 13px !important;
+  border-radius: 8px !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover :is(.canvas-api-video-controls, .flora-media-parameters):has(.canvas-api-video-image-mode-field[hidden]) .canvas-api-video-seed-field {
+  grid-column: 1 / -1 !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-gen-mode-field,
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-mode-hint,
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-ratio-field,
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-resolution-field,
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-duration-field,
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-flags-field,
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-more-group,
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-external-refs-field,
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-constraint-note {
+  grid-column: 1 / -1 !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-native-select {
+  display: none !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-gen-mode-grid {
+  display: grid !important;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  gap: 6px !important;
+  padding: 4px !important;
+  border-radius: 12px !important;
+  background: var(--canvas-neon-bg, #111315) !important;
+  border: 1px solid var(--canvas-neon-border, rgba(255, 255, 255, 0.1)) !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-mode-btn {
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: center !important;
+  justify-content: center !important;
+  gap: 2px !important;
+  min-height: 42px !important;
+  padding: 6px 8px !important;
+  border-radius: 9px !important;
+  border: 1px solid transparent !important;
+  background: transparent !important;
+  color: var(--canvas-neon-muted, var(--neon-muted-foreground, #9ea39a)) !important;
+  cursor: pointer !important;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-mode-btn strong {
+  font-size: 13px !important;
+  font-weight: 600 !important;
+  line-height: 18px !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-omni-quota {
+  font-size: 10px !important;
+  line-height: 14px !important;
+  color: var(--canvas-neon-muted, #8e938a) !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-mode-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.05) !important;
+  color: var(--canvas-neon-text, #f5f6f0) !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-mode-btn[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--canvas-neon-primary, #4ade80) 15%, var(--canvas-neon-surface, #1a1d20)) !important;
+  border-color: color-mix(in srgb, var(--canvas-neon-primary, #4ade80) 58%, transparent) !important;
+  color: var(--canvas-neon-text, #f5f6f0) !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-mode-btn[aria-pressed="true"] .canvas-api-video-omni-quota {
+  color: color-mix(in srgb, var(--canvas-neon-primary, #4ade80) 78%, #ffffff) !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-mode-btn:disabled {
+  opacity: 0.36 !important;
+  cursor: not-allowed !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-mode-hint {
+  display: flex !important;
+  flex-direction: row !important;
+  align-items: flex-start !important;
+  gap: 8px !important;
+  padding: 7px 10px !important;
+  border-radius: 10px !important;
+  background: rgba(255, 255, 255, 0.035) !important;
+  border: 1px solid var(--canvas-neon-border, rgba(255, 255, 255, 0.08)) !important;
+  color: var(--canvas-neon-muted, #9ea39a) !important;
+  font-size: 11px !important;
+  line-height: 16px !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-mode-hint svg {
+  width: 14px !important;
+  height: 14px !important;
+  flex: 0 0 auto !important;
+  margin-top: 1px !important;
+  color: var(--canvas-neon-primary, #4ade80) !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-ratio-choices {
+  display: grid !important;
+  grid-template-columns: repeat(auto-fill, minmax(62px, 1fr)) !important;
+  gap: 6px !important;
+  padding: 4px !important;
+  border-radius: 11px !important;
+  background: var(--canvas-neon-bg, #111315) !important;
+  border: 1px solid var(--canvas-neon-border, rgba(255, 255, 255, 0.1)) !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-ratio-btn {
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: center !important;
+  justify-content: center !important;
+  gap: 3px !important;
+  min-height: 40px !important;
+  padding: 4px 4px !important;
+  border-radius: 8px !important;
+  border: 1px solid transparent !important;
+  background: transparent !important;
+  color: var(--canvas-neon-muted, #9ea39a) !important;
+  font-size: 11px !important;
+  font-weight: 500 !important;
+  cursor: pointer !important;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-ratio-btn svg {
+  width: 15px !important;
+  height: 15px !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-ratio-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.05) !important;
+  color: var(--canvas-neon-text, #f5f6f0) !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-ratio-btn[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--canvas-neon-primary, #4ade80) 15%, var(--canvas-neon-surface, #1a1d20)) !important;
+  border-color: color-mix(in srgb, var(--canvas-neon-primary, #4ade80) 58%, transparent) !important;
+  color: var(--canvas-neon-text, #f5f6f0) !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-ratio-btn:disabled {
+  opacity: 0.45 !important;
+  cursor: not-allowed !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-resolution-choices {
+  display: flex !important;
+  flex-wrap: wrap !important;
+  gap: 4px !important;
+  padding: 4px !important;
+  border-radius: 11px !important;
+  background: var(--canvas-neon-bg, #111315) !important;
+  border: 1px solid var(--canvas-neon-border, rgba(255, 255, 255, 0.1)) !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-res-btn {
+  flex: 1 1 56px !important;
+  min-height: 32px !important;
+  padding: 5px 8px !important;
+  border-radius: 8px !important;
+  border: 1px solid transparent !important;
+  background: transparent !important;
+  color: var(--canvas-neon-muted, #9ea39a) !important;
+  font-size: 12px !important;
+  font-weight: 500 !important;
+  cursor: pointer !important;
+  white-space: nowrap !important;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-res-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.05) !important;
+  color: var(--canvas-neon-text, #f5f6f0) !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-res-btn[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--canvas-neon-primary, #4ade80) 15%, var(--canvas-neon-surface, #1a1d20)) !important;
+  border-color: color-mix(in srgb, var(--canvas-neon-primary, #4ade80) 58%, transparent) !important;
+  color: var(--canvas-neon-text, #f5f6f0) !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-duration-slider {
+  flex: 1 1 0 !important;
+  min-width: 90px !important;
+  accent-color: var(--canvas-neon-primary, #4ade80) !important;
+  cursor: pointer !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover :is(.canvas-api-video-controls, .flora-media-parameters:has(.canvas-api-video-duration-field)) .canvas-api-video-duration-row > input[type="number"] {
+  flex: 0 0 60px !important;
+  width: 60px !important;
+  min-width: 60px !important;
+  text-align: center !important;
+  height: 34px !important;
+  min-height: 34px !important;
+  max-height: 34px !important;
+  padding: 4px 6px !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-duration-unit {
+  font-size: 12px !important;
+  color: var(--canvas-neon-muted, #9ea39a) !important;
+  flex: 0 0 auto !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-more-group {
+  border-top: 1px solid var(--canvas-neon-border, rgba(255, 255, 255, 0.1)) !important;
+  padding-top: 8px !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-more-summary {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  font-size: 12px !important;
+  font-weight: 500 !important;
+  color: var(--canvas-neon-muted, #9ea39a) !important;
+  cursor: pointer !important;
+  list-style: none !important;
+  padding: 4px 0 !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-more-summary::-webkit-details-marker {
+  display: none !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-more-summary::after {
+  content: "展开" !important;
+  font-size: 11px !important;
+  color: var(--canvas-neon-muted, #8e938a) !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-more-group[open] > .canvas-api-video-more-summary::after {
+  content: "收起" !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-more-body {
+  display: grid !important;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  gap: 10px !important;
+  padding-top: 8px !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-more-body > .canvas-h3-field {
+  display: grid !important;
+  gap: 5px !important;
+  min-width: 0 !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-more-body > .canvas-h3-field[hidden] {
+  display: none !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-more-body .canvas-api-video-seed-field,
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-more-body .canvas-api-video-external-refs-field {
+  grid-column: 1 / -1 !important;
+}
+#canvasEditorScreen .flora-video-frame-slots,
+#neonEngineSurface #canvasEditorScreen .flora-video-frame-slots {
+  display: flex !important;
+  align-items: center !important;
+  gap: 8px !important;
+  flex-wrap: nowrap !important;
+}
+#canvasEditorScreen .flora-video-frame-slots[hidden],
+#neonEngineSurface #canvasEditorScreen .flora-video-frame-slots[hidden] {
+  display: none !important;
+}
+#canvasEditorScreen .flora-video-frame-empty,
+#neonEngineSurface #canvasEditorScreen .flora-video-frame-empty {
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 4px !important;
+  padding: 3px !important;
+  border-radius: 10px !important;
+  background: var(--canvas-neon-bg, #111315) !important;
+  border: 1px dashed var(--canvas-neon-border, rgba(255, 255, 255, 0.16)) !important;
+}
+#canvasEditorScreen .flora-video-frame-action,
+#neonEngineSurface #canvasEditorScreen .flora-video-frame-action {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  gap: 5px !important;
+  height: 36px !important;
+  padding: 0 10px !important;
+  border-radius: 7px !important;
+  border: 1px solid transparent !important;
+  background: rgba(255, 255, 255, 0.04) !important;
+  color: var(--canvas-neon-text, #f5f6f0) !important;
+  font-size: 12px !important;
+  font-weight: 500 !important;
+  cursor: pointer !important;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease !important;
+}
+#canvasEditorScreen .flora-video-frame-action.is-library,
+#neonEngineSurface #canvasEditorScreen .flora-video-frame-action.is-library {
+  width: 34px !important;
+  padding: 0 !important;
+  color: var(--canvas-neon-muted, #9ea39a) !important;
+}
+#canvasEditorScreen .flora-video-frame-action:hover,
+#neonEngineSurface #canvasEditorScreen .flora-video-frame-action:hover {
+  background: color-mix(in srgb, var(--canvas-neon-primary, #4ade80) 14%, rgba(255, 255, 255, 0.06)) !important;
+  border-color: color-mix(in srgb, var(--canvas-neon-primary, #4ade80) 48%, transparent) !important;
+  color: var(--canvas-neon-text, #f5f6f0) !important;
+}
+#canvasEditorScreen .flora-video-frame-action svg,
+#neonEngineSurface #canvasEditorScreen .flora-video-frame-action svg {
+  width: 14px !important;
+  height: 14px !important;
+}
+#canvasEditorScreen .flora-video-frame-filled,
+#neonEngineSurface #canvasEditorScreen .flora-video-frame-filled {
+  position: relative !important;
+  display: inline-flex !important;
+}
+#canvasEditorScreen .flora-video-frame-swap,
+#neonEngineSurface #canvasEditorScreen .flora-video-frame-swap {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  width: 30px !important;
+  height: 30px !important;
+  border-radius: 8px !important;
+  border: 1px solid var(--canvas-neon-border, rgba(255, 255, 255, 0.12)) !important;
+  background: var(--canvas-neon-bg, #111315) !important;
+  color: var(--canvas-neon-muted, #9ea39a) !important;
+  cursor: pointer !important;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease !important;
+}
+#canvasEditorScreen .flora-video-frame-swap:hover:not(:disabled),
+#neonEngineSurface #canvasEditorScreen .flora-video-frame-swap:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--canvas-neon-primary, #4ade80) 56%, transparent) !important;
+  color: var(--canvas-neon-primary, #4ade80) !important;
+}
+#canvasEditorScreen .flora-video-frame-swap:disabled,
+#neonEngineSurface #canvasEditorScreen .flora-video-frame-swap:disabled {
+  opacity: 0.35 !important;
+  cursor: not-allowed !important;
+}
+#canvasEditorScreen .flora-video-frame-swap svg,
+#neonEngineSurface #canvasEditorScreen .flora-video-frame-swap svg {
+  width: 14px !important;
+  height: 14px !important;
+}
+#canvasEditorScreen .canvas-node-video-api .flora-generator-settings .flora-generator-parameter-trigger,
+#neonEngineSurface #canvasEditorScreen #canvasPlane .canvas-node-video-api .flora-generator-settings .flora-generator-parameter-trigger {
+  flex: 0 1 auto !important;
+  max-width: 260px !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover:has(.canvas-api-video-duration-field) {
+  overflow-y: auto !important;
+  padding: 14px !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-field-head {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 8px !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-duration-hint {
+  font-size: 11px !important;
+  line-height: 16px !important;
+  color: var(--canvas-neon-muted, var(--neon-muted-foreground, #8e938a)) !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-duration-row {
+  display: flex !important;
+  align-items: center !important;
+  gap: 8px !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-duration-row > input[type="number"]:disabled {
+  opacity: 0.48 !important;
+  cursor: not-allowed !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-flags-field {
+  padding-top: 10px !important;
+  border-top: 1px solid var(--canvas-neon-border, var(--neon-border, rgba(255, 255, 255, 0.1))) !important;
+}
+#canvasEditorScreen .canvas-api-video-flags-grid,
+#neonEngineSurface #canvasEditorScreen .canvas-api-video-flags-grid {
+  display: flex !important;
+  flex-wrap: wrap !important;
+  gap: 8px !important;
+  padding-top: 2px !important;
+}
+#canvasEditorScreen .canvas-api-video-toggle,
+#neonEngineSurface #canvasEditorScreen .canvas-api-video-toggle {
+  position: relative !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 7px !important;
+  min-height: 34px !important;
+  padding: 0 11px !important;
+  border: 1px solid var(--canvas-neon-border, var(--neon-border, rgba(255, 255, 255, 0.14))) !important;
+  border-radius: 999px !important;
+  background: var(--canvas-neon-bg, rgba(255, 255, 255, 0.03)) !important;
+  font-size: 12px !important;
+  line-height: 1 !important;
+  color: var(--canvas-neon-muted, var(--neon-muted-foreground, #aeb2a7)) !important;
+  cursor: pointer !important;
+  user-select: none !important;
+  white-space: nowrap !important;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-duration-auto {
+  flex: 0 0 auto !important;
+  min-height: 40px !important;
+  padding: 0 12px !important;
+  border-radius: 8px !important;
+}
+#canvasEditorScreen .canvas-api-video-toggle:hover,
+#neonEngineSurface #canvasEditorScreen .canvas-api-video-toggle:hover {
+  border-color: var(--canvas-neon-muted, rgba(255, 255, 255, 0.28)) !important;
+  color: var(--canvas-neon-text, var(--neon-foreground, #f5f6f0)) !important;
+}
+#canvasEditorScreen .canvas-api-video-toggle:has(input:checked),
+#neonEngineSurface #canvasEditorScreen .canvas-api-video-toggle:has(input:checked) {
+  border-color: color-mix(in srgb, var(--canvas-neon-primary, #4ade80) 58%, transparent) !important;
+  background: color-mix(in srgb, var(--canvas-neon-primary, #4ade80) 14%, var(--canvas-neon-bg, #111315)) !important;
+  color: var(--canvas-neon-text, var(--neon-foreground, #f5f6f0)) !important;
+}
+#canvasEditorScreen .canvas-api-video-toggle:has(input:focus-visible),
+#neonEngineSurface #canvasEditorScreen .canvas-api-video-toggle:has(input:focus-visible) {
+  outline: 2px solid var(--canvas-neon-primary, var(--neon-ring, #4ade80)) !important;
+  outline-offset: 2px !important;
+}
+#canvasEditorScreen .canvas-api-video-toggle:has(input:disabled),
+#neonEngineSurface #canvasEditorScreen .canvas-api-video-toggle:has(input:disabled) {
+  opacity: 0.6 !important;
+  cursor: default !important;
+}
+#canvasEditorScreen .canvas-api-video-toggle[hidden],
+#neonEngineSurface #canvasEditorScreen .canvas-api-video-toggle[hidden],
+#canvasEditorScreen .canvas-api-video-constraint-note[hidden],
+#neonEngineSurface #canvasEditorScreen .canvas-api-video-constraint-note[hidden] {
+  display: none !important;
+}
+#canvasEditorScreen .canvas-api-video-toggle input[type="checkbox"],
+#neonEngineSurface #canvasEditorScreen .canvas-api-video-toggle input[type="checkbox"] {
+  position: absolute !important;
+  inset: 0 !important;
+  width: 100% !important;
+  height: 100% !important;
+  min-height: 0 !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  opacity: 0 !important;
+  cursor: pointer !important;
+  z-index: 1 !important;
+}
+#canvasEditorScreen .canvas-api-video-toggle-dot,
+#neonEngineSurface #canvasEditorScreen .canvas-api-video-toggle-dot {
+  width: 7px !important;
+  height: 7px !important;
+  border-radius: 999px !important;
+  background: var(--canvas-neon-border, rgba(255, 255, 255, 0.28)) !important;
+  flex: 0 0 auto !important;
+  transition: background-color 140ms ease, box-shadow 140ms ease !important;
+}
+#canvasEditorScreen .canvas-api-video-toggle:has(input:checked) .canvas-api-video-toggle-dot,
+#neonEngineSurface #canvasEditorScreen .canvas-api-video-toggle:has(input:checked) .canvas-api-video-toggle-dot {
+  background: var(--canvas-neon-primary, #4ade80) !important;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--canvas-neon-primary, #4ade80) 22%, transparent) !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-external-refs-field {
+  padding-top: 10px !important;
+  border-top: 1px solid var(--canvas-neon-border, var(--neon-border, rgba(255, 255, 255, 0.1))) !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-external-summary {
+  list-style: none !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  font-size: 12px !important;
+  font-weight: 500 !important;
+  line-height: 20px !important;
+  color: var(--canvas-neon-muted, var(--neon-muted-foreground, #9ea39a)) !important;
+  cursor: pointer !important;
+  user-select: none !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-external-summary::-webkit-details-marker {
+  display: none !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-external-summary::after {
+  content: "展开" !important;
+  font-size: 11px !important;
+  color: var(--canvas-neon-muted, #8e938a) !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-external-refs-field[open] > .canvas-api-video-external-summary::after {
+  content: "收起" !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover .canvas-api-video-external-summary:hover {
+  color: var(--canvas-neon-text, var(--neon-foreground, #f5f6f0)) !important;
+}
+#canvasEditorScreen .canvas-api-video-external-refs,
+#neonEngineSurface #canvasEditorScreen .canvas-api-video-external-refs {
+  box-sizing: border-box !important;
+  width: 100% !important;
+  min-height: 54px !important;
+  margin-top: 8px !important;
+  resize: vertical !important;
+  padding: 8px 10px !important;
+  border: 1px solid var(--canvas-neon-border, var(--neon-border, rgba(255, 255, 255, 0.14))) !important;
+  border-radius: 8px !important;
+  background: var(--canvas-neon-bg, var(--neon-input, rgba(255, 255, 255, 0.04))) !important;
+  color: var(--canvas-neon-text, var(--neon-foreground, #f5f6f0)) !important;
+  font-size: 12px !important;
+  line-height: 1.45 !important;
+}
+#canvasEditorScreen .canvas-api-video-constraint-note,
+#neonEngineSurface #canvasEditorScreen .canvas-api-video-constraint-note {
+  margin: 0 !important;
+  padding: 8px 10px !important;
+  border: 1px solid color-mix(in srgb, var(--canvas-neon-primary, #4ade80) 24%, transparent) !important;
+  border-radius: 8px !important;
+  background: color-mix(in srgb, var(--canvas-neon-primary, #4ade80) 8%, transparent) !important;
+  color: var(--canvas-neon-muted, var(--neon-muted-foreground, #aeb2a7)) !important;
+  font-size: 11px !important;
+  line-height: 1.45 !important;
+}
+@media (max-width: 520px) {
+  #neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-parameter-popover :is(.canvas-api-video-controls, .flora-media-parameters:has(.canvas-api-video-duration-field)) {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+}
+
+/* Two-column series + provider-grouped model picker for Image & Video Flora nodes */
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-settings .image-model-picker {
+  flex: 0 1 var(--flora-model-picker-width, 196px) !important;
+  width: var(--flora-model-picker-width, auto) !important;
+  min-width: 108px !important;
+  max-width: min(340px, 100%) !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-settings .canvas-api-video-model-field .image-model-picker {
+  width: var(--flora-model-picker-width, 100%) !important;
+  max-width: min(340px, 100%) !important;
+}
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-settings .image-model-trigger-copy strong {
+  display: block !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  white-space: nowrap !important;
+}
+#neonEngineSurface #canvasEditorScreen .flora-generator-model-popover.is-series-layout {
+  display: flex !important;
+  flex-direction: column !important;
+  overflow: hidden !important;
+}
+#neonEngineSurface #canvasEditorScreen .flora-generator-model-popover.is-series-layout[hidden] {
+  display: none !important;
+}
+#neonEngineSurface #canvasEditorScreen .flora-generator-model-popover.is-series-layout .flora-model-picker-heading {
+  display: none !important;
+}
+#neonEngineSurface #canvasEditorScreen .flora-generator-model-popover.is-series-layout .image-model-picker-toolbar {
+  display: flex !important;
+  align-items: center !important;
+  gap: 8px !important;
+  padding: 12px 12px 10px !important;
+  border-bottom: 1px solid var(--canvas-neon-border, rgba(255, 255, 255, 0.1)) !important;
+  position: static !important;
+}
+#neonEngineSurface #canvasEditorScreen .flora-generator-model-popover.is-series-layout .image-model-picker-search {
+  display: flex !important;
+  align-items: center !important;
+  gap: 8px !important;
+  flex: 1 1 auto !important;
+  min-height: 38px !important;
+  height: 38px !important;
+  padding: 0 12px !important;
+  border: 1px solid var(--canvas-neon-border, rgba(255, 255, 255, 0.12)) !important;
+  border-radius: 10px !important;
+  background: var(--canvas-neon-bg, #111315) !important;
+}
+#neonEngineSurface #canvasEditorScreen .flora-generator-model-popover.is-series-layout .image-model-picker-search svg {
+  width: 16px !important;
+  height: 16px !important;
+  color: var(--canvas-neon-muted, #8e938a) !important;
+}
+#neonEngineSurface #canvasEditorScreen .flora-generator-model-popover.is-series-layout .image-model-picker-search input {
+  flex: 1 1 auto !important;
+  min-width: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  color: var(--canvas-neon-text, #f5f6f0) !important;
+  font-size: 13px !important;
+  outline: none !important;
+}
+#neonEngineSurface #canvasEditorScreen .flora-generator-model-popover.is-series-layout .image-model-picker-close {
+  width: 36px !important;
+  height: 36px !important;
+  min-width: 36px !important;
+  min-height: 36px !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+}
+#neonEngineSurface #canvasEditorScreen .flora-generator-model-popover.is-series-layout .image-model-picker-body {
+  display: grid !important;
+  grid-template-columns: 164px minmax(0, 1fr) !important;
+  min-height: 260px !important;
+  max-height: 392px !important;
+  flex: 1 1 auto !important;
+  overflow: hidden !important;
+}
+#neonEngineSurface #canvasEditorScreen .flora-generator-model-popover.is-series-layout .image-model-series-nav {
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 6px !important;
+  padding: 10px 8px !important;
+  border-right: 1px solid var(--canvas-neon-border, rgba(255, 255, 255, 0.1)) !important;
+  background: color-mix(in srgb, var(--canvas-neon-bg, #0d0f11) 45%, var(--canvas-neon-popover, #16181c)) !important;
+  overflow-y: auto !important;
+  min-width: 0 !important;
+}
+#neonEngineSurface #canvasEditorScreen .flora-generator-model-popover.is-series-layout .image-model-series-group {
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 2px !important;
+}
+#neonEngineSurface #canvasEditorScreen .flora-generator-model-popover.is-series-layout .image-model-series-heading {
+  padding: 8px 10px 4px !important;
+  margin-top: 4px !important;
+  border-top: 1px solid var(--canvas-neon-border, rgba(255, 255, 255, 0.08)) !important;
+  font-size: 11px !important;
+  font-weight: 500 !important;
+  color: var(--canvas-neon-muted, #8e938a) !important;
+}
+#neonEngineSurface #canvasEditorScreen .flora-generator-model-popover.is-series-layout .image-model-series-item {
+  display: flex !important;
+  align-items: center !important;
+  gap: 8px !important;
+  width: 100% !important;
+  min-height: 36px !important;
+  padding: 6px 10px !important;
+  border: 1px solid transparent !important;
+  border-radius: 8px !important;
+  background: transparent !important;
+  color: var(--canvas-neon-muted, #b4b8b0) !important;
+  font-size: 13px !important;
+  font-weight: 500 !important;
+  text-align: left !important;
+  cursor: pointer !important;
+}
+#neonEngineSurface #canvasEditorScreen .flora-generator-model-popover.is-series-layout .image-model-series-item:hover {
+  background: color-mix(in srgb, var(--canvas-neon-text, #fff) 5%, transparent) !important;
+  color: var(--canvas-neon-text, #f5f6f0) !important;
+}
+#neonEngineSurface #canvasEditorScreen .flora-generator-model-popover.is-series-layout .image-model-series-item.is-active {
+  background: color-mix(in srgb, var(--canvas-neon-primary, #4ade80) 12%, var(--canvas-neon-popover, #16181c)) !important;
+  border-color: color-mix(in srgb, var(--canvas-neon-primary, #4ade80) 34%, transparent) !important;
+  color: var(--canvas-neon-primary, #4ade80) !important;
+}
+#neonEngineSurface #canvasEditorScreen .flora-generator-model-popover.is-series-layout .image-model-series-icon,
+#neonEngineSurface #canvasEditorScreen .flora-generator-model-popover.is-series-layout .image-model-series-arrow {
+  width: 15px !important;
+  height: 15px !important;
+  flex: 0 0 auto !important;
+}
+#neonEngineSurface #canvasEditorScreen .flora-generator-model-popover.is-series-layout .image-model-series-name {
+  flex: 1 1 auto !important;
+  min-width: 0 !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  white-space: nowrap !important;
+}
+#neonEngineSurface #canvasEditorScreen .flora-generator-model-popover.is-series-layout .image-model-series-count {
+  flex: 0 0 auto !important;
+  font-size: 11px !important;
+  color: var(--canvas-neon-muted, #8e938a) !important;
+}
+#neonEngineSurface #canvasEditorScreen .flora-generator-model-popover.is-series-layout .image-model-series-item.is-active .image-model-series-count {
+  color: var(--canvas-neon-primary, #4ade80) !important;
+}
+#neonEngineSurface #canvasEditorScreen .flora-generator-model-popover.is-series-layout .image-model-picker-list {
+  padding: 10px 12px !important;
+  overflow-y: auto !important;
+  min-width: 0 !important;
+}
+#neonEngineSurface #canvasEditorScreen .flora-generator-model-popover.is-series-layout .image-model-pane-head {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  padding: 2px 6px 8px !important;
+  font-size: 12px !important;
+  font-weight: 600 !important;
+  color: var(--canvas-neon-muted, #9ea39a) !important;
+}
+#neonEngineSurface #canvasEditorScreen .flora-generator-model-popover.is-series-layout .image-model-pane-head small {
+  font-size: 11px !important;
+  font-weight: 400 !important;
+  color: var(--canvas-neon-muted, #8e938a) !important;
+}
+#neonEngineSurface #canvasEditorScreen .flora-generator-model-popover.is-series-layout .image-model-provider-heading {
+  min-height: 32px !important;
+  padding: 4px 8px !important;
+  font-size: 11px !important;
+  font-weight: 600 !important;
+  letter-spacing: 0.02em !important;
+}
+#neonEngineSurface #canvasEditorScreen .flora-generator-model-popover.is-series-layout .image-model-provider-models {
+  margin-inline-start: 0 !important;
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 2px !important;
+}
+#neonEngineSurface #canvasEditorScreen .flora-generator-model-popover.is-series-layout .image-model-picker-choice {
+  min-height: 44px !important;
+  padding: 8px 10px !important;
+  gap: 10px !important;
+}
+#neonEngineSurface #canvasEditorScreen .flora-generator-model-popover.is-series-layout .image-model-picker-choice strong {
+  font-size: 13px !important;
+  line-height: 18px !important;
+}
+#neonEngineSurface #canvasEditorScreen .flora-generator-model-popover.is-series-layout .image-model-picker-choice small {
+  font-size: 11px !important;
+  line-height: 16px !important;
+  margin-top: 2px !important;
+}
+#neonEngineSurface #canvasEditorScreen .flora-generator-model-popover.is-series-layout .flora-model-option-check {
+  width: 16px !important;
+  height: 16px !important;
+}
+#neonEngineSurface #canvasEditorScreen .flora-generator-model-popover.is-series-layout .image-model-picker-footer {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  padding: 8px 14px !important;
+}
+#neonEngineSurface #canvasEditorScreen .flora-generator-model-popover.is-series-layout .image-model-picker-footer button {
+  min-height: 32px !important;
+  height: 32px !important;
+  padding: 0 10px !important;
+  border: 1px solid var(--canvas-neon-border, rgba(255, 255, 255, 0.14)) !important;
+  color: var(--canvas-neon-text, #f5f6f0) !important;
+  font-size: 12px !important;
+}
+@media (max-width: 560px) {
+  #neonEngineSurface #canvasEditorScreen .flora-generator-model-popover.is-series-layout .image-model-picker-body {
+    grid-template-columns: minmax(0, 1fr) !important;
+    grid-template-rows: auto minmax(0, 1fr) !important;
+  }
+  #neonEngineSurface #canvasEditorScreen .flora-generator-model-popover.is-series-layout .image-model-series-nav {
+    flex-direction: row !important;
+    flex-wrap: nowrap !important;
+    overflow-x: auto !important;
+    overflow-y: hidden !important;
+    border-right: 0 !important;
+    border-bottom: 1px solid var(--canvas-neon-border, rgba(255, 255, 255, 0.1)) !important;
+    padding: 8px !important;
+  }
+  #neonEngineSurface #canvasEditorScreen .flora-generator-model-popover.is-series-layout .image-model-series-group {
+    flex-direction: row !important;
+    flex-shrink: 0 !important;
+    gap: 4px !important;
+  }
+  #neonEngineSurface #canvasEditorScreen .flora-generator-model-popover.is-series-layout .image-model-series-heading {
+    display: none !important;
+  }
+  #neonEngineSurface #canvasEditorScreen .flora-generator-model-popover.is-series-layout .image-model-series-item {
+    width: auto !important;
+    white-space: nowrap !important;
+  }
+}

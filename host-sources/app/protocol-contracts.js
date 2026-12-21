@@ -3,6 +3,7 @@ const { MODEL_CAPABILITIES } = require("./model-capabilities");
 const CAPABILITY_LABELS = Object.freeze({ "llm.chat": "对话", "llm.chat.vision": "识图", "llm.tools": "工具", "image.generate": "生图", "image.edit": "修图", "video.generate": "视频", "audio.generate": "音频" });
 const ADAPTER_CAPABILITIES = Object.freeze({
   apimart: ["image.generate", "image.edit"], "image-relay": ["image.generate", "image.edit"],
+  "apimart-video": ["video.generate"], "openai-videos": ["video.generate"],
   comfyui: ["video.generate"], runninghub: ["llm.chat", "image.generate", "image.edit", "video.generate"],
   "video-adapter": ["video.generate"], "audio-adapter": ["audio.generate"],
   "jimeng-cli": ["image.generate", "image.edit", "video.generate"],
@@ -37,6 +38,18 @@ function operationFor(definition, intent) {
     path: definition?.id === "midjourney" ? "/v1/midjourney/generations" : "/v1/images/generations",
     mode: "task-or-result",
     parameters: definition?.id === "apimart" ? ["model", "prompt", "size", "resolution", "image_urls", "n"] : [],
+  };
+  if (adapter === "apimart-video") return {
+    method: "POST",
+    path: "/v1/videos/generations",
+    mode: "task-or-result",
+    parameters: ["model", "prompt", "size", "resolution", "duration", "generate_audio", "output_format", "omni_reference_task_type", "seed", "return_last_frame", "watermark", "tools", "image_urls", "image_with_roles", "video_urls", "audio_urls"],
+  };
+  if (adapter === "openai-videos") return {
+    method: "POST",
+    path: "/v1/videos",
+    mode: "task-or-result",
+    parameters: ["model", "prompt", "seconds", "images", "metadata.resolution", "metadata.ratio", "metadata.generate_audio", "metadata.seed", "metadata.return_last_frame", "metadata.omni_reference_task_type", "metadata.output_format", "metadata.content"],
   };
   if (adapter === "image-relay") return { method: "POST", path: "/v1/api/generate", mode: "task-or-result", parameters: [] };
   if (adapter === "comfyui") return { method: "POST", path: "已配置的本机工作流", mode: "workflow", parameters: [] };

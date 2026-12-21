@@ -151,22 +151,81 @@
       }
       listen(root.document,'compositionstart',event=>{const node=event.target.closest?.('.canvas-node');if(node)node.dataset.representationComposing='true';},{capture:true});
       listen(root.document,'compositionend',event=>{const node=event.target.closest?.('.canvas-node');if(node)delete node.dataset.representationComposing;},{capture:true});
-      listen(root.document,'pointermove',event=>{
+      this.hoverFrame=0;
+      this.pendingHoverEvent=null;
+      this.hoverPortId=null;
+      this.hoverPortTimer=0;
+      this.viewportEl=root.document.querySelector('#infiniteCanvas');
+      this.viewportRect=null;
+      const refreshViewportRect=()=>{
+        const el=this.viewportEl?.isConnected?this.viewportEl:(this.viewportEl=root.document.querySelector('#infiniteCanvas'));
+        this.viewportRect=el?el.getBoundingClientRect():null;
+      };
+      if(this.viewportEl&&root.ResizeObserver){
+        this.viewportResizeObserver=new root.ResizeObserver(()=>{this.viewportRect=null;});
+        this.viewportResizeObserver.observe(this.viewportEl);
+      }
+      listen(root,'resize',()=>{this.viewportRect=null;},{passive:true});
+      const scheduleHoverPort=(nextId,immediate=false)=>{
+        if(this.hoverPortTimer){root.clearTimeout?.(this.hoverPortTimer);this.hoverPortTimer=0;}
+        if(!nextId){
+          if(this.hoverPortId!==null){this.hoverPortId=null;this.schedule();}
+          return;
+        }
+        if(immediate){
+          if(this.hoverPortId!==nextId){this.hoverPortId=nextId;this.schedule();}
+          return;
+        }
+        if(this.hoverPortId===nextId)return;
+        const targetId=nextId;
+        this.hoverPortTimer=root.setTimeout(()=>{
+          this.hoverPortTimer=0;
+          if(this.hoveredId===targetId&&this.hoverPortId!==targetId){
+            this.hoverPortId=targetId;
+            this.schedule();
+          }
+        },100);
+      };
+      const processHoverMove=()=>{
+        this.hoverFrame=0;
+        const ev=this.pendingHoverEvent;
+        this.pendingHoverEvent=null;
+        if(!ev)return;
         const state=this.getState(),connecting=Boolean(state.tempConnection||state.pendingConnection);
-        if(event.buttons&&!connecting)return;
-        // A port owns pointer capture during a wire drag; use the real point
-        // owner for the target rather than the captured source event target.
-        const target=connecting?root.document.elementFromPoint(event.clientX,event.clientY):event.target;
+        if(ev.buttons&&!connecting)return;
+        const target=connecting?root.document.elementFromPoint(ev.clientX,ev.clientY):ev.target;
         const light=target?.closest?.('[data-canvas-light-id]');
         const full=target?.closest?.('.canvas-node');
-        const viewport=event.target.closest?.('#infiniteCanvas');
-        const rect=viewport?.getBoundingClientRect();
+        const viewport=ev.target?.closest?.('#infiniteCanvas')||this.viewportEl;
+        if(viewport&&viewport!==this.viewportEl){this.viewportEl=viewport;this.viewportRect=null;}
+        if(!this.viewportRect&&viewport)refreshViewportRect();
+        const rect=this.viewportRect;
         const delta=value=>root.toSystemDelta?.(value)??value;
-        const hit=rect&&event.clientX>=rect.left&&event.clientX<=rect.right&&event.clientY>=rect.top&&event.clientY<=rect.bottom ? (root.hitTestCanvasScene?.(delta(event.clientX-rect.left),delta(event.clientY-rect.top))||root.canvasSceneLayer?.hitTest(delta(event.clientX-rect.left),delta(event.clientY-rect.top))):null;
+        const hit=rect&&ev.clientX>=rect.left&&ev.clientX<=rect.right&&ev.clientY>=rect.top&&ev.clientY<=rect.bottom ? (root.hitTestCanvasScene?.(delta(ev.clientX-rect.left),delta(ev.clientY-rect.top))||root.canvasSceneLayer?.hitTest(delta(ev.clientX-rect.left),delta(ev.clientY-rect.top))):null;
         const activeIds=root.getCanvasInteractionIds?.()||new Set();
         const promoted=hit&&activeIds.has(String(hit.id))&&!activeIds.has(String(full?.dataset.id))?hit.id:null;
         const id=promoted||full?.dataset.id||light?.dataset.canvasLightId||hit?.id||root.FloraConnectionInteraction?.hoveredId?.()||null;
-        if(id!==this.hoveredId){this.hoveredId=id;this.schedule();}
+        if(id!==this.hoveredId){
+          this.hoveredId=id;
+          const model=id?this.store.get(String(id)):null;
+          const needsDomPorts=Boolean(model&&model.kind!=='note'&&!root.supportsCanvasMediaPortPreview?.(model));
+          if(needsDomPorts&&!connecting){
+            scheduleHoverPort(String(id),false);
+            this.schedule();
+          }else{
+            scheduleHoverPort(needsDomPorts?String(id):null,true);
+            this.schedule();
+          }
+        }
+      };
+      listen(root.document,'pointermove',event=>{
+        const state=this.getState(),connecting=Boolean(state.tempConnection||state.pendingConnection);
+        if(event.buttons&&!connecting)return;
+        this.pendingHoverEvent={clientX:event.clientX,clientY:event.clientY,buttons:event.buttons,target:event.target};
+        if(!this.hoverFrame){
+          if(typeof root.requestAnimationFrame==='function') this.hoverFrame=root.requestAnimationFrame(processHoverMove);
+          else processHoverMove();
+        }
       },{passive:true});
       listen(root.document,'scroll',event=>{
         const text=event.target?.matches?.('.canvas-node-text .canvas-text')?event.target:null;
@@ -283,8 +342,9 @@
       this.textScrolls.forEach((top,id)=>{if(top>0&&this.store.get(id)?.kind==='text')add(id,'scrolled-text-viewport');});
       // Reuse the actual renderer's ports for one pointer owner only. This
       // doesn't select the node or promote the visible scene to Full.
-      const hovered=this.store.get(String(this.hoveredId||''));
-      if(hovered && hovered.kind!=='note' && !root.supportsCanvasMediaPortPreview?.(hovered) && !this.isInteracting()) add(this.hoveredId,'hover-ports');
+      const hoverPortTargetId=this.hoverPortId&&this.hoverPortId===String(this.hoveredId||'')?this.hoverPortId:null;
+      const hovered=hoverPortTargetId?this.store.get(String(hoverPortTargetId)):null;
+      if(hovered && hovered.kind!=='note' && !root.supportsCanvasMediaPortPreview?.(hovered) && !this.isInteracting()) add(hoverPortTargetId,'hover-ports');
       this.tasks.forEach((count,id)=>{if(count)add(id,'active-task-closure');});
       this.pointerOwners.forEach(id=>add(id,'active-pointer'));
       this.getExtraProtection().forEach((list,id)=>list.forEach(reason=>add(id,reason)));
@@ -571,7 +631,8 @@
           representation:this.manager.levels.get(String(id))||'canvas-rich'});
       });
       const texturedIds=new Set([...server?.texturedNodeIds||[],...candidates]);
-      this.localScene={...server,mode:'scene',visualNodes:[...rows.values()],texturedNodeIds:[...texturedIds].slice(0,512),localRepresentation:true};
+      const texturedLimit=Math.max(1500,texturedIds.size);
+      this.localScene={...server,mode:'scene',visualNodes:[...rows.values()],texturedNodeIds:[...texturedIds].slice(0,Math.min(2000,texturedLimit)),localRepresentation:true};
       return this.localScene;
     }
     async runTask(node,operation){
@@ -595,8 +656,8 @@
         sceneCandidateQueries:this.sceneQueryCount,sceneCandidatesRead:this.sceneCandidatesRead,
         sceneSprites:root.canvasSceneLayer?.spriteCount||0,uiCacheSize:this.ui.size,taskClosures:this.tasks.size,enabled:this.enabled()};
     }
-    reset(){this.manager.reset();this.ui.clear();this.textScrolls.clear();this.intents.clear();this.pointerOwners.clear();this.activeMedia.clear();this.activityHints.clear();this.hoveredId=null;this.localScene=null;root.CanvasNodeVisuals?.clear();}
-    destroy(){this.controller.abort();this.activityObserver?.disconnect();this.longTaskObserver?.disconnect();if(this.frameRequest)root.cancelAnimationFrame(this.frameRequest);this.reset();}
+    reset(){if(this.hoverFrame){root.cancelAnimationFrame?.(this.hoverFrame);this.hoverFrame=0;}if(this.hoverPortTimer){root.clearTimeout?.(this.hoverPortTimer);this.hoverPortTimer=0;}this.pendingHoverEvent=null;this.hoverPortId=null;this.viewportRect=null;this.manager.reset();this.ui.clear();this.textScrolls.clear();this.intents.clear();this.pointerOwners.clear();this.activeMedia.clear();this.activityHints.clear();this.hoveredId=null;this.localScene=null;root.CanvasNodeVisuals?.clear();}
+    destroy(){this.controller.abort();this.activityObserver?.disconnect();this.longTaskObserver?.disconnect();this.viewportResizeObserver?.disconnect();if(this.frameRequest)root.cancelAnimationFrame(this.frameRequest);this.reset();}
   }
   root.CanvasRepresentationHost=CanvasRepresentationHost;
 })(window);

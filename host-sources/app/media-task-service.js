@@ -3,6 +3,7 @@
 const fsDefault = require("node:fs");
 
 const DEFAULT_TASK_TTL_MS = 24 * 60 * 60 * 1000;
+const API_VIDEO_TASK_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const DEFAULT_PERSIST_DELAY_MS = 400;
 
 function normalizeTaskId(value) {
@@ -41,7 +42,7 @@ function createMediaTaskService({
     if (!id) throw new Error("Media task id is required.");
     const normalized = task && typeof task === "object" ? { ...task, id } : task;
     tasks.set(id, normalized);
-    if (normalized?.type === "api-video") schedulePersist();
+    if (normalized?.type === "api-video") persistNow();
     return normalized;
   }
 
@@ -57,14 +58,37 @@ function createMediaTaskService({
     const id = normalizeTaskId(taskId);
     const task = tasks.get(id);
     if (!task) return null;
+    const prevStatus = task.status;
     const updated = {
       ...task,
       ...(patch && typeof patch === "object" ? patch : {}),
       updated_at: now(),
     };
     tasks.set(id, updated);
-    if (updated.type === "api-video") schedulePersist();
+    if (updated.type === "api-video") {
+      if (updated.status !== prevStatus || updated.status === "success" || updated.status === "failed" || updated.status === "pending") {
+        persistNow();
+      } else {
+        schedulePersist();
+      }
+    }
     return updated;
+  }
+
+  function listApiVideoTasks({ userId = "", boardId = "" } = {}) {
+    const owner = String(userId || "").trim();
+    const targetBoard = String(boardId || "").trim();
+    const out = [];
+    for (const task of tasks.values()) {
+      if (task?.type !== "api-video") continue;
+      const taskOwner = String(task.userId || task.resume?.userId || "").trim();
+      if (owner && taskOwner && taskOwner !== owner) continue;
+      const taskBoard = String(task.boardId || task.resume?.boardId || "").trim();
+      if (targetBoard && taskBoard !== targetBoard) continue;
+      out.push(task);
+    }
+    out.sort((a, b) => Number(a.created_at || 0) - Number(b.created_at || 0));
+    return out;
   }
 
   function snapshotApiVideoTasks() {
@@ -78,10 +102,16 @@ function createMediaTaskService({
         progress: task.progress,
         message: task.message || "",
         error: task.error || "",
+        terminalFailure: Boolean(task.terminalFailure),
+        boardId: String(task.boardId || task.resume?.boardId || ""),
+        nodeId: String(task.nodeId || task.resume?.nodeId || ""),
+        modelId: String(task.modelId || task.resume?.modelId || ""),
+        prompt: String(task.prompt || task.resume?.prompt || ""),
         created_at: task.created_at,
         updated_at: task.updated_at,
         videos: Array.isArray(task.videos) ? task.videos : [],
         images: Array.isArray(task.images) ? task.images : [],
+        ...(task.last_frame_url ? { last_frame_url: task.last_frame_url } : {}),
         resume: task.resume,
       };
     }
@@ -127,22 +157,29 @@ function createMediaTaskService({
       if (storedTask.type !== "api-video" || !storedTask.resume?.resumeTask?.taskId) continue;
       if (tasks.has(taskId)) continue;
       const finished = storedTask.status === "success";
+      const confirmedFailed = storedTask.status === "failed" && storedTask.terminalFailure === true;
       const task = {
         ...storedTask,
         id: taskId,
         type: "api-video",
+        boardId: String(storedTask.boardId || storedTask.resume?.boardId || ""),
+        nodeId: String(storedTask.nodeId || storedTask.resume?.nodeId || ""),
+        modelId: String(storedTask.modelId || storedTask.resume?.modelId || ""),
+        prompt: String(storedTask.prompt || storedTask.resume?.prompt || ""),
         images: Array.isArray(storedTask.images) ? storedTask.images : [],
         videos: Array.isArray(storedTask.videos) ? storedTask.videos : [],
-        status: finished ? "success" : "pending",
-        progress: finished ? 100 : Math.max(10, Number(storedTask.progress) || 10),
-        error: "",
+        status: finished ? "success" : confirmedFailed ? "failed" : "pending",
+        progress: finished ? 100 : confirmedFailed ? 0 : Math.max(10, Number(storedTask.progress) || 10),
+        error: confirmedFailed ? String(storedTask.error || "") : "",
         message: finished
           ? storedTask.message || "视频已生成。"
-          : "服务重启过，任务仍在排队或生成中；点“继续查询视频”取回结果，不会重复扣费。",
+          : confirmedFailed
+            ? storedTask.message || "视频生成失败。"
+            : "服务重启过，正在自动查询已提交的视频任务，不会重复扣费...",
         updated_at: now(),
       };
       tasks.set(taskId, task);
-      if (!finished && typeof onRestore === "function") onRestore(taskId, task);
+      if (!finished && !confirmedFailed && typeof onRestore === "function") onRestore(taskId, task);
       restored += 1;
     }
     if (restored) logger?.log?.(`Restored ${restored} API video task(s) from ${filePath}`);
@@ -173,10 +210,12 @@ function createMediaTaskService({
   }
 
   function cleanupExpired() {
-    const expiresAt = now() - Math.max(0, Number(taskTtlMs) || 0);
+    const defaultExpiresAt = now() - Math.max(0, Number(taskTtlMs) || 0);
+    const videoExpiresAt = now() - Math.max(API_VIDEO_TASK_TTL_MS, Number(taskTtlMs) || 0);
     let droppedApiVideo = false;
     for (const [taskId, task] of tasks.entries()) {
-      if ((task.updated_at || task.created_at || 0) >= expiresAt) continue;
+      const threshold = task?.type === "api-video" ? videoExpiresAt : defaultExpiresAt;
+      if ((task.updated_at || task.created_at || 0) >= threshold) continue;
       tasks.delete(taskId);
       stopWatcher(taskId);
       if (task.type === "api-video") droppedApiVideo = true;
@@ -200,6 +239,7 @@ function createMediaTaskService({
     set,
     update,
     remove,
+    listApiVideoTasks,
     snapshotApiVideoTasks,
     persistNow,
     schedulePersist,

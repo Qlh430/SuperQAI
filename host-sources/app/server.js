@@ -547,6 +547,7 @@ const SERVER_COMPOSITION_HOST = {
   registerSavedMedia,
   registerServerComponents,
   registerVideoOutput,
+  syncVideoJobResource,
   resolveResourcePreview,
   resolveResourceStats,
   sanitizeReferenceName,
@@ -716,7 +717,13 @@ async function startServer() {
     .find((component) => component.id === "media-generation-http-api");
   if (mediaGeneration?.status === "running") {
     const apiVideoTaskService = getApiVideoTaskService();
-    mediaTaskService.restoreApiVideoTasks({ onRestore: (taskId) => apiVideoTaskService.scheduleWatch(taskId) });
+    mediaTaskService.restoreApiVideoTasks({
+      onRestore: (taskId, task) => {
+        void syncVideoJobResource(task).catch(() => {});
+        // 重启后立即在 2 秒内开始补查已提交任务，不再干等 3 分钟。
+        apiVideoTaskService.scheduleWatch(taskId, 2_000);
+      },
+    });
   }
   server.listen(PORT, HOST, () => {
     console.log(`AI API console running at http://localhost:${PORT}`);
@@ -770,6 +777,7 @@ async function shutdownServer() {
   if (serverShutdownStarted) return;
   serverShutdownStarted = true;
   flushOutboundRouteState();
+  mediaTaskService.persistNow();
   jimengCliService.close();
   // Collaboration sockets are upgraded connections, so the HTTP server does not
   // count them as active requests: without dropping them first its close callback
@@ -1079,9 +1087,64 @@ async function registerSavedMedia(req, saved, mimeType, context = {}) {
   return assetLibrary.registerMedia(req.auth.user.id, saved, mimeType, { source: "generated", ...context });
 }
 
-async function registerVideoOutput(userId, url) {
+async function registerVideoOutput(userId, url, context = {}) {
   const refId = outputMediaRef(url);
-  return assetLibrary.registerMedia(userId, { url, filename: path.basename(refId) }, "video/mp4", { source: "generated" });
+  const asset = await assetLibrary.registerMedia(userId, { url, filename: path.basename(refId) }, "video/mp4", {
+    source: "generated",
+    ...context,
+  });
+  const resource = systemDb.getResourceByRef("output_media", refId);
+  if (resource && !resource.deletedAt && resource.ownerUserId === userId) {
+    const meta = resource.metadata && typeof resource.metadata === "object" ? resource.metadata : {};
+    const patch = {};
+    if (context.prompt && !meta.prompt) patch.prompt = String(context.prompt).slice(0, 500);
+    if (context.model && !meta.model) patch.model = String(context.model);
+    if (context.boardId && !meta.boardId) patch.boardId = String(context.boardId);
+    if (context.nodeId && !meta.nodeId) patch.nodeId = String(context.nodeId);
+    if (context.sourceTaskId && !meta.sourceTaskId) patch.sourceTaskId = String(context.sourceTaskId);
+    if (Object.keys(patch).length) {
+      systemDb.updateResource(resource.id, { metadata: { ...meta, ...patch } });
+    }
+  }
+  return asset;
+}
+
+async function syncVideoJobResource(task) {
+  if (!task || typeof task !== "object") return null;
+  const taskId = String(task.id || "").trim();
+  const ownerUserId = String(task.resume?.userId || task.userId || "").trim();
+  if (!taskId || !ownerUserId) return null;
+  const prompt = String(task.prompt || task.resume?.prompt || "").trim();
+  const model = String(task.modelId || task.resume?.modelId || "").trim();
+  const boardId = String(task.boardId || task.resume?.boardId || "").trim();
+  const nodeId = String(task.nodeId || task.resume?.nodeId || "").trim();
+  const videos = Array.isArray(task.videos) ? task.videos.filter(Boolean) : [];
+  const status = String(task.status || "running");
+  const metadata = {
+    boardId,
+    nodeId,
+    model,
+    prompt: prompt.slice(0, 500),
+    status,
+    progress: Number(task.progress) || 0,
+    message: String(task.message || ""),
+    error: String(task.error || ""),
+    terminalFailure: Boolean(task.terminalFailure),
+    resultVideos: videos,
+    ...(task.last_frame_url ? { lastFrameUrl: task.last_frame_url } : {}),
+  };
+  const resource = await ensureReferencedResource(ownerUserId, {
+    type: "job",
+    title: (prompt || `视频生成任务 ${model || taskId.slice(0, 8)}`).slice(0, 240),
+    refType: "video_job",
+    refId: taskId,
+    metadata,
+  }, { currentUserOwnsNew: true });
+  if (resource && !resource.deletedAt && resource.ownerUserId === ownerUserId) {
+    const prevMeta = resource.metadata && typeof resource.metadata === "object" ? resource.metadata : {};
+    return systemDb.updateResource(resource.id, { metadata: { ...prevMeta, ...metadata } }) || resource;
+  }
+  return resource;
 }
 
 // Gallery removal releases references only. The caller cannot prove ownership

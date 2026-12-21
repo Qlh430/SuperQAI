@@ -170,6 +170,21 @@ export default function App() {
     return () => { window.removeEventListener("hashchange", onHash); window.removeEventListener("message", onMessage); window.removeEventListener("neon:open-add-assets", onAddAssets) }
   }, [refresh])
   useEffect(() => { document.title = `${labels[page]}，BenDo`; if (ready && content.current) content.current.scrollTop = scrollPositions.current[page] || 0 }, [page, ready])
+  useEffect(() => {
+    if (!ready) return
+    if (page === "history" || page === "home") void refresh()
+  }, [page, ready, refresh])
+  useEffect(() => {
+    if (!ready || page !== "history") return
+    const hasActiveJob = resources.some(entry =>
+      (entry.resource.refType === "video_job" || entry.resource.refType === "image_job")
+      && !entry.resource.deletedAt
+      && ["pending", "queued", "submitting", "running", "syncing", "task_pending"].includes(String(entry.resource.metadata?.status || ""))
+    )
+    if (!hasActiveJob) return
+    const timer = window.setTimeout(() => { void refresh() }, 6000)
+    return () => window.clearTimeout(timer)
+  }, [page, ready, resources, refresh])
   useEffect(() => { sessionStorage.setItem("neon-nav-collapsed", String(collapsed)) }, [collapsed])
   const go = (next: Page) => {
     if (content.current) scrollPositions.current[page] = content.current.scrollTop

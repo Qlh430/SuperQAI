@@ -28,6 +28,16 @@ function isApimartHost(host) {
     || normalized.endsWith(".apib.ai");
 }
 
+function isOpenAiVideosHost(host) {
+  const normalized = String(host || "").toLowerCase();
+  return normalized === "seedance.nz"
+    || normalized.endsWith(".seedance.nz")
+    || normalized === "zzai.app"
+    || normalized.endsWith(".zzai.app")
+    || normalized === "openzhenzhen.com"
+    || normalized.endsWith(".openzhenzhen.com");
+}
+
 // Dreamina publishes an image model as "jimeng-5.0Pro" while the CLI itself only
 // accepts the bare version. A provider row saved before the prefix existed still
 // holds the bare name, and both names describe the same client model, so the
@@ -76,7 +86,12 @@ function inferModelConfiguration(model = {}, provider = {}) {
       else if (["image-relay", "comfyui", "runninghub"].includes(siteProtocol)) protocol = siteProtocol;
       else if (apimartTransport) protocol = "openai-images";
       else protocol = "openai";
-    } else if (type === "video") protocol = ["comfyui", "runninghub"].includes(siteProtocol) ? siteProtocol : "video-adapter";
+    } else if (type === "video") {
+      if (["comfyui", "runninghub"].includes(siteProtocol)) protocol = siteProtocol;
+      else if (apimartTransport) protocol = "apimart-video";
+      else if (isOpenAiVideosHost(host) || /-(?:t2v|i2v|multi)$/i.test(id)) protocol = "openai-videos";
+      else protocol = "openai-videos";
+    }
     else if (type === "audio") protocol = /^tts-1(?:-hd)?$|^gpt-4o-mini-tts(?:-\d{4}-\d{2}-\d{2})?$/.test(id.toLowerCase()) && ["openai", "openai-compatible", "apimart"].includes(siteProtocol) ? "audio-speech" : "audio-adapter";
     else if (["anthropic", "gemini", "openai-responses"].includes(siteProtocol)) protocol = siteProtocol;
     else if (host === "api.anthropic.com") protocol = "anthropic";
@@ -117,9 +132,9 @@ function normalizeProviderBaseUrl(value) {
   if (!["http:", "https:"].includes(url.protocol)) throw new Error("Base URL 只允许 HTTP 或 HTTPS。");
   if (url.username || url.password || url.search || url.hash) throw new Error("Base URL 请只填写接口地址，不要包含账号、查询参数或片段；密钥请填写到 API Key。");
   url.pathname = url.pathname.replace(/\/+$/, "")
-    .replace(/\/v1\/(?:chat\/completions|responses|messages|models|images\/(?:generations|edits)|midjourney\/generations(?:\/(?:edits|blend))?|tasks(?:\/[^/]+)?)$/i, "/v1")
+    .replace(/\/v1\/(?:chat\/completions|responses|messages|models|images\/(?:generations|edits)|videos(?:\/generations|\/[^/]+)?|midjourney\/generations(?:\/(?:edits|blend))?|tasks(?:\/[^/]+)?)$/i, "/v1")
     .replace(/\/v1beta\/models(?:\/[^/]+:(?:generateContent|streamGenerateContent))?$/i, "/v1beta");
   return url.toString().replace(/\/+$/, "");
 }
 
-module.exports = { inferModelConfiguration, isApimartHost, normalizeProviderBaseUrl, canonicalJimengImageModelId };
+module.exports = { inferModelConfiguration, isApimartHost, isOpenAiVideosHost, normalizeProviderBaseUrl, canonicalJimengImageModelId };

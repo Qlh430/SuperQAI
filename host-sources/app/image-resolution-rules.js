@@ -126,6 +126,194 @@
     return [...JIMENG_VIDEO_RATIOS];
   }
 
+  const SEEDANCE_VIDEO_RATIOS = ["adaptive", "16:9", "9:16", "1:1", "4:3", "3:4", "21:9"];
+  const SEEDANCE_SUFFIX_RE = /^((?:doubao-)?seedance[-_]?2\.(?:0|5|6)(?:-global)?-(?:standard|fast|mini|pro|flash|discount))-(t2v|i2v|multi)$/i;
+
+  function detectVideoProtocolRuntime(model = {}) {
+    const raw = String(
+      model?.modelProtocolRuntime
+      || model?.modelProtocol
+      || model?.protocol
+      || model?.providerProtocol
+      || "",
+    ).trim().toLowerCase();
+    if (raw === "cli:jimeng" || String(model?.platform || "").trim().toLowerCase() === "jimeng") return "cli:jimeng";
+    if (raw === "apimart-video" || raw === "apimart") return "apimart-video";
+    if (raw === "openai-videos") return "openai-videos";
+    let host = "";
+    try {
+      const url = String(model?.providerHost || model?.baseUrl || "").trim();
+      host = /^https?:\/\//i.test(url) ? new URL(url).hostname.toLowerCase() : url.toLowerCase();
+    } catch {}
+    if (host === "apimart.ai" || host.endsWith(".apimart.ai") || host === "apib.ai" || host.endsWith(".apib.ai")) {
+      return "apimart-video";
+    }
+    if (host === "seedance.nz" || host.endsWith(".seedance.nz") || host === "zzai.app" || host.endsWith(".zzai.app")
+      || host === "openzhenzhen.com" || host.endsWith(".openzhenzhen.com")
+      || SEEDANCE_SUFFIX_RE.test(String(model?.modelId || model?.id || "").trim())) {
+      return "openai-videos";
+    }
+    return raw || "openai-videos";
+  }
+
+  function detectSeedanceTier(modelId) {
+    const id = String(modelId || "").trim().toLowerCase();
+    if (/seedance[-_]?2[._-]?5/.test(id)) {
+      return /flash/.test(id) ? "seedance-2.5-flash" : "seedance-2.5";
+    }
+    if (/seedance[-_]?2[._-]?0/.test(id)) {
+      if (/mini/.test(id)) return "seedance-2.0-mini";
+      if (/fast/.test(id)) return "seedance-2.0-fast";
+      return "seedance-2.0";
+    }
+    return "";
+  }
+
+  function resolveSeedanceOpenAiVideoModel(modelId, { images = [], videos = [], audios = [], taskType = "auto", autoRoute = true } = {}) {
+    const rawId = String(modelId || "").trim();
+    const match = rawId.match(SEEDANCE_SUFFIX_RE);
+    const imgCount = Array.isArray(images) ? images.length : Number(images) || 0;
+    const vidCount = Array.isArray(videos) ? videos.length : Number(videos) || 0;
+    const audCount = Array.isArray(audios) ? audios.length : Number(audios) || 0;
+    const normalizedTask = String(taskType || "auto").trim().toLowerCase();
+    if (!match) {
+      const explicitMulti = /-multi$/i.test(rawId);
+      const mode = (explicitMulti && (imgCount > 0 || vidCount > 0 || audCount > 0))
+        || vidCount > 0 || audCount > 0 || imgCount > 2 || (normalizedTask && normalizedTask !== "auto")
+        ? "multi"
+        : imgCount > 0 ? "i2v" : "t2v";
+      return { modelId: rawId, mode, routed: false, explicitSuffix: explicitMulti ? "multi" : "" };
+    }
+    const prefix = match[1];
+    const explicitSuffix = match[2].toLowerCase();
+    const desiredMode = vidCount > 0 || audCount > 0 || imgCount > 2 || (normalizedTask && normalizedTask !== "auto")
+      ? "multi"
+      : imgCount > 0 ? "i2v" : "t2v";
+    if (autoRoute !== false) {
+      return {
+        modelId: `${prefix}-${desiredMode}`,
+        mode: desiredMode,
+        routed: desiredMode !== explicitSuffix,
+        explicitSuffix,
+      };
+    }
+    return {
+      modelId: rawId,
+      mode: explicitSuffix,
+      routed: false,
+      explicitSuffix,
+    };
+  }
+
+  function videoProfileFor(model = {}, options = {}) {
+    const source = typeof model === "string" ? { id: model, modelId: model } : (model || {});
+    const modelId = String(source.modelId || source.id || source.model || "").trim();
+    const runtimeProtocol = detectVideoProtocolRuntime({ ...source, ...(options || {}) });
+    if (runtimeProtocol === "cli:jimeng") {
+      const hasRef = Boolean(options.hasReference);
+      const ladder = videoDurationRangeFor(modelId, { platform: "jimeng", hasReference: hasRef }) || { min: 4, max: 15 };
+      return {
+        family: "jimeng",
+        runtimeProtocol: "cli:jimeng",
+        platform: "jimeng",
+        resolutions: videoResolutionsFor(modelId, { platform: "jimeng" }),
+        defaultResolution: videoResolutionsFor(modelId, { platform: "jimeng" })[0] || "720p",
+        ratios: videoRatiosFor(modelId, { platform: "jimeng", hasReference: hasRef }),
+        defaultRatio: "16:9",
+        duration: { min: ladder.min, max: ladder.max, default: ladder.min, supportsAuto: false },
+        references: { maxImages: 1, maxVideos: 0, maxAudios: 0, supportsFirstLastFrame: false, supportsAudioOnly: false },
+        controls: {
+          generateAudio: false,
+          taskTypes: [],
+          outputFormats: [],
+          seed: false,
+          returnLastFrame: false,
+          watermark: false,
+          webSearch: false,
+          supportsAutoSuffixRouting: false,
+          localMediaUpload: "local-cli",
+        },
+      };
+    }
+    const seedanceTier = detectSeedanceTier(modelId);
+    const isApimart = runtimeProtocol === "apimart-video";
+    const isOpenAiVideos = runtimeProtocol === "openai-videos";
+    const hasSuffix = SEEDANCE_SUFFIX_RE.test(modelId);
+    if (seedanceTier) {
+      const is25 = seedanceTier.startsWith("seedance-2.5");
+      const is25Flash = seedanceTier === "seedance-2.5-flash";
+      const is20Standard = seedanceTier === "seedance-2.0";
+      const isDiscount = /discount/i.test(modelId);
+      let resolutions;
+      if (is25Flash) {
+        resolutions = ["480p", "720p"];
+      } else if (isDiscount) {
+        resolutions = ["480p", "720p", "1080p", "2k", "4k"];
+      } else if (is25) {
+        resolutions = isOpenAiVideos
+          ? ["480p", "720p", "1080p", "2k", "4k", "native1080p"]
+          : ["480p", "720p", "1080p", "4k"];
+      } else if (isOpenAiVideos) {
+        resolutions = is20Standard
+          ? ["480p", "720p", "1080p", "2k", "4k", "native1080p", "native4k"]
+          : ["480p", "720p", "1080p", "2k", "4k"];
+      } else {
+        resolutions = is20Standard ? ["480p", "720p", "1080p", "4k"] : ["480p", "720p"];
+      }
+      const references = is25Flash
+        ? { maxImages: 10, maxVideos: 5, maxAudios: 5, supportsFirstLastFrame: true, supportsAudioOnly: true }
+        : is25
+          ? { maxImages: 30, maxVideos: 10, maxAudios: 10, supportsFirstLastFrame: true, supportsAudioOnly: true }
+          : { maxImages: 9, maxVideos: 3, maxAudios: 3, supportsFirstLastFrame: true, supportsAudioOnly: false };
+      return {
+        family: is25Flash ? "seedance-2.5-flash" : is25 ? "seedance-2.5" : "seedance-2.0",
+        tier: seedanceTier,
+        runtimeProtocol,
+        platform: isApimart ? "apimart" : "seedance",
+        resolutions,
+        defaultResolution: "720p",
+        ratios: [...SEEDANCE_VIDEO_RATIOS],
+        defaultRatio: "16:9",
+        duration: { min: 4, max: is25 ? 30 : 15, default: 5, supportsAuto: true },
+        references,
+        controls: {
+          generateAudio: true,
+          taskTypes: is25 ? ["auto", "reference", "edit", "extend"] : [],
+          outputFormats: is25 ? ["mp4", "mov"] : [],
+          seed: true,
+          returnLastFrame: true,
+          watermark: isApimart,
+          webSearch: isApimart,
+          supportsAutoSuffixRouting: isOpenAiVideos && hasSuffix,
+          lockAdaptiveRatioForI2v: Boolean(is25Flash || isDiscount),
+          localMediaUpload: "auto",
+        },
+      };
+    }
+    return {
+      family: "generic-video",
+      runtimeProtocol,
+      platform: isApimart ? "apimart" : "api",
+      resolutions: Array.isArray(source.resolutions) && source.resolutions.length ? [...source.resolutions] : ["480p", "720p", "1080p"],
+      defaultResolution: "720p",
+      ratios: Array.isArray(source.ratios) && source.ratios.length ? [...source.ratios] : ["adaptive", "16:9", "9:16", "1:1", "4:3", "3:4"],
+      defaultRatio: "16:9",
+      duration: { min: 4, max: 15, default: 5, supportsAuto: false },
+      references: { maxImages: 2, maxVideos: 0, maxAudios: 0, supportsFirstLastFrame: true, supportsAudioOnly: false },
+      controls: {
+        generateAudio: false,
+        taskTypes: [],
+        outputFormats: [],
+        seed: true,
+        returnLastFrame: false,
+        watermark: false,
+        webSearch: false,
+        supportsAutoSuffixRouting: false,
+        localMediaUpload: isOpenAiVideos ? "auto" : "image-only",
+      },
+    };
+  }
+
   function getJimengCompatibility(input, choice, configured) {
     const family = normalizeJimengFamily(input.family || input.modelId || "");
     const levels = jimengLevelsFor(family);
@@ -518,6 +706,7 @@
 
   return {
     JIMENG_VIDEO_RATIOS,
+    SEEDANCE_VIDEO_RATIOS,
     getCompatibility,
     getResolutionChoices,
     normalizeFamily,
@@ -528,6 +717,9 @@
     videoResolutionsFor,
     videoDurationRangeFor,
     videoRatiosFor,
+    videoProfileFor,
+    resolveSeedanceOpenAiVideoModel,
+    detectVideoProtocolRuntime,
     isJimengVideoModel,
     jimengOmitsRatio,
   };

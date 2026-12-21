@@ -5,6 +5,7 @@ const { joinProtocolUrl } = require("./provider-protocol-registry");
 const { providerHasHost, imageResolution, serializedImages, normalizeImageResultData } = require("./media-image-contract");
 const { isQuotaRejection } = require("./provider-response-errors");
 const MidjourneyParameterRules = require("./midjourney-parameter-rules");
+const ImageResolutionRules = require("./image-resolution-rules");
 
 function mappedImageProtocolKey(mapping) {
   return mapping ? `apimart:${crypto.createHash("sha256").update(JSON.stringify(mapping)).digest("hex").slice(0, 20)}` : "apimart";
@@ -13,7 +14,7 @@ function mappedImageProtocolKey(mapping) {
 function providerBaseUrl(provider) {
   return String(provider?.baseUrl || "").trim()
     .replace(/\/+$/, "")
-    .replace(/\/v1\/(?:images\/(?:generations|edits)|midjourney\/generations(?:\/(?:edits|blend))?|tasks(?:\/.*)?|api\/(?:generate|result))$/i, "");
+    .replace(/\/v1\/(?:images\/(?:generations|edits)|videos(?:\/generations|\/[^/]+)?|midjourney\/generations(?:\/(?:edits|blend))?|tasks(?:\/.*)?|api\/(?:generate|result))$/i, "");
 }
 
 function providerApiKey(provider) {
@@ -226,7 +227,18 @@ async function responseJson(response) {
   }
   const serviceCode = Number(data?.code || data?.statusCode || 0);
   if (!response.ok || (serviceCode && !(serviceCode >= 200 && serviceCode < 300)) || data?.success === false) {
-    const message = String(data?.error?.message || data?.error || data?.message || `${response.status} ${response.statusText}`);
+    const detailText = typeof data?.detail === "string"
+      ? data.detail
+      : (Array.isArray(data?.detail) ? data.detail.map(item => item?.msg || item?.message || JSON.stringify(item)).join("; ") : "");
+    const message = String(
+      data?.error?.message
+      || data?.error?.detail
+      || (typeof data?.error === "string" ? data.error : "")
+      || detailText
+      || data?.message
+      || data?.msg
+      || `${response.status} ${response.statusText}`,
+    );
     throw Object.assign(new Error(message), {
       code: errorCodeForStatus(response.ok ? serviceCode || 400 : response.status),
       status: response.ok ? serviceCode || 400 : response.status,
@@ -316,7 +328,7 @@ function isComplete(state) {
 }
 
 function isFailed(state) {
-  return ["failed", "fail", "error", "cancelled", "canceled"].includes(state);
+  return ["failed", "fail", "failure", "error", "rejected", "expired", "aborted", "cancelled", "canceled"].includes(state);
 }
 
 function abortError(signal) {
@@ -369,6 +381,488 @@ function defaultWait(delayMs, signal) {
     const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(); }, delayMs);
     signal?.addEventListener("abort", onAbort, { once: true });
   });
+}
+
+function isPublicRemoteMediaUrl(url) {
+  const value = String(url || "").trim();
+  if (/^asset:\/\//i.test(value)) return true;
+  if (!/^https?:\/\//i.test(value)) return false;
+  try {
+    const host = new URL(value).hostname.toLowerCase();
+    return host !== "localhost" && host !== "127.0.0.1" && host !== "::1" && host !== "0.0.0.0";
+  } catch {
+    return false;
+  }
+}
+
+function normalizePromptReferenceTags(prompt, targetStyle = "zh") {
+  const text = String(prompt || "");
+  if (!text) return "";
+  if (targetStyle === "en") {
+    return text
+      .replace(/@图(?:片)?\s*(\d+)/g, "@Image $1")
+      .replace(/@视频\s*(\d+)/g, "@Video $1")
+      .replace(/@音频\s*(\d+)/g, "@Audio $1");
+  }
+  return text
+    .replace(/@Image\s*(\d+)/gi, "@图片$1")
+    .replace(/@图(?!片)\s*(\d+)/g, "@图片$1")
+    .replace(/@Video\s*(\d+)/gi, "@视频$1")
+    .replace(/@Audio\s*(\d+)/gi, "@音频$1");
+}
+
+function collectVideoUrls(value, output = []) {
+  if (!value) return output;
+  if (typeof value === "string") {
+    if (/^https?:\/\//i.test(value) || value.startsWith("data:video/")) output.push(value);
+    return output;
+  }
+  if (Array.isArray(value)) {
+    value.forEach((item) => collectVideoUrls(item, output));
+    return output;
+  }
+  if (typeof value !== "object") return output;
+  if (Array.isArray(value.videos)) {
+    for (const item of value.videos) {
+      if (typeof item === "string") collectVideoUrls(item, output);
+      else if (item && typeof item === "object") {
+        collectVideoUrls(item.url, output);
+        collectVideoUrls(item.video_url, output);
+        collectVideoUrls(item.videoUrl, output);
+      }
+    }
+  }
+  for (const key of ["video_url", "videoUrl", "fileUrl", "fileURL", "outputUrl", "url"]) {
+    if (value[key] && key !== "last_frame_url") collectVideoUrls(value[key], output);
+  }
+  for (const key of ["data", "result", "results", "output", "outputs", "metadata", "content"]) {
+    if (value[key]) collectVideoUrls(value[key], output);
+  }
+  return [...new Set(output.filter(Boolean))];
+}
+
+function extractLastFrameUrl(value) {
+  if (!value || typeof value !== "object") return "";
+  const candidates = [
+    value?.data?.result?.videos?.[0]?.last_frame_url,
+    value?.result?.videos?.[0]?.last_frame_url,
+    value?.metadata?.last_frame_url,
+    value?.data?.content?.last_frame_url,
+    value?.data?.last_frame_url,
+    value?.last_frame_url,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && /^https?:\/\//i.test(candidate.trim())) return candidate.trim();
+  }
+  return "";
+}
+
+function extractTaskProgress(value) {
+  const rawPercent = value?.data?.progress ?? value?.progress;
+  const percent = Number.isFinite(Number(rawPercent)) ? Math.max(0, Math.min(100, Math.round(Number(rawPercent)))) : null;
+  const status = taskState(value);
+  return {
+    ...(percent === null ? {} : { percent }),
+    ...(status ? { status } : {}),
+  };
+}
+
+function extractTaskErrorMessage(value, fallback = "视频生成任务失败。") {
+  const candidates = [
+    value?.data?.error?.message,
+    value?.data?.error?.detail,
+    typeof value?.data?.error === "string" ? value.data.error : "",
+    value?.data?.fail_reason,
+    value?.data?.error_message,
+    value?.data?.error_msg,
+    value?.data?.reason,
+    value?.data?.message,
+    value?.error?.message,
+    value?.error?.detail,
+    typeof value?.error === "string" ? value.error : "",
+    value?.metadata?.error?.message,
+    typeof value?.metadata?.error === "string" ? value.metadata.error : "",
+    value?.metadata?.fail_reason,
+    value?.metadata?.reason,
+    value?.metadata?.message,
+    value?.fail_reason,
+    value?.error_message,
+    value?.error_msg,
+    value?.reason,
+    value?.detail,
+    value?.message,
+  ];
+  for (const item of candidates) {
+    const text = String(item || "").trim();
+    if (text && text !== "[object Object]") return text;
+  }
+  return fallback;
+}
+
+async function itemToBlob(item, defaultName, defaultMime) {
+  if (item?.blob instanceof Blob) {
+    return {
+      blob: item.blob,
+      filename: String(item.filename || item.name || defaultName),
+    };
+  }
+  const dataUrl = String(item?.dataUrl || (typeof item === "string" && item.startsWith("data:") ? item : "") || (typeof item?.url === "string" && item.url.startsWith("data:") ? item.url : "")).trim();
+  if (dataUrl.startsWith("data:")) {
+    const match = dataUrl.match(/^data:([^;,]+)?;base64,(.*)$/s);
+    if (!match) throw Object.assign(new Error("无效的本地媒体数据格式。"), { code: "UPSTREAM_PROTOCOL", retryable: false });
+    const mime = match[1] || defaultMime;
+    const buffer = Buffer.from(match[2], "base64");
+    return {
+      blob: new Blob([buffer], { type: mime }),
+      filename: String(item?.filename || item?.name || defaultName),
+    };
+  }
+  return null;
+}
+
+async function itemToImageDataUrl(item) {
+  if (typeof item === "string") return item.trim();
+  if (isPublicRemoteMediaUrl(item?.url)) return String(item.url).trim();
+  if (typeof item?.dataUrl === "string" && item.dataUrl.startsWith("data:")) return item.dataUrl;
+  if (typeof item?.url === "string" && item.url.startsWith("data:")) return item.url;
+  if (item?.blob instanceof Blob) {
+    const bytes = Buffer.from(await item.blob.arrayBuffer());
+    return `data:${item.blob.type || "image/png"};base64,${bytes.toString("base64")}`;
+  }
+  return "";
+}
+
+function sanitizeUploadFilename(filename, mimeType, kind) {
+  const mime = String(mimeType || "").toLowerCase().split(";")[0].trim();
+  const mimeExt = {
+    "image/jpeg": "jpg",
+    "image/jpg": "jpg",
+    "image/png": "png",
+    "image/webp": "webp",
+    "image/gif": "gif",
+    "video/mp4": "mp4",
+    "video/quicktime": "mov",
+    "video/webm": "webm",
+    "audio/mpeg": "mp3",
+    "audio/mp3": "mp3",
+    "audio/wav": "wav",
+    "audio/x-wav": "wav",
+    "audio/flac": "flac",
+    "audio/ogg": "ogg",
+    "audio/aac": "aac",
+  }[mime];
+  const rawExt = String(filename || "").match(/\.([a-z0-9]{2,5})$/i)?.[1]?.toLowerCase() || "";
+  const ext = mimeExt || rawExt || (kind === "video" ? "mp4" : kind === "audio" ? "mp3" : "png");
+  const base = kind === "video" ? "reference_video" : kind === "audio" ? "reference_audio" : "reference_image";
+  return `${base}.${ext}`;
+}
+
+let cachedSharpModule;
+function loadSharpModule() {
+  if (cachedSharpModule !== undefined) return cachedSharpModule;
+  try {
+    cachedSharpModule = require("sharp");
+  } catch {
+    cachedSharpModule = null;
+  }
+  return cachedSharpModule;
+}
+
+async function optimizeImageBlobForVideoUpload(file, { aggressive = false, sharpImpl } = {}) {
+  if (!file?.blob) return file;
+  const mime = String(file.blob.type || "").toLowerCase().split(";")[0].trim();
+  if (!mime.startsWith("image/")) return file;
+  const sharp = sharpImpl || loadSharpModule();
+  if (typeof sharp !== "function") return file;
+  const bytes = Number(file.blob.size || 0);
+  const needsProactiveOptimize = bytes > 3 * 1024 * 1024 || (mime === "image/png" && bytes > 1.5 * 1024 * 1024);
+  if (!aggressive && !needsProactiveOptimize) return file;
+  try {
+    const inputBuffer = Buffer.from(await file.blob.arrayBuffer());
+    const meta = await sharp(inputBuffer).metadata();
+    const maxDim = Math.max(Number(meta?.width || 0), Number(meta?.height || 0));
+    if (aggressive) {
+      let pipeline = sharp(inputBuffer)
+        .rotate()
+        .flatten({ background: "#000000" });
+      if (maxDim > 1920) {
+        pipeline = pipeline.resize({ width: 1920, height: 1920, fit: "inside", withoutEnlargement: true });
+      }
+      const out = await pipeline.toColorspace("srgb").jpeg({ quality: 85, mozjpeg: false, progressive: false }).toBuffer();
+      return {
+        ...file,
+        blob: new Blob([out], { type: "image/jpeg" }),
+        filename: "reference_image.jpg",
+        optimized: "aggressive-jpeg",
+      };
+    }
+    if (!meta?.hasAlpha) {
+      let pipeline = sharp(inputBuffer).rotate().toColorspace("srgb");
+      if (maxDim > 3840) {
+        pipeline = pipeline.resize({ width: 2560, height: 2560, fit: "inside", withoutEnlargement: true });
+      }
+      let out = await pipeline.jpeg({ quality: 90, mozjpeg: true, progressive: false }).toBuffer();
+      if (out.length > 3.5 * 1024 * 1024) {
+        out = await sharp(inputBuffer)
+          .rotate()
+          .resize({ width: 2048, height: 2048, fit: "inside", withoutEnlargement: true })
+          .toColorspace("srgb")
+          .jpeg({ quality: 86, mozjpeg: false, progressive: false })
+          .toBuffer();
+      }
+      if (out.length < bytes || mime === "image/png") {
+        return {
+          ...file,
+          blob: new Blob([out], { type: "image/jpeg" }),
+          filename: "reference_image.jpg",
+          optimized: "jpeg",
+        };
+      }
+      return file;
+    }
+    let alphaPipeline = sharp(inputBuffer).rotate();
+    if (maxDim > 2560) {
+      alphaPipeline = alphaPipeline.resize({ width: 2048, height: 2048, fit: "inside", withoutEnlargement: true });
+    }
+    const webpOut = await alphaPipeline.webp({ quality: 90 }).toBuffer();
+    if (webpOut.length < bytes && webpOut.length <= 3.5 * 1024 * 1024) {
+      return {
+        ...file,
+        blob: new Blob([webpOut], { type: "image/webp" }),
+        filename: "reference_image.webp",
+        optimized: "webp",
+      };
+    }
+    return file;
+  } catch {
+    return file;
+  }
+}
+
+function isUploadFileRejectionError(error) {
+  const status = Number(error?.status || 0);
+  const msg = String(error?.message || "");
+  if (![400, 413, 415, 422, 502].includes(status)) return false;
+  return /reject|file|size|format|unsupported|large|invalid.*image/i.test(msg);
+}
+
+function formatUploadFailureMessage(kind, error) {
+  const label = kind === "video" ? "视频" : kind === "audio" ? "音频" : "图片";
+  const raw = String(error?.message || error || "未知错误");
+  if (/upload provider rejected the file/i.test(raw)) {
+    return `上传参考${label}失败：中转站文件上传服务拒绝了该文件（${raw}），可能是中转站临时图床异常或限制了文件格式，请稍后重试或切换中转站。`;
+  }
+  return `上传参考${label}失败：${raw}`;
+}
+
+async function uploadMediaToOpenAiFiles(fetch, baseUrl, provider, item, kind, options = {}, cache = new Map()) {
+  const directUrl = typeof item === "string" ? item.trim() : String(item?.url || "").trim();
+  if (isPublicRemoteMediaUrl(directUrl)) return directUrl;
+  const cacheKey = String(item?.sourceUrl || item?.url || item?.filename || "");
+  if (cacheKey && cache.has(cacheKey)) return cache.get(cacheKey);
+  const defaultMeta = kind === "video"
+    ? { name: "reference.mp4", mime: "video/mp4" }
+    : kind === "audio"
+      ? { name: "reference.mp3", mime: "audio/mpeg" }
+      : { name: "reference.png", mime: "image/png" };
+  let file = await itemToBlob(item, defaultMeta.name, defaultMeta.mime);
+  if (!file) {
+    throw Object.assign(new Error(`参考${kind === "video" ? "视频" : kind === "audio" ? "音频" : "图片"}地址不可用，请重新选择素材。`), { code: "UPSTREAM_PROTOCOL", retryable: false });
+  }
+  if (file.blob.size > 50 * 1024 * 1024) {
+    throw Object.assign(new Error(`参考素材 ${file.filename} 超过 50MB 上传上限，请先压缩后再提交。`), { code: "UPSTREAM_PROTOCOL", retryable: false });
+  }
+  if (kind === "image") {
+    file = await optimizeImageBlobForVideoUpload(file, { sharpImpl: options.sharpImpl });
+  }
+  let usedAggressiveOptimize = false;
+  const apiKey = providerApiKey(provider);
+  const uploadUrl = joinProtocolUrl(baseUrl, "/v1/files/upload");
+  const configuredMode = provider?.networkMode || provider?.metadata?.networkMode || provider?.metadata?.legacyNetworkMode || "auto";
+  const routeModes = configuredMode === "auto" ? ["auto", "direct", "proxy"] : [configuredMode, configuredMode, configuredMode];
+  let data;
+  let lastError = null;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (attempt > 0) await defaultWait(700 * attempt, options.signal);
+    const safeFilename = sanitizeUploadFilename(file.filename, file.blob.type, kind);
+    const form = new FormData();
+    form.append("file", file.blob, safeFilename);
+    const routeMode = routeModes[attempt] || configuredMode;
+    try {
+      const response = await fetch(uploadUrl, {
+        method: "POST",
+        headers: apiKey ? { authorization: `Bearer ${apiKey}` } : {},
+        body: form,
+        signal: options.signal,
+        outbound: {
+          mode: routeMode,
+          requestClass: "idempotent",
+          purpose: "media-reference-upload",
+          providerId: String(provider?.id || ""),
+        },
+      });
+      data = await responseJson(response);
+      lastError = null;
+      break;
+    } catch (error) {
+      if (!(error?.code === "outbound_proxy_unavailable" && lastError)) {
+        lastError = error;
+      }
+      const status = Number(error?.status || 0);
+      console.warn(`[video-upload] attempt=${attempt + 1} route=${routeMode} file=${safeFilename} bytes=${file.blob.size} opt=${file.optimized || "orig"} status=${status} err=${String(error?.message || error).slice(0, 180)}`);
+      if (kind === "image" && !usedAggressiveOptimize && isUploadFileRejectionError(error)) {
+        const transcoded = await optimizeImageBlobForVideoUpload(file, { aggressive: true, sharpImpl: options.sharpImpl });
+        usedAggressiveOptimize = true;
+        if (transcoded && transcoded.blob !== file.blob) {
+          file = transcoded;
+        }
+      }
+      const canRetry = !options.signal?.aborted
+        && error?.name !== "AbortError"
+        && (status === 502 || status === 503 || status === 504 || status === 408 || error?.retryable === true || error?.code === "outbound_proxy_unavailable" || (kind === "image" && isUploadFileRejectionError(error)));
+      if (!canRetry || attempt >= 2) break;
+    }
+  }
+  if (lastError) {
+    throw Object.assign(new Error(formatUploadFailureMessage(kind, lastError)), {
+      code: lastError.code || "UPSTREAM_UNAVAILABLE",
+      status: lastError.status || 502,
+      retryable: Boolean(lastError.retryable),
+    });
+  }
+  const uploadedUrl = String(data?.url || data?.data?.url || "").trim();
+  if (!uploadedUrl) {
+    throw Object.assign(new Error("中转站文件直传接口未返回可用的公网 URL。"), { code: "UPSTREAM_PROTOCOL", retryable: false });
+  }
+  if (cacheKey) cache.set(cacheKey, uploadedUrl);
+  return uploadedUrl;
+}
+
+async function uploadMediaToApimart(fetch, baseUrl, provider, item, kind, options = {}, cache = new Map()) {
+  const directUrl = typeof item === "string" ? item.trim() : String(item?.url || "").trim();
+  if (isPublicRemoteMediaUrl(directUrl)) return directUrl;
+  const cacheKey = String(item?.sourceUrl || item?.url || item?.filename || "");
+  if (cacheKey && cache.has(cacheKey)) return cache.get(cacheKey);
+  const metaByKind = {
+    image: { endpoint: "/v1/uploads/images?retention_days=3", name: "reference.png", mime: "image/png", maxBytes: 30 * 1024 * 1024, label: "图片", limitText: "30MB" },
+    video: { endpoint: "/v1/uploads/videos?retention_days=3", name: "reference.mp4", mime: "video/mp4", maxBytes: 50 * 1024 * 1024, label: "视频", limitText: "50MB" },
+    audio: { endpoint: "/v1/uploads/audios?retention_days=3", name: "reference.mp3", mime: "audio/mpeg", maxBytes: 15 * 1024 * 1024, label: "音频", limitText: "15MB" },
+  };
+  const cfg = metaByKind[kind] || metaByKind.image;
+  let file = await itemToBlob(item, cfg.name, cfg.mime);
+  if (!file) {
+    throw Object.assign(new Error(`参考${cfg.label}地址不可用，请重新选择素材。`), { code: "UPSTREAM_PROTOCOL", retryable: false });
+  }
+  if (file.blob.size > cfg.maxBytes) {
+    throw Object.assign(new Error(`参考${cfg.label} ${file.filename} 超过 APIMart 单文件 ${cfg.limitText} 上传上限，请先压缩后再提交。`), { code: "UPSTREAM_PROTOCOL", retryable: false });
+  }
+  if (kind === "image") {
+    file = await optimizeImageBlobForVideoUpload(file, { sharpImpl: options.sharpImpl });
+  }
+  let usedAggressiveOptimize = false;
+  const apiKey = providerApiKey(provider);
+  const uploadUrl = joinProtocolUrl(baseUrl, cfg.endpoint);
+  const configuredMode = provider?.networkMode || provider?.metadata?.networkMode || provider?.metadata?.legacyNetworkMode || "auto";
+  const routeModes = configuredMode === "auto" ? ["auto", "direct", "proxy"] : [configuredMode, configuredMode, configuredMode];
+  let data;
+  let lastError = null;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (attempt > 0) await defaultWait(700 * attempt, options.signal);
+    const safeFilename = sanitizeUploadFilename(file.filename, file.blob.type, kind);
+    const form = new FormData();
+    form.append("file", file.blob, safeFilename);
+    const routeMode = routeModes[attempt] || configuredMode;
+    try {
+      const response = await fetch(uploadUrl, {
+        method: "POST",
+        headers: apiKey ? { authorization: `Bearer ${apiKey}` } : {},
+        body: form,
+        signal: options.signal,
+        outbound: {
+          mode: routeMode,
+          requestClass: "idempotent",
+          purpose: "apimart-media-upload",
+          providerId: String(provider?.id || ""),
+        },
+      });
+      data = await responseJson(response);
+      lastError = null;
+      break;
+    } catch (error) {
+      if (!(error?.code === "outbound_proxy_unavailable" && lastError)) {
+        lastError = error;
+      }
+      const status = Number(error?.status || 0);
+      console.warn(`[apimart-upload] attempt=${attempt + 1} route=${routeMode} file=${safeFilename} bytes=${file.blob.size} opt=${file.optimized || "orig"} status=${status} err=${String(error?.message || error).slice(0, 180)}`);
+      if (kind === "image" && !usedAggressiveOptimize && isUploadFileRejectionError(error)) {
+        const transcoded = await optimizeImageBlobForVideoUpload(file, { aggressive: true, sharpImpl: options.sharpImpl });
+        usedAggressiveOptimize = true;
+        if (transcoded && transcoded.blob !== file.blob) {
+          file = transcoded;
+        }
+      }
+      const canRetry = !options.signal?.aborted
+        && error?.name !== "AbortError"
+        && (status === 502 || status === 503 || status === 504 || status === 408 || error?.retryable === true || error?.code === "outbound_proxy_unavailable" || (kind === "image" && isUploadFileRejectionError(error)));
+      if (!canRetry || attempt >= 2) break;
+    }
+  }
+  if (lastError) {
+    throw Object.assign(new Error(formatUploadFailureMessage(kind, lastError)), {
+      code: lastError.code || "UPSTREAM_UNAVAILABLE",
+      status: lastError.status || 502,
+      retryable: Boolean(lastError.retryable),
+    });
+  }
+  const uploadedUrl = String(data?.url || data?.data?.url || "").trim();
+  if (!isPublicRemoteMediaUrl(uploadedUrl)) {
+    throw Object.assign(new Error(`APIMart ${cfg.label}上传接口未返回可用的公网 URL。`), { code: "UPSTREAM_PROTOCOL", retryable: false });
+  }
+  if (cacheKey) cache.set(cacheKey, uploadedUrl);
+  return uploadedUrl;
+}
+
+function normalizeSeedanceDuration(raw, profile) {
+  if (raw === undefined || raw === null || String(raw).trim() === "") return undefined;
+  const num = Number(raw);
+  if (num === -1) {
+    if (!profile?.duration?.supportsAuto) {
+      throw Object.assign(new Error("当前视频模型不支持自动时长（-1），请指定具体秒数。"), { code: "UPSTREAM_PROTOCOL", retryable: false });
+    }
+    return -1;
+  }
+  const min = Number(profile?.duration?.min || 4);
+  const max = Number(profile?.duration?.max || 15);
+  if (!Number.isInteger(num) || num < min || num > max) {
+    throw Object.assign(new Error(`当前模型仅支持 ${min}–${max} 秒的整数时长${profile?.duration?.supportsAuto ? "或自动时长（-1）" : ""}。`), { code: "UPSTREAM_PROTOCOL", retryable: false });
+  }
+  return num;
+}
+
+function normalizeApimartVideoResolution(raw, profile) {
+  const value = String(raw || "").trim().toLowerCase();
+  if (!value) return undefined;
+  const mapped = value === "native1080p" ? "1080p" : value === "native4k" ? "4k" : value;
+  const allowed = profile?.resolutions?.length ? profile.resolutions.map(v => String(v).toLowerCase()) : ["480p", "720p", "1080p", "4k"];
+  if (!allowed.includes(mapped)) {
+    throw Object.assign(new Error(`当前模型仅支持分辨率 ${allowed.join(" / ")}，不支持 ${raw}。`), { code: "UPSTREAM_PROTOCOL", retryable: false });
+  }
+  return mapped;
+}
+
+function normalizeSeedanceRatio(raw, allowed) {
+  const value = String(raw || "").trim().toLowerCase();
+  if (!value) return undefined;
+  const mapped = value === "auto" ? "adaptive" : value;
+  const list = Array.isArray(allowed) && allowed.length ? allowed.map(v => String(v).toLowerCase()) : ImageResolutionRules.SEEDANCE_VIDEO_RATIOS;
+  return list.includes(mapped) ? mapped : undefined;
+}
+
+function extractVideoInputs(input = {}) {
+  const images = Array.isArray(input.inputImages) ? input.inputImages : Array.isArray(input.images) ? input.images : [];
+  const videos = Array.isArray(input.inputVideos) ? input.inputVideos : Array.isArray(input.videos) ? input.videos : [];
+  const audios = Array.isArray(input.inputAudios) ? input.inputAudios : Array.isArray(input.audios) ? input.audios : [];
+  return { images, videos, audios };
 }
 
 function createMediaProtocolAdapters({ wait = defaultWait, maxPolls = 150, executeComfyVideo, jimengCliService } = {}) {
@@ -698,12 +1192,369 @@ function createMediaProtocolAdapters({ wait = defaultWait, maxPolls = 150, execu
     },
   };
 
+  const apimartVideo = {
+    async fetchModels({ provider, options, fetch }) {
+      const result = await getJson(fetch, joinProtocolUrl(providerBaseUrl(provider), "/v1/models"), provider, { ...options, purpose: "model-discovery" });
+      if (!Array.isArray(result?.data)) {
+        throw Object.assign(new Error("APIMart 模型目录格式无效。"), { code: "UPSTREAM_PROTOCOL", retryable: false });
+      }
+      return result.data.map(item => String(item.id || "")).filter(Boolean);
+    },
+    async execute({ provider, model, intent, input = {}, params = {}, options = {}, fetch }) {
+      if (intent !== "video.generate") throw new Error(`APIMart 视频协议不支持 ${intent}。`);
+      const baseUrl = providerBaseUrl(provider);
+      const upstreamModel = upstreamModelId(model);
+      const profile = ImageResolutionRules.videoProfileFor(
+        { id: modelId(model), modelId: upstreamModel, modelProtocol: "apimart-video", providerHost: baseUrl },
+      );
+
+      if (options.resumeTask) {
+        const resume = options.resumeTask;
+        const sameModel = resume.modelId === modelId(model)
+          || (Array.isArray(model.metadata?.legacyModelIds) && model.metadata.legacyModelIds.includes(resume.modelId));
+        if (resume.protocol !== "apimart-video" || resume.providerId !== provider.id || !sameModel
+          || resume.baseUrl !== baseUrl || !resume.taskId) {
+          throw Object.assign(new Error("原视频任务的 API 配置已变更，请恢复原配置后继续查询。"), { retryable: false });
+        }
+        const statusData = await getJson(
+          fetch,
+          joinProtocolUrl(baseUrl, `/v1/tasks/${encodeURIComponent(resume.taskId)}`),
+          provider,
+          options,
+        );
+        const state = taskState(statusData);
+        const progress = extractTaskProgress(statusData);
+        if (isFailed(state)) {
+          throw Object.assign(new Error(extractTaskErrorMessage(statusData, "APIMart 视频生成失败。")), {
+            code: "UPSTREAM_TASK_FAILED", retryable: false, terminalFailure: true,
+          });
+        }
+        const urls = collectVideoUrls(statusData);
+        if (isComplete(state) || (!state && urls.length)) {
+          const lastFrameUrl = extractLastFrameUrl(statusData);
+          if (!urls.length) {
+            throw Object.assign(new Error("视频任务已完成，但上游未返回视频地址。"), { code: "UPSTREAM_PROTOCOL", retryable: false });
+          }
+          return {
+            data: urls.map(url => ({ url, ...(lastFrameUrl ? { last_frame_url: lastFrameUrl } : {}) })),
+            task_id: resume.taskId,
+            ...(lastFrameUrl ? { lastFrameUrl } : {}),
+            progress: { percent: 100, status: "completed" },
+          };
+        }
+        return { data: [], task_id: resume.taskId, progress };
+      }
+
+      const { images, videos, audios } = extractVideoInputs(input);
+      if (images.length > profile.references.maxImages) {
+        throw Object.assign(new Error(`当前模型最多支持 ${profile.references.maxImages} 张参考图，当前已传入 ${images.length} 张。`), { code: "UPSTREAM_PROTOCOL", retryable: false });
+      }
+      if (videos.length > profile.references.maxVideos) {
+        throw Object.assign(new Error(`当前模型最多支持 ${profile.references.maxVideos} 个参考视频，当前已传入 ${videos.length} 个。`), { code: "UPSTREAM_PROTOCOL", retryable: false });
+      }
+      if (audios.length > profile.references.maxAudios) {
+        throw Object.assign(new Error(`当前模型最多支持 ${profile.references.maxAudios} 段参考音频，当前已传入 ${audios.length} 段。`), { code: "UPSTREAM_PROTOCOL", retryable: false });
+      }
+
+      const uploadCache = new Map();
+      const videoUrls = [];
+      for (const item of videos) {
+        videoUrls.push(await uploadMediaToApimart(fetch, baseUrl, provider, item, "video", options, uploadCache));
+      }
+      const audioUrls = [];
+      for (const item of audios) {
+        audioUrls.push(await uploadMediaToApimart(fetch, baseUrl, provider, item, "audio", options, uploadCache));
+      }
+      if (audioUrls.length && !images.length && !videoUrls.length && !profile.references.supportsAudioOnly) {
+        throw Object.assign(new Error("Seedance 2.0 不支持纯音频参考，请至少搭配 1 张图片或 1 段视频（或切换至 Seedance 2.5）。"), { code: "UPSTREAM_PROTOCOL", retryable: false });
+      }
+
+      const preparedImages = [];
+      for (const item of images) {
+        const url = await uploadMediaToApimart(fetch, baseUrl, provider, item, "image", options, uploadCache);
+        if (!url) continue;
+        const role = typeof item === "object" ? String(item.role || "").trim().toLowerCase() : "";
+        preparedImages.push({ url, role });
+      }
+
+      const taskType = String(params.omni_reference_task_type || "auto").trim().toLowerCase();
+      if ((taskType === "edit" || taskType === "extend") && !videoUrls.length) {
+        throw Object.assign(new Error(`「${taskType === "edit" ? "视频编辑" : "视频延长"}」模式至少需要 1 个参考视频。`), { code: "UPSTREAM_PROTOCOL", retryable: false });
+      }
+
+      const isT2vMode = String(params.reference_mode || "").toLowerCase() === "t2v";
+      const wantsFirstLast = !isT2vMode && !videoUrls.length && !audioUrls.length && preparedImages.length > 0 && preparedImages.length <= 2
+        && (String(params.reference_mode || "").toLowerCase() === "first_last"
+          || preparedImages.some(item => item.role === "first_frame" || item.role === "last_frame"));
+
+      let size = normalizeSeedanceRatio(params.size || params.aspect_ratio || params.aspectRatio, profile.ratios);
+      let duration = normalizeSeedanceDuration(params.duration, profile);
+      const resolution = normalizeApimartVideoResolution(params.resolution, profile);
+
+      if (wantsFirstLast || taskType === "edit" || taskType === "extend") {
+        size = "adaptive";
+      }
+      if (taskType === "edit") {
+        duration = -1;
+      }
+
+      const body = {
+        model: upstreamModel,
+        prompt: normalizePromptReferenceTags(input.prompt, "zh"),
+        ...(size ? { size } : {}),
+        ...(resolution ? { resolution } : {}),
+        ...(duration !== undefined ? { duration } : {}),
+        ...(typeof params.generate_audio === "boolean" ? { generate_audio: params.generate_audio } : {}),
+        ...(params.seed !== undefined && params.seed !== "" && Number.isInteger(Number(params.seed)) ? { seed: Number(params.seed) } : {}),
+        ...(typeof params.return_last_frame === "boolean" ? { return_last_frame: params.return_last_frame } : {}),
+        ...(typeof params.watermark === "boolean" ? { watermark: params.watermark } : {}),
+      };
+      if (profile.controls.outputFormats.includes(String(params.output_format || "").toLowerCase())) {
+        body.output_format = String(params.output_format).toLowerCase();
+      }
+      if (profile.controls.taskTypes.includes(taskType) && taskType !== "auto") {
+        body.omni_reference_task_type = taskType;
+      }
+      if (params.web_search === true && profile.controls.webSearch) {
+        body.tools = [{ type: "web_search" }];
+      }
+      if (!isT2vMode) {
+        if (wantsFirstLast) {
+          body.image_with_roles = preparedImages.map((item, idx) => ({
+            url: item.url,
+            role: item.role || (idx === 0 ? "first_frame" : idx === 1 ? "last_frame" : "reference_image"),
+          }));
+        } else if (preparedImages.length) {
+          body.image_urls = preparedImages.map(item => item.url);
+        }
+        if (videoUrls.length) body.video_urls = videoUrls;
+        if (audioUrls.length) body.audio_urls = audioUrls;
+      }
+
+      const submitted = await submittedTask(
+        provider,
+        model,
+        "apimart-video",
+        options,
+        () => postJson(fetch, joinProtocolUrl(baseUrl, "/v1/videos/generations"), provider, body, options),
+        taskIdFrom,
+        intent,
+      );
+      const taskId = taskIdFrom(submitted);
+      const direct = collectVideoUrls(submitted);
+      if (direct.length) return { data: direct.map(url => ({ url })), ...(taskId ? { task_id: taskId } : {}) };
+      if (!taskId) throw Object.assign(new Error("APIMart 视频接口未返回任务编号。"), { code: "UPSTREAM_PROTOCOL", retryable: false });
+      return { data: [], task_id: taskId, progress: extractTaskProgress(submitted) };
+    },
+  };
+
+  const openAiVideos = {
+    async fetchModels({ provider, options, fetch }) {
+      const result = await getJson(fetch, joinProtocolUrl(providerBaseUrl(provider), "/v1/models"), provider, { ...options, purpose: "model-discovery" });
+      if (!Array.isArray(result?.data)) {
+        throw Object.assign(new Error("视频服务模型目录格式无效。"), { code: "UPSTREAM_PROTOCOL", retryable: false });
+      }
+      return result.data.map(item => String(item.id || "")).filter(Boolean);
+    },
+    async execute({ provider, model, intent, input = {}, params = {}, options = {}, fetch }) {
+      if (intent !== "video.generate") throw new Error(`OpenAI Videos 协议不支持 ${intent}。`);
+      const baseUrl = providerBaseUrl(provider);
+      const upstreamModel = upstreamModelId(model);
+      const profile = ImageResolutionRules.videoProfileFor(
+        { id: modelId(model), modelId: upstreamModel, modelProtocol: "openai-videos", providerHost: baseUrl },
+      );
+
+      if (options.resumeTask) {
+        const resume = options.resumeTask;
+        const sameModel = resume.modelId === modelId(model)
+          || (Array.isArray(model.metadata?.legacyModelIds) && model.metadata.legacyModelIds.includes(resume.modelId));
+        if (resume.protocol !== "openai-videos" || resume.providerId !== provider.id || !sameModel
+          || resume.baseUrl !== baseUrl || !resume.taskId) {
+          throw Object.assign(new Error("原视频任务的 API 配置已变更，请恢复原配置后继续查询。"), { retryable: false });
+        }
+        const statusData = await getJson(
+          fetch,
+          joinProtocolUrl(baseUrl, `/v1/videos/${encodeURIComponent(resume.taskId)}`),
+          provider,
+          options,
+        );
+        const state = taskState(statusData);
+        const progress = extractTaskProgress(statusData);
+        if (isFailed(state)) {
+          throw Object.assign(new Error(extractTaskErrorMessage(statusData, "视频生成失败。")), {
+            code: "UPSTREAM_TASK_FAILED", retryable: false, terminalFailure: true,
+          });
+        }
+        const urls = collectVideoUrls(statusData);
+        if (isComplete(state) || (!state && urls.length)) {
+          const lastFrameUrl = extractLastFrameUrl(statusData);
+          const finalUrls = urls.length
+            ? urls
+            : [joinProtocolUrl(baseUrl, `/v1/videos/${encodeURIComponent(resume.taskId)}/content`)];
+          const apiKey = providerApiKey(provider);
+          return {
+            data: finalUrls.map(url => ({
+              url,
+              ...(urls.length ? {} : apiKey ? { headers: { authorization: `Bearer ${apiKey}` } } : {}),
+              ...(lastFrameUrl ? { last_frame_url: lastFrameUrl } : {}),
+            })),
+            task_id: resume.taskId,
+            ...(lastFrameUrl ? { lastFrameUrl } : {}),
+            progress: { percent: 100, status: "completed" },
+          };
+        }
+        return { data: [], task_id: resume.taskId, progress };
+      }
+
+      const { images, videos, audios } = extractVideoInputs(input);
+      if (images.length > profile.references.maxImages) {
+        throw Object.assign(new Error(`当前模型最多支持 ${profile.references.maxImages} 张参考图，当前已传入 ${images.length} 张。`), { code: "UPSTREAM_PROTOCOL", retryable: false });
+      }
+      if (videos.length > profile.references.maxVideos) {
+        throw Object.assign(new Error(`当前模型最多支持 ${profile.references.maxVideos} 个参考视频，当前已传入 ${videos.length} 个。`), { code: "UPSTREAM_PROTOCOL", retryable: false });
+      }
+      if (audios.length > profile.references.maxAudios) {
+        throw Object.assign(new Error(`当前模型最多支持 ${profile.references.maxAudios} 段参考音频，当前已传入 ${audios.length} 段。`), { code: "UPSTREAM_PROTOCOL", retryable: false });
+      }
+
+      const taskType = String(params.omni_reference_task_type || "auto").trim().toLowerCase();
+      if ((taskType === "edit" || taskType === "extend") && !videos.length) {
+        throw Object.assign(new Error(`「${taskType === "edit" ? "视频编辑" : "视频延长"}」模式至少需要 1 个参考视频。`), { code: "UPSTREAM_PROTOCOL", retryable: false });
+      }
+      const isT2vMode = String(params.reference_mode || "").toLowerCase() === "t2v";
+      const isFirstLastMode = String(params.reference_mode || "").toLowerCase() === "first_last";
+      const forceMulti = String(params.reference_mode || "").toLowerCase() === "reference" && images.length > 0;
+      const autoRoute = params.auto_route_suffix !== false;
+      const resolved = ImageResolutionRules.resolveSeedanceOpenAiVideoModel(upstreamModel, {
+        images: isT2vMode ? [] : (forceMulti && images.length <= 2 ? [...images, ...images, ...images] : images),
+        videos: isT2vMode ? [] : videos,
+        audios: isT2vMode ? [] : audios,
+        taskType: isT2vMode ? "auto" : taskType,
+        autoRoute,
+      });
+
+      if (!autoRoute && resolved.explicitSuffix) {
+        const totalRefs = isT2vMode ? 0 : (images.length + videos.length + audios.length);
+        if (resolved.explicitSuffix === "t2v" && totalRefs > 0) {
+          throw Object.assign(new Error(`所选模型 ${upstreamModel} 为文生视频（-t2v），不支持参考素材；请切换为文生视频模式、选择 -i2v / -multi 模型，或开启「自动匹配任务后缀」。`), { code: "UPSTREAM_PROTOCOL", retryable: false });
+        }
+        if (resolved.explicitSuffix === "i2v" && (isT2vMode || !images.length || images.length > 2 || videos.length > 0 || audios.length > 0)) {
+          throw Object.assign(new Error(`所选模型 ${upstreamModel} 为图生视频/首尾帧（-i2v），仅支持 1–2 张首尾帧图片；文生或多模态请切换对应模型或开启「自动匹配任务后缀」。`), { code: "UPSTREAM_PROTOCOL", retryable: false });
+        }
+        if (resolved.explicitSuffix === "multi" && (isT2vMode || isFirstLastMode || totalRefs === 0)) {
+          throw Object.assign(new Error(`所选模型 ${upstreamModel} 为多模态参考模型（-multi），不支持文生或首尾帧；请开启「自动匹配任务后缀」以自动切换 -t2v / -i2v，或改选全能参考模式。`), { code: "UPSTREAM_PROTOCOL", retryable: false });
+        }
+      }
+
+      const uploadCache = new Map();
+      const imageUrls = [];
+      for (const item of images) {
+        imageUrls.push(await uploadMediaToOpenAiFiles(fetch, baseUrl, provider, item, "image", options, uploadCache));
+      }
+      const videoUrls = [];
+      for (const item of videos) {
+        videoUrls.push(await uploadMediaToOpenAiFiles(fetch, baseUrl, provider, item, "video", options, uploadCache));
+      }
+      const audioUrls = [];
+      for (const item of audios) {
+        audioUrls.push(await uploadMediaToOpenAiFiles(fetch, baseUrl, provider, item, "audio", options, uploadCache));
+      }
+
+      let ratio = normalizeSeedanceRatio(params.size || params.aspect_ratio || params.aspectRatio, profile.ratios);
+      let duration = normalizeSeedanceDuration(params.duration, profile);
+      if (taskType === "edit" || taskType === "extend"
+        || (resolved.mode === "i2v" && (profile.family === "seedance-2.5-flash" || profile.controls?.lockAdaptiveRatioForI2v || /discount/i.test(resolved.modelId)))) {
+        ratio = "adaptive";
+      }
+      if (taskType === "edit") {
+        duration = -1;
+      }
+
+      const metadata = {};
+      if (params.resolution) {
+        const resVal = String(params.resolution).trim().toLowerCase();
+        if (profile.resolutions?.length && !profile.resolutions.map(v => v.toLowerCase()).includes(resVal)) {
+          throw Object.assign(new Error(`当前模型仅支持分辨率 ${profile.resolutions.join(" / ")}，不支持 ${params.resolution}。`), { code: "UPSTREAM_PROTOCOL", retryable: false });
+        }
+        metadata.resolution = resVal;
+      }
+      if (ratio) metadata.ratio = ratio;
+      if (typeof params.generate_audio === "boolean") metadata.generate_audio = params.generate_audio;
+      if (params.seed !== undefined && params.seed !== "" && Number.isInteger(Number(params.seed))) metadata.seed = Number(params.seed);
+      if (params.return_last_frame === true) metadata.return_last_frame = true;
+      if (resolved.mode === "multi" && profile.controls.taskTypes.includes(taskType) && taskType !== "auto") {
+        metadata.omni_reference_task_type = taskType;
+      }
+      if (profile.controls.outputFormats.includes(String(params.output_format || "").toLowerCase())) {
+        const fmt = String(params.output_format).toLowerCase();
+        if (fmt === "mov" && metadata.resolution !== "4k") {
+          metadata.output_format = fmt;
+        }
+      }
+      if (!isT2vMode && resolved.mode === "multi" && (imageUrls.length || videoUrls.length || audioUrls.length)) {
+        metadata.content = [
+          ...imageUrls.map(url => ({ type: "image_url", image_url: { url } })),
+          ...videoUrls.map(url => ({ type: "video_url", video_url: { url } })),
+          ...audioUrls.map(url => ({ type: "audio_url", audio_url: { url } })),
+        ];
+      }
+
+      const promptText = normalizePromptReferenceTags(input.prompt, "en");
+      const body = {
+        model: resolved.modelId,
+        ...(promptText ? { prompt: promptText } : {}),
+        ...(duration !== undefined ? { seconds: String(duration) } : {}),
+        ...(!isT2vMode && resolved.mode === "i2v" && imageUrls.length ? { images: imageUrls.slice(0, 2) } : {}),
+        ...(Object.keys(metadata).length ? { metadata } : {}),
+      };
+
+      const submitted = await submittedTask(
+        provider,
+        model,
+        "openai-videos",
+        options,
+        async () => {
+          try {
+            return await postJson(fetch, joinProtocolUrl(baseUrl, "/v1/videos"), provider, body, options);
+          } catch (error) {
+            const msg = String(error?.message || error || "请求失败");
+            if (!msg.includes(resolved.modelId)) {
+              error.message = `提交模型 ${resolved.modelId} 失败：${msg}`;
+            }
+            throw error;
+          }
+        },
+        taskIdFrom,
+        intent,
+      );
+      const taskId = taskIdFrom(submitted);
+      const direct = collectVideoUrls(submitted);
+      if (direct.length) return { data: direct.map(url => ({ url })), ...(taskId ? { task_id: taskId } : {}) };
+      if (!taskId) throw Object.assign(new Error("视频接口未返回任务编号。"), { code: "UPSTREAM_PROTOCOL", retryable: false });
+      return { data: [], task_id: taskId, progress: extractTaskProgress(submitted) };
+    },
+  };
+
+  const smartVideoAdapter = {
+    async execute(request) {
+      const runtime = ImageResolutionRules.detectVideoProtocolRuntime({
+        id: modelId(request.model),
+        modelId: upstreamModelId(request.model),
+        providerHost: providerBaseUrl(request.provider),
+      });
+      if (runtime === "apimart-video") return apimartVideo.execute(request);
+      return openAiVideos.execute(request);
+    },
+  };
+
   return Object.freeze({
     apimart,
+    "apimart-video": apimartVideo,
+    "openai-videos": openAiVideos,
     "image-relay": imageRelay,
     comfyui,
     runninghub: generic,
-    "video-adapter": generic,
+    "video-adapter": smartVideoAdapter,
     "audio-adapter": audio,
     "jimeng-cli": jimengCli,
   });

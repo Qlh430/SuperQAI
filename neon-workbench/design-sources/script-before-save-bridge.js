@@ -395,6 +395,7 @@ let videoModelCandidates = [];
 let videoModelResolutions = {};
 let videoModelRatios = {};
 let videoModelDurations = {};
+let videoModelParameters = {};
 let canvasImageModelCandidates = [];
 let imageModelCatalog = [];
 let canvasAudioModelCatalog = [];
@@ -582,6 +583,7 @@ const canvasDetailImageDisposers = new WeakMap();
 const canvasImageImportJobs = new Map();
 const canvasImportedImageLinks = new Map();
 const canvasApiVideoWatchers = new Map();
+const canvasApiVideoAutoResumed = new Set();
 const canvasImageToolJobs = new Map();
 const canvasOverviewMap = new Map();
 const canvasMinimapState = {
@@ -1227,23 +1229,57 @@ function scheduleCanvasSceneTextureRender() {
   }, Math.max(16, 96 - elapsed));
 }
 
+const CANVAS_SCENE_TEXTURE_BASE_LIMIT = 1500;
+const CANVAS_SCENE_ORIGINAL_DEMOTE_GRACE_MS = 2500;
+const canvasSceneVisibleTextureKeys = new Set();
+let canvasSceneFrameContext = null;
+
+function touchCanvasSceneTexture(key, entry) {
+  if (!key || !entry) return;
+  canvasSceneTextureCache.delete(key);
+  canvasSceneTextureCache.set(key, entry);
+}
+
+function evictCanvasSceneTextures(protectedKey = "") {
+  const limit = Math.max(CANVAS_SCENE_TEXTURE_BASE_LIMIT, canvasSceneVisibleTextureKeys.size + 128);
+  if (canvasSceneTextureCache.size <= limit) return;
+  for (const staleKey of [...canvasSceneTextureCache.keys()]) {
+    if (canvasSceneTextureCache.size <= limit) break;
+    if (staleKey === protectedKey || canvasSceneVisibleTextureKeys.has(staleKey)) continue;
+    const entry = canvasSceneTextureCache.get(staleKey);
+    canvasMediaScheduler.cancelKey(entry?.originalTaskKey);
+    canvasMediaScheduler.cancelKey(entry?.fallbackTaskKey);
+    canvasSceneTextureCache.delete(staleKey);
+  }
+}
+
 function resolveCanvasSceneTexture(source, node, { cachedOnly = false } = {}) {
   const key = String(source || "");
   if (!key) return null;
+  if (canvasSceneFrameContext) canvasSceneVisibleTextureKeys.add(key);
   const existing = canvasSceneTextureCache.get(key);
+  if (existing) touchCanvasSceneTexture(key, existing);
   if (existing?.state === "ready") {
-    const viewport = document.querySelector("#infiniteCanvas");
-    const scale = canvasState.scale;
-    const left = canvasState.x + Number(node?.x || 0) * scale;
-    const top = canvasState.y + Number(node?.y || 0) * scale;
+    const frame = canvasSceneFrameContext;
+    const viewport = frame ? null : document.querySelector("#infiniteCanvas");
+    const vw = frame ? frame.viewportWidth : Number(viewport?.clientWidth || 0);
+    const vh = frame ? frame.viewportHeight : Number(viewport?.clientHeight || 0);
+    const scale = frame ? frame.scale : canvasState.scale;
+    const tx = frame ? frame.x : canvasState.x;
+    const ty = frame ? frame.y : canvasState.y;
+    const left = tx + Number(node?.x || 0) * scale;
+    const top = ty + Number(node?.y || 0) * scale;
     const width = Number(node?.width || 0) * scale;
     const height = Number(node?.height || 0) * scale;
-    const visible = Boolean(viewport && left < viewport.clientWidth && top < viewport.clientHeight && left + width > 0 && top + height > 0);
+    const visible = Boolean(vw > 0 && vh > 0 && left < vw && top < vh && left + width > 0 && top + height > 0);
     const fit = Math.min(width / existing.width, height / existing.height);
-    const displayUnit = viewport ? viewport.getBoundingClientRect().width / Math.max(1, viewport.clientWidth) : 1;
+    const displayUnit = frame
+      ? frame.displayUnit
+      : (viewport ? viewport.getBoundingClientRect().width / Math.max(1, viewport.clientWidth) : 1);
+    const dpr = frame ? frame.dpr : (window.devicePixelRatio || 1);
     const quality = window.ImageLoadingRules.chooseCanvasImageQuality({
       visible, scale, detailReady: canvasDetailReady, currentQuality: existing.quality,
-      displayedMaxSide: Math.max(existing.width, existing.height) * fit * displayUnit * (window.devicePixelRatio || 1),
+      displayedMaxSide: Math.max(existing.width, existing.height) * fit * displayUnit * dpr,
     });
     const pixels = existing.width * existing.height;
     const priorityBudget = typeof canvasSceneOriginalPriorityKeys !== "undefined" ? canvasSceneOriginalPriorityKeys : null;
@@ -1254,6 +1290,7 @@ function resolveCanvasSceneTexture(source, node, { cachedOnly = false } = {}) {
     if (quality === "original" && withinBudget) {
       if (!canvasSceneOriginalDemand.has(key)) canvasSceneOriginalPixels += pixels;
       canvasSceneOriginalDemand.add(key);
+      existing.lastOriginalNeededAt = Date.now();
       if (existing.quality !== "original" && !canvasMediaScheduler.isPending(existing.originalTaskKey)
         && Date.now() >= Number(existing.retryAfter || 0)) {
         existing.originalTaskKey = canvasMediaScheduler.enqueue({
@@ -1279,6 +1316,7 @@ function resolveCanvasSceneTexture(source, node, { cachedOnly = false } = {}) {
                 if (canvasSceneTextureCache.get(key) === existing && canvasSceneOriginalDemand.has(key)) {
                   existing.image = image;
                   existing.quality = "original";
+                  existing.lastOriginalNeededAt = Date.now();
                   (typeof scheduleCanvasSceneTextureRender === "function" ? scheduleCanvasSceneTextureRender : scheduleCanvasSceneRender)();
                 }
                 finish();
@@ -1293,6 +1331,8 @@ function resolveCanvasSceneTexture(source, node, { cachedOnly = false } = {}) {
           },
         });
       }
+    } else if (visible && existing.quality === "original") {
+      existing.lastOriginalNeededAt = Date.now();
     }
     return existing.image;
   }
@@ -1301,7 +1341,7 @@ function resolveCanvasSceneTexture(source, node, { cachedOnly = false } = {}) {
     return resolveCanvasSceneTexture(key, node);
   }
   if (existing || cachedOnly) return null;
-  const entry = { state: "loading", image: null, thumbnail: null, quality: "thumbnail" };
+  const entry = { state: "loading", image: null, thumbnail: null, quality: "thumbnail", hasSeparateThumbnail: true, lastOriginalNeededAt: 0 };
   canvasSceneTextureCache.set(key, entry);
   const fallbackToOriginal = () => {
     if (entry.fallbackTaskKey || Date.now() < Number(entry.retryAfter || 0)) return;
@@ -1330,7 +1370,9 @@ function resolveCanvasSceneTexture(source, node, { cachedOnly = false } = {}) {
                 entry.state = "ready";
                 entry.image = image;
                 entry.thumbnail = image;
+                entry.hasSeparateThumbnail = false;
                 entry.quality = "original";
+                entry.lastOriginalNeededAt = Date.now();
                 entry.width = image.naturalWidth;
                 entry.height = image.naturalHeight;
                 canvasImageDimensions.set(key, { width: entry.width, height: entry.height });
@@ -1368,6 +1410,7 @@ function resolveCanvasSceneTexture(source, node, { cachedOnly = false } = {}) {
       entry.state = "ready";
       entry.image = image;
       entry.thumbnail = image;
+      entry.hasSeparateThumbnail = true;
       entry.width = Number(item.width) || image.naturalWidth;
       entry.height = Number(item.height) || image.naturalHeight;
       canvasImageDimensions.set(key, { width: entry.width, height: entry.height });
@@ -1376,14 +1419,7 @@ function resolveCanvasSceneTexture(source, node, { cachedOnly = false } = {}) {
     image.onerror = fallbackToOriginal;
     image.src = thumbnailUrl;
   }).catch(fallbackToOriginal);
-  if (canvasSceneTextureCache.size > 512) {
-    const staleKey = canvasSceneTextureCache.keys().next().value;
-    if (staleKey && staleKey !== key) {
-      canvasMediaScheduler.cancelKey(canvasSceneTextureCache.get(staleKey)?.originalTaskKey);
-      canvasMediaScheduler.cancelKey(canvasSceneTextureCache.get(staleKey)?.fallbackTaskKey);
-      canvasSceneTextureCache.delete(staleKey);
-    }
-  }
+  evictCanvasSceneTextures(key);
   return null;
 }
 
@@ -1453,11 +1489,12 @@ function renderCanvasSceneLayer() {
   const page = getCanvasRepresentationScenePage(true);
   canvasSceneOriginalDemand.clear();
   canvasSceneOriginalPixels = 0;
+  canvasSceneVisibleTextureKeys.clear();
   if (!viewport || !layer || !page || page.mode !== "scene") {
     for (const entry of canvasSceneTextureCache.values()) {
       canvasMediaScheduler.cancelKey(entry.originalTaskKey);
       canvasMediaScheduler.cancelKey(entry.fallbackTaskKey);
-      if (entry.quality === "original") {
+      if (entry.quality === "original" && entry.hasSeparateThumbnail !== false && entry.thumbnail && entry.image !== entry.thumbnail) {
         entry.image = entry.thumbnail;
         entry.quality = "thumbnail";
       }
@@ -1471,7 +1508,9 @@ function renderCanvasSceneLayer() {
   const width = viewport.clientWidth;
   const height = viewport.clientHeight;
   const displayUnit = viewport.getBoundingClientRect().width / Math.max(1, width);
-  layer.devicePixelRatio = Math.max(1, (window.devicePixelRatio || 1) * displayUnit);
+  const dpr = window.devicePixelRatio || 1;
+  const scale = Math.max(0.000001, Number(canvasState.scale) || 1);
+  layer.devicePixelRatio = Math.max(1, dpr * displayUnit);
   const padding = Math.min(
     640,
     Math.max(320, Math.round(Math.max(width, height) * 0.4)),
@@ -1502,20 +1541,30 @@ function renderCanvasSceneLayer() {
   }
   const interaction = activeRows.length ? ensureCanvasInteractionLayer() : canvasInteractionLayer;
   canvasSceneOriginalPriorityKeys = selectCanvasSceneOriginalPriorityKeys(visualNodes, viewport, displayUnit);
+  const texturedCap = Math.min(2000, Math.max(CANVAS_SCENE_TEXTURE_BASE_LIMIT, visualNodes.length));
   const renderOptions = {
     visualNodes: baseRows,
     visualConnections: getCanvasSceneConnectionSegments(page),
-    texturedNodeIds: (page.texturedNodeIds || []).slice(0, 512),
+    texturedNodeIds: (page.texturedNodeIds || []).slice(0, texturedCap),
     selectedIds: canvasState.selectedIds,
     transform: {
       x: canvasState.x,
       y: canvasState.y,
-      scale: Math.max(0.000001, Number(canvasState.scale) || 1),
+      scale,
     },
     resolveTexture: resolveCanvasSceneTexture,
     resolveNodeBounds: getCanvasRepresentationVisualBounds,
     resolveNodeVisualGeometry,
     resolveNodeLabel: node => window.FloraNodeTags?.resolve(node.nodeLabelId),
+  };
+  canvasSceneFrameContext = {
+    viewportWidth: width,
+    viewportHeight: height,
+    displayUnit,
+    dpr,
+    scale,
+    x: canvasState.x,
+    y: canvasState.y,
   };
   try {
     layer.render(renderOptions);
@@ -1530,6 +1579,7 @@ function renderCanvasSceneLayer() {
     }
   } finally {
     canvasSceneOriginalPriorityKeys = null;
+    canvasSceneFrameContext = null;
   }
   syncCanvasConnectionLayers();
   canvasVirtualStore.mountedElements().forEach(node => {
@@ -1538,14 +1588,31 @@ function renderCanvasSceneLayer() {
       return true;
     });
   });
+  const now = Date.now();
+  let decodedOriginalPixels = 0;
+  for (const [source, entry] of canvasSceneTextureCache) {
+    if (entry?.quality === "original" && entry.hasSeparateThumbnail !== false && entry.image !== entry.thumbnail) {
+      decodedOriginalPixels += Math.max(0, Number(entry.width || 0) * Number(entry.height || 0));
+    }
+  }
+  const originalBudgetExceeded = decodedOriginalPixels > 96 * 1024 * 1024;
   for (const [source, entry] of canvasSceneTextureCache) {
     if (canvasSceneOriginalDemand.has(source)) continue;
     canvasMediaScheduler.cancelKey(entry.originalTaskKey);
-    if (entry.quality === "original") {
-      entry.image = entry.thumbnail;
-      entry.quality = "thumbnail";
+    if (entry.quality !== "original" || entry.hasSeparateThumbnail === false || !entry.thumbnail || entry.image === entry.thumbnail) {
+      continue;
     }
+    const stillVisible = canvasSceneVisibleTextureKeys.has(source);
+    const staleMs = now - Number(entry.lastOriginalNeededAt || 0);
+    // Keep already-decoded originals during brief pan/zoom gestures and short
+    // cooldown windows to prevent sharp<->blurry flicker and redundant decodes.
+    if (stillVisible && (!canvasDetailReady || !originalBudgetExceeded)) continue;
+    if (!originalBudgetExceeded && staleMs < CANVAS_SCENE_ORIGINAL_DEMOTE_GRACE_MS) continue;
+    entry.image = entry.thumbnail;
+    entry.quality = "thumbnail";
+    decodedOriginalPixels -= Math.max(0, Number(entry.width || 0) * Number(entry.height || 0));
   }
+  evictCanvasSceneTextures();
   viewport.classList.add("has-scene-layer");
   return true;
 }
@@ -2977,27 +3044,32 @@ function initializeImageModelPicker() {
 function enhanceCanvasImageModelSelect(select) {
   if (!select || select.classList.contains("canvas-comfy-mode")) return null;
   const textModel = select.classList.contains("canvas-llm-model");
+  const videoModel = select.classList.contains("canvas-api-video-model");
   const catalog = textModel
     ? Array.from(select.options).filter(option => !option.disabled).map(option =>
       visionModelCatalog.find(model => model.id === option.value)
       || { id: option.value, modelId: option.textContent, providerName: "文字模型" })
-    : imageModelCatalog;
+    : videoModel
+      ? getVideoModelOptions()
+      : imageModelCatalog;
   const existing = canvasImageModelPickers.get(select);
   if (existing) {
     existing.setModels(catalog);
     return existing;
   }
   if (!select.parentNode || !window.ImageModelPicker?.createSelectPicker) return null;
+  const kind = textModel ? "text" : videoModel ? "video" : "image";
   const picker = window.ImageModelPicker.createSelectPicker({
     select,
     models: catalog,
-    modelKind: textModel ? "text" : "image",
+    modelKind: kind,
+    allowAuto: !videoModel,
     storage: localStorage,
-    getScope: getImageModelPickerScope,
+    getScope: () => (kind === "image" ? getImageModelPickerScope() : `${getImageModelPickerScope()}:${kind}`),
     onManage: openImageModelServiceSettings,
     variant: "canvas",
-    getDisplayModels: textModel ? undefined : (models, selectedId) => window.FloraMidjourneySettings?.groupModels(models, selectedId) || models,
-    getDisplayName: textModel ? undefined : model => window.MidjourneyParameterRules?.isMidjourney(model) ? 'Midjourney' : '',
+    getDisplayModels: (textModel || videoModel) ? undefined : (models, selectedId) => window.FloraMidjourneySettings?.groupModels(models, selectedId) || models,
+    getDisplayName: (textModel || videoModel) ? undefined : model => window.MidjourneyParameterRules?.isMidjourney(model) ? 'Midjourney' : '',
   });
   canvasImageModelPickers.set(select, picker);
   const refreshPresentation = () => picker.refresh();
@@ -3126,6 +3198,7 @@ async function loadVideoModels() {
     videoModelResolutions = data.resolutions || {};
     videoModelRatios = data.ratios || {};
     videoModelDurations = data.durations || {};
+    videoModelParameters = data.videoParameters || {};
     Object.assign(
       DYNAMIC_MODEL_DISPLAY_NAMES,
       Object.fromEntries(videoModelCatalog.map((model) => [model.id, model.displayName])),
@@ -3161,7 +3234,7 @@ function fillCanvasApiVideoModelSelect(select, preferred) {
   choices.forEach((model) => {
     const option = document.createElement("option");
     option.value = model.id;
-    option.textContent = model.displayName || model.modelId || model.id;
+    option.textContent = window.ImageModelPicker?.primaryName?.(model) || model.modelId || model.displayName || model.id;
     select.append(option);
   });
   const next = choices.some((model) => model.id === preferred) ? preferred : (choices[0]?.id || "");
@@ -3170,6 +3243,7 @@ function fillCanvasApiVideoModelSelect(select, preferred) {
   select.disabled = !models.length;
   if (models.length) select.dataset.platform = getApiVideoModelPlatform(next);
   else delete select.dataset.platform;
+  canvasImageModelPickers.get(select)?.setModels?.(models);
   return next;
 }
 
@@ -3178,6 +3252,7 @@ function refreshCanvasApiVideoModelSelects() {
     const node = select.closest(".canvas-node");
     fillCanvasApiVideoModelSelect(select, node?.dataset.apiVideoModel || select.value || "");
     if (node) node.dataset.apiVideoModel = select.value;
+    canvasImageModelPickers.get(select)?.setModels?.(getVideoModelOptions());
     if (select.dataset.catalogUnavailable !== "true") syncCanvasApiVideoControls(node);
   });
 }
@@ -5459,7 +5534,10 @@ function ensureCanvasMarkup() {
             <button type="button" class="canvas-selection-tool" data-selection-action="group"><i data-lucide="group" aria-hidden="true"></i><span>打组</span></button>
             <button type="button" class="canvas-selection-tool" data-selection-action="layout" aria-haspopup="menu" aria-expanded="false"><i data-lucide="layout-grid" aria-hidden="true"></i><span>布局</span><i data-lucide="chevron-down" aria-hidden="true"></i></button>
           </div>
-          <button type="button" class="canvas-selection-resize-handle" aria-label="整体缩放选中节点" title="拖动整体缩放选中节点"></button>
+          <button type="button" class="canvas-selection-resize-handle" data-resize-corner="se" aria-label="从右下角整体缩放选中节点" title="拖动整体缩放选中节点"></button>
+          <button type="button" class="canvas-selection-resize-handle" data-resize-corner="nw" aria-label="从左上角整体缩放选中节点" title="拖动整体缩放选中节点"></button>
+          <button type="button" class="canvas-selection-resize-handle" data-resize-corner="ne" aria-label="从右上角整体缩放选中节点" title="拖动整体缩放选中节点"></button>
+          <button type="button" class="canvas-selection-resize-handle" data-resize-corner="sw" aria-label="从左下角整体缩放选中节点" title="拖动整体缩放选中节点"></button>
         </div>
         <div class="canvas-alignment-guides" id="canvasAlignmentGuides" aria-hidden="true" hidden>
           <span class="canvas-alignment-guide vertical" data-alignment-axis="x"></span>
@@ -5846,9 +5924,11 @@ function initializeCanvasBoard() {
   selectionBox?.addEventListener("pointerdown", (event) => {
     if (event.target.closest(".canvas-selection-tools")) event.stopPropagation();
   });
-  selectionBox?.querySelector(".canvas-selection-resize-handle")?.addEventListener("pointerdown", (event) => {
-    event.stopPropagation();
-    void beginCanvasSelectionResize(event);
+  selectionBox?.querySelectorAll(".canvas-selection-resize-handle").forEach((handle) => {
+    handle.addEventListener("pointerdown", (event) => {
+      event.stopPropagation();
+      void beginCanvasSelectionResize(event);
+    });
   });
   selectionBox?.addEventListener("click", (event) => {
     const button = event.target.closest("[data-selection-action]");
@@ -6850,54 +6930,259 @@ function addCanvasApiVideoNode(point, options = {}) {
 const API_VIDEO_FALLBACK_RATIOS = ["1:1", "3:4", "16:9", "4:3", "9:16", "21:9"];
 const API_VIDEO_FALLBACK_RESOLUTIONS = ["720p"];
 
+function getApiVideoModelCatalogEntry(modelId) {
+  return videoModelCatalog.find((item) => item.id === modelId || item.modelId === modelId) || null;
+}
+
 function getApiVideoModelPlatform(modelId) {
-  const model = videoModelCatalog.find((item) => item.id === modelId);
+  const model = getApiVideoModelCatalogEntry(modelId);
   return String(model?.platform || model?.providerProtocol || "").trim().toLowerCase();
+}
+
+function getCanvasApiVideoProfile(node) {
+  const modelId = node?.dataset.apiVideoModel || "";
+  const entry = getApiVideoModelCatalogEntry(modelId);
+  const stored = videoModelParameters[modelId] || entry?.videoParameters || null;
+  if (stored) return stored;
+  if (window.ImageResolutionRules?.videoProfileFor) {
+    return window.ImageResolutionRules.videoProfileFor(entry || { id: modelId, modelId });
+  }
+  return {
+    family: "generic-video",
+    runtimeProtocol: "openai-videos",
+    platform: getApiVideoModelPlatform(modelId) || "api",
+    resolutions: [...API_VIDEO_FALLBACK_RESOLUTIONS],
+    defaultResolution: "720p",
+    ratios: [...API_VIDEO_FALLBACK_RATIOS],
+    defaultRatio: "16:9",
+    duration: { min: 4, max: 15, default: 5, supportsAuto: false },
+    references: { maxImages: 1, maxVideos: 0, maxAudios: 0, supportsFirstLastFrame: false, supportsAudioOnly: false },
+    controls: { generateAudio: false, taskTypes: [], outputFormats: [], seed: false, returnLastFrame: false, watermark: false, webSearch: false, supportsAutoSuffixRouting: false, localMediaUpload: "image-only" },
+  };
+}
+
+function parseCanvasApiVideoExternalRefs(rawText) {
+  const lines = String(rawText || "").split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  const images = [], videos = [], audios = [];
+  for (const line of lines) {
+    const isAsset = /^asset:\/\//i.test(line);
+    const isHttp = /^https?:\/\//i.test(line);
+    if (!isAsset && !isHttp) continue;
+    const clean = line.split(/[?#]/, 1)[0].toLowerCase();
+    if (/\.(?:mp4|mov|webm|mkv|avi)$/.test(clean) || /^video:/i.test(line)) {
+      videos.push({ type: "video", url: line, name: line.slice(0, 48), external: true });
+    } else if (/\.(?:mp3|wav|flac|aac|ogg|m4a)$/.test(clean) || /^audio:/i.test(line)) {
+      audios.push({ type: "audio", url: line, name: line.slice(0, 48), external: true });
+    } else {
+      images.push({ type: "image", url: line, name: line.slice(0, 48), external: true });
+    }
+  }
+  return { images, videos, audios };
 }
 
 function getCanvasApiVideoRatios(node) {
   const modelId = node?.dataset.apiVideoModel || "";
-  const ratios = videoModelRatios[modelId];
+  const profile = getCanvasApiVideoProfile(node);
+  const ratios = videoModelRatios[modelId]?.length ? videoModelRatios[modelId] : profile?.ratios;
   return Array.isArray(ratios) && ratios.length ? [...ratios] : [...API_VIDEO_FALLBACK_RATIOS];
 }
 
 function getCanvasApiVideoResolutions(node) {
   const modelId = node?.dataset.apiVideoModel || "";
-  const resolutions = videoModelResolutions[modelId];
+  const profile = getCanvasApiVideoProfile(node);
+  const resolutions = videoModelResolutions[modelId]?.length ? videoModelResolutions[modelId] : profile?.resolutions;
   return Array.isArray(resolutions) && resolutions.length ? [...resolutions] : [...API_VIDEO_FALLBACK_RESOLUTIONS];
 }
 
 function getCanvasApiVideoDurationRange(node) {
   const modelId = node?.dataset.apiVideoModel || "";
-  const range = videoModelDurations[modelId];
+  const profile = getCanvasApiVideoProfile(node);
+  const range = videoModelDurations[modelId] || profile?.duration;
   const min = Number(range?.min);
   const max = Number(range?.max);
-  const published = Number.isFinite(min) && Number.isFinite(max) && max > min ? { min, max } : { min: 4, max: 15 };
-  // A connected first frame narrows the window for the legacy 即梦 models, so
-  // the CLI ladder is consulted once more with that flag. The published window
-  // stays the baseline, which keeps every other transport on its catalog value.
+  const supportsAuto = Boolean(range?.supportsAuto || profile?.duration?.supportsAuto);
+  const published = Number.isFinite(min) && Number.isFinite(max) && max > min
+    ? { min, max, supportsAuto }
+    : { min: 4, max: 15, supportsAuto };
   if (getCanvasApiVideoRefs(node).length && getApiVideoModelPlatform(modelId) === "jimeng") {
     const narrowed = window.ImageResolutionRules?.videoDurationRangeFor?.(modelId, { hasReference: true });
     const narrowedMin = Number(narrowed?.min);
     const narrowedMax = Number(narrowed?.max);
     if (Number.isFinite(narrowedMin) && Number.isFinite(narrowedMax) && narrowedMax > narrowedMin
       && (narrowedMin !== published.min || narrowedMax !== published.max)) {
-      return { min: narrowedMin, max: narrowedMax };
+      return { min: narrowedMin, max: narrowedMax, supportsAuto: false };
     }
   }
   return published;
 }
 
-function getCanvasApiVideoReferencePlan(node) {
+function parseCanvasApiVideoFrameSlot(raw) {
+  if (!raw) return null;
+  if (typeof raw === "object") {
+    const url = String(raw.url || raw.originalUrl || "").trim();
+    return url ? {
+      type: "image",
+      url,
+      name: String(raw.name || "参考图").trim() || "参考图",
+      sourceNodeId: String(raw.sourceNodeId || "").trim(),
+      sourcePort: String(raw.sourcePort || "output").trim() || "output",
+      assetId: String(raw.assetId || "").trim(),
+      explicitSlot: true,
+    } : null;
+  }
+  const text = String(raw || "").trim();
+  if (!text) return null;
+  try {
+    return parseCanvasApiVideoFrameSlot(JSON.parse(text));
+  } catch {
+    return /^(?:\/|https?:\/\/|data:image\/|asset:\/\/)/i.test(text)
+      ? { type: "image", url: text, name: "参考图", sourceNodeId: "", sourcePort: "output", assetId: "", explicitSlot: true }
+      : null;
+  }
+}
+
+function getCanvasApiVideoSupportsGenModes(profile) {
+  const refs = profile?.references || {};
+  return Boolean(refs.supportsFirstLastFrame || Number(refs.maxVideos || 0) > 0 || Number(refs.maxImages || 1) > 1);
+}
+
+function getCanvasApiVideoGenMode(node, profile = getCanvasApiVideoProfile(node), context = {}) {
+  if (!getCanvasApiVideoSupportsGenModes(profile)) return "";
+  const explicit = String(node?.dataset?.apiVideoGenMode || "").trim();
+  if (["t2v", "i2v", "first_last", "omni"].includes(explicit)) {
+    if (explicit === "first_last" && !profile?.references?.supportsFirstLastFrame) return "i2v";
+    return explicit;
+  }
+  const imgCount = Number(context.imageCount || 0);
+  const vidCount = Number(context.videoCount || 0);
+  const audCount = Number(context.audioCount || 0);
+  const hasMention = Boolean(context.hasPromptImageMention);
+  const hasExplicitFirst = Boolean(context.explicitFirst);
+  const hasExplicitLast = Boolean(context.explicitLast);
+  if (vidCount > 0 || audCount > 0 || imgCount > 2 || hasMention || node?.dataset?.apiVideoImageMode === "reference") {
+    return "omni";
+  }
+  if (hasExplicitLast || imgCount === 2) {
+    return profile?.references?.supportsFirstLastFrame ? "first_last" : "omni";
+  }
+  if (hasExplicitFirst || imgCount === 1) return "i2v";
+  return "t2v";
+}
+
+function getCanvasApiVideoEffectiveFrames(node, sortedImages = []) {
+  const explicitFirst = parseCanvasApiVideoFrameSlot(node?.dataset?.apiVideoFirstFrame);
+  const explicitLast = parseCanvasApiVideoFrameSlot(node?.dataset?.apiVideoLastFrame);
+  const ready = sortedImages.filter(ref => ref && !ref.pending && ref.url);
+  const first = explicitFirst || ready[0] || null;
+  let last = explicitLast || null;
+  if (!last) {
+    if (!explicitFirst) last = ready[1] || null;
+    else last = ready.find(ref => (ref.originalUrl || ref.url) !== explicitFirst.url) || null;
+  }
+  return { first, last, explicitFirst, explicitLast };
+}
+
+function setCanvasApiVideoFrameSlot(node, slotKey, item) {
+  if (!node?.classList?.contains("canvas-node-video-api")) return;
+  const datasetKey = slotKey === "last" ? "apiVideoLastFrame" : "apiVideoFirstFrame";
+  if (!item || !String(item.url || item.originalUrl || "").trim()) {
+    node.dataset[datasetKey] = "";
+  } else {
+    node.dataset[datasetKey] = JSON.stringify({
+      url: String(item.originalUrl || item.url || "").trim(),
+      name: String(item.name || "参考图").trim() || "参考图",
+      sourceNodeId: String(item.sourceNodeId || "").trim(),
+      sourcePort: String(item.sourcePort || "output").trim() || "output",
+      assetId: String(item.assetId || "").trim(),
+    });
+  }
+  syncCanvasApiVideoControls(node);
+  window.FloraGeneratorParameters?.sync?.(node);
+  window.FloraGeneratorComposer?.sync?.(node);
+  syncCanvasNodeModel(node);
+  scheduleCanvasSave();
+}
+
+function clearCanvasApiVideoFrameSlot(node, slotKey) {
+  if (!node?.classList?.contains("canvas-node-video-api")) return;
+  const plan = getCanvasApiVideoMediaPlan(node);
+  const explicitKey = slotKey === "last" ? "explicitLast" : "explicitFirst";
+  const currentKey = slotKey === "last" ? "last" : "first";
+  const hadExplicit = Boolean(plan.effectiveFrames[explicitKey]);
+  const current = plan.effectiveFrames[currentKey];
+  const datasetKey = slotKey === "last" ? "apiVideoLastFrame" : "apiVideoFirstFrame";
+  node.dataset[datasetKey] = "";
+  if (!hadExplicit && current?.sourceNodeId) {
+    window.CanvasReferenceBridge?.remove?.({
+      targetNodeId: node.dataset.id,
+      sourceNodeId: current.sourceNodeId,
+      sourcePort: current.sourcePort || "output",
+    });
+  }
+  syncCanvasApiVideoControls(node);
+  window.FloraGeneratorParameters?.sync?.(node);
+  window.FloraGeneratorComposer?.sync?.(node);
+  syncCanvasNodeModel(node);
+  scheduleCanvasSave();
+}
+
+function swapCanvasApiVideoFrameSlots(node) {
+  if (!node?.classList?.contains("canvas-node-video-api")) return;
+  const plan = getCanvasApiVideoMediaPlan(node);
+  const { first, last } = plan.effectiveFrames;
+  if (!first && !last) return;
+  const pack = (item) => (item && (item.originalUrl || item.url) ? JSON.stringify({
+    url: String(item.originalUrl || item.url).trim(),
+    name: String(item.name || "参考图").trim() || "参考图",
+    sourceNodeId: String(item.sourceNodeId || "").trim(),
+    sourcePort: String(item.sourcePort || "output").trim() || "output",
+    assetId: String(item.assetId || "").trim(),
+  }) : "");
+  node.dataset.apiVideoFirstFrame = pack(last);
+  node.dataset.apiVideoLastFrame = pack(first);
+  syncCanvasApiVideoControls(node);
+  window.FloraGeneratorParameters?.sync?.(node);
+  window.FloraGeneratorComposer?.sync?.(node);
+  syncCanvasNodeModel(node);
+  scheduleCanvasSave();
+}
+
+window.CanvasApiVideoFrames = Object.freeze({
+  getState(node) {
+    if (!node?.classList?.contains("canvas-node-video-api")) return null;
+    const plan = getCanvasApiVideoMediaPlan(node);
+    return {
+      genMode: plan.genMode,
+      supportsGenModes: plan.supportsGenModes,
+      first: plan.effectiveFrames.first,
+      last: plan.effectiveFrames.last,
+      limits: plan.limits,
+    };
+  },
+  setSlot(node, slotKey, item) {
+    setCanvasApiVideoFrameSlot(node, slotKey, item);
+  },
+  clearSlot(node, slotKey) {
+    clearCanvasApiVideoFrameSlot(node, slotKey);
+  },
+  swap(node) {
+    swapCanvasApiVideoFrameSlots(node);
+  },
+});
+
+function getCanvasApiVideoMediaPlan(node) {
   const nodeId = node?.dataset.id || "";
-  const ready = getCanvasIncomingRefs(nodeId);
-  // Reserve the first frame's place even before its output exists. A ready
-  // secondary image must never silently replace the pending primary frame.
-  const images = canvasState.connections
+  const profile = getCanvasApiVideoProfile(node);
+  const maxImages = Math.max(0, Number(profile?.references?.maxImages ?? 1));
+  const maxVideos = Math.max(0, Number(profile?.references?.maxVideos ?? 0));
+  const maxAudios = Math.max(0, Number(profile?.references?.maxAudios ?? 0));
+  const incoming = getCanvasIncomingItems(nodeId);
+  const readyImages = getCanvasIncomingRefs(nodeId);
+  const imagesRaw = canvasState.connections
     .filter(edge => edge.to === nodeId && !edge.productionSource && (edge.toPort || "input") === "input")
     .flatMap(edge => {
       const port = edge.fromPort || "output";
-      const refs = ready.filter(ref => ref.sourceNodeId === edge.from && ref.sourcePort === port);
+      const refs = readyImages.filter(ref => ref.sourceNodeId === edge.from && ref.sourcePort === port);
       if (refs.length) return refs;
       const source = getCanvasNode(edge.from), model = source ? null : canvasVirtualStore.get(String(edge.from));
       if (!isCanvasImageGenerator(source, model) || !isCanvasImageReferencePending(source, model)) return [];
@@ -6907,16 +7192,73 @@ function getCanvasApiVideoReferencePlan(node) {
         url: "", pending: true,
       }];
     });
-  return sortCanvasReferenceItems(images, getCanvasNodeRefOrder(node)).map((ref, index) => ({
+  const external = parseCanvasApiVideoExternalRefs(node?.dataset.apiVideoExternalRefs || "");
+  const refOrder = getCanvasNodeRefOrder(node);
+  const sortedImages = [...sortCanvasReferenceItems(imagesRaw, refOrder), ...external.images];
+  const connectedVideos = [...sortCanvasReferenceItems(incoming.filter(item => item.type === "video" && item.url), refOrder), ...external.videos];
+  const connectedAudios = [...sortCanvasReferenceItems(incoming.filter(item => item.type === "audio" && item.url), refOrder), ...external.audios];
+  const promptMentions = typeof readCanvasPromptMentions === "function" ? readCanvasPromptMentions(node) : [];
+  const rawPrompt = node?.querySelector?.(".canvas-api-video-prompt-input")?.value || node?.dataset?.apiVideoPrompt || "";
+  const hasPromptImageMention = promptMentions.some(item => item.type === "image")
+    || /@(?:图(?:片)?|Image)\s*\d+/i.test(rawPrompt);
+  const effectiveFrames = getCanvasApiVideoEffectiveFrames(node, sortedImages);
+  const supportsGenModes = getCanvasApiVideoSupportsGenModes(profile);
+  const genMode = getCanvasApiVideoGenMode(node, profile, {
+    imageCount: sortedImages.length,
+    videoCount: connectedVideos.length,
+    audioCount: connectedAudios.length,
+    hasPromptImageMention,
+    explicitFirst: effectiveFrames.explicitFirst,
+    explicitLast: effectiveFrames.explicitLast,
+  });
+  const useFirstLast = supportsGenModes
+    ? (genMode === "i2v" || genMode === "first_last")
+    : Boolean(
+      profile?.references?.supportsFirstLastFrame
+      && !connectedVideos.length && !connectedAudios.length
+      && sortedImages.length > 0 && sortedImages.length <= 2
+      && !(maxImages > 1 && hasPromptImageMention)
+      && (node?.dataset.apiVideoImageMode || "first_last") === "first_last"
+    );
+
+  const images = sortedImages.map((ref, index) => ({
     ...ref,
-    workflowOnly: index > 0,
-    inputRole: index > 0 ? "workflow-reference" : "first-frame",
+    workflowOnly: index >= maxImages,
+    inputRole: index >= maxImages
+      ? "workflow-reference"
+      : useFirstLast
+        ? (index === 0 ? "first_frame" : "last_frame")
+        : (maxImages === 1 ? "first_frame" : "reference_image"),
   }));
+  const videos = connectedVideos.map((ref, index) => ({
+    ...ref,
+    workflowOnly: index >= maxVideos,
+    inputRole: index >= maxVideos ? "workflow-reference" : "reference_video",
+  }));
+  const audios = connectedAudios.map((ref, index) => ({
+    ...ref,
+    workflowOnly: index >= maxAudios,
+    inputRole: index >= maxAudios ? "workflow-reference" : "reference_audio",
+  }));
+  return {
+    images,
+    videos,
+    audios,
+    useFirstLast,
+    hasPromptImageMention,
+    supportsGenModes,
+    genMode,
+    effectiveFrames,
+    limits: { maxImages, maxVideos, maxAudios },
+  };
+}
+
+function getCanvasApiVideoReferencePlan(node) {
+  return getCanvasApiVideoMediaPlan(node).images;
 }
 
 function getCanvasApiVideoRefs(node) {
-  const first = getCanvasApiVideoReferencePlan(node)[0];
-  return first?.url && !first.pending ? [first] : [];
+  return getCanvasApiVideoMediaPlan(node).images.filter(ref => !ref.workflowOnly && ref.url && !ref.pending);
 }
 
 function isCanvasImageGenerator(node, model = null) {
@@ -7104,46 +7446,333 @@ function syncCanvasApiVideoPrompt(node) {
   unlockCanvasReferencePrompt(node, prompt, 'apiVideoPrompt');
 }
 
+function formatCanvasApiVideoRatioLabel(value) {
+  return value === "adaptive" ? "自适应" : value;
+}
+
+function formatCanvasApiVideoResolutionLabel(value) {
+  const map = { native1080p: "原生 1080p", native4k: "原生 4K", "4k": "4K", "2k": "2K" };
+  return map[String(value || "").toLowerCase()] || value;
+}
+
+function ratioChoiceIconName(value) {
+  if (value === "adaptive" || value === "auto") return "scan";
+  const match = String(value || "").match(/^(\d+)\s*:\s*(\d+)$/);
+  if (!match) return "square";
+  const w = Number(match[1]), h = Number(match[2]);
+  if (w > h) return "rectangle-horizontal";
+  if (w < h) return "rectangle-vertical";
+  return "square";
+}
+
+function renderCanvasApiVideoChoicePills(container, values, selectedValue, formatLabel, { disabled = false, showRatioIcon = false, onSelect } = {}) {
+  if (!container) return;
+  const sig = JSON.stringify([values, disabled, showRatioIcon]);
+  if (container.dataset.signature !== sig) {
+    container.dataset.signature = sig;
+    container.replaceChildren();
+    for (const val of values) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = showRatioIcon ? "canvas-api-video-ratio-btn" : "canvas-api-video-res-btn";
+      btn.dataset.choiceValue = val;
+      btn.disabled = disabled;
+      if (showRatioIcon) {
+        const ic = document.createElement("i");
+        ic.dataset.lucide = ratioChoiceIconName(val);
+        ic.setAttribute("aria-hidden", "true");
+        btn.append(ic);
+      }
+      const label = document.createElement("span");
+      label.textContent = formatLabel ? formatLabel(val) : val;
+      btn.append(label);
+      btn.addEventListener("click", () => {
+        if (btn.disabled) return;
+        onSelect?.(val);
+      });
+      container.append(btn);
+    }
+    if (showRatioIcon) {
+      window.lucide?.createIcons?.({ root: container, attrs: { "aria-hidden": "true", "stroke-width": 1.8 } });
+    }
+  }
+  for (const btn of container.children) {
+    btn.disabled = disabled;
+    btn.setAttribute("aria-pressed", String(btn.dataset.choiceValue === selectedValue));
+  }
+}
+
 function syncCanvasApiVideoControls(node) {
   if (!node?.classList.contains("canvas-node-video-api")) return;
-  const refs = getCanvasApiVideoRefs(node);
+  const profile = getCanvasApiVideoProfile(node);
+  const controlsCfg = profile?.controls || {};
+  const mediaPlan = getCanvasApiVideoMediaPlan(node);
+  const genMode = mediaPlan.genMode;
+  if (mediaPlan.supportsGenModes && node.dataset.apiVideoGenMode !== genMode) {
+    node.dataset.apiVideoGenMode = genMode;
+  }
+  const activeImages = mediaPlan.images.filter(ref => !ref.workflowOnly);
+  const activeVideos = mediaPlan.videos.filter(ref => !ref.workflowOnly);
+  const activeAudios = mediaPlan.audios.filter(ref => !ref.workflowOnly);
+  const genModeField = node.querySelector(".canvas-api-video-gen-mode-field");
+  const modeHint = node.querySelector(".canvas-api-video-mode-hint");
+  const modeHintText = modeHint?.querySelector(".canvas-api-video-mode-hint-text");
+  const taskTypeField = node.querySelector(".canvas-api-video-task-type-field");
+  const taskTypeSelect = taskTypeField?.querySelector("select");
+  const imageModeField = node.querySelector(".canvas-api-video-image-mode-field");
+  const imageModeSelect = imageModeField?.querySelector("select");
+  const formatField = node.querySelector(".canvas-api-video-format-field");
+  const formatSelect = formatField?.querySelector("select");
+  const seedField = node.querySelector(".canvas-api-video-seed-field");
+  const flagsField = node.querySelector(".canvas-api-video-flags-field");
+  const externalRefsField = node.querySelector(".canvas-api-video-external-refs-field");
+  const moreGroup = node.querySelector(".canvas-api-video-more-group");
+  const constraintNote = node.querySelector(".canvas-api-video-constraint-note");
+
+  if (genModeField) {
+    genModeField.hidden = !mediaPlan.supportsGenModes;
+    if (mediaPlan.supportsGenModes) {
+      const quotaParts = [];
+      if (mediaPlan.limits.maxImages > 0) quotaParts.push(`图片 ${mediaPlan.limits.maxImages}`);
+      if (mediaPlan.limits.maxVideos > 0) quotaParts.push(`视频 ${mediaPlan.limits.maxVideos}`);
+      if (mediaPlan.limits.maxAudios > 0) quotaParts.push(`音频 ${mediaPlan.limits.maxAudios}`);
+      const quotaEl = genModeField.querySelector(".canvas-api-video-omni-quota");
+      if (quotaEl) quotaEl.textContent = quotaParts.join(" · ");
+      genModeField.querySelectorAll(".canvas-api-video-mode-btn").forEach((btn) => {
+        const key = btn.dataset.genMode;
+        const disabled = (key === "first_last" && !profile?.references?.supportsFirstLastFrame)
+          || (key === "omni" && mediaPlan.limits.maxImages <= 1 && mediaPlan.limits.maxVideos === 0 && mediaPlan.limits.maxAudios === 0);
+        btn.disabled = disabled;
+        btn.setAttribute("aria-pressed", String(key === genMode));
+      });
+    }
+  }
+  if (modeHint && modeHintText) {
+    modeHint.hidden = !mediaPlan.supportsGenModes;
+    if (mediaPlan.supportsGenModes) {
+      const modeHintMap = {
+        t2v: "当前为文生视频，不提交参考素材；切至「全能参考」可 @ 引用多图、视频与音频。",
+        i2v: "单张首帧图驱动生成；如需首尾过渡请切至「首尾帧」，多素材请切至「全能参考」。",
+        first_last: "可在操作区分别上传/选择首帧与尾帧图片，并支持一键互换首尾帧。",
+        omni: "支持画布连线与 @ 引用多图、参考视频与音频，按多模态参考发送。",
+      };
+      modeHintText.textContent = modeHintMap[genMode] || "";
+    }
+  }
+
+  const supportedTaskTypes = Array.isArray(controlsCfg.taskTypes) ? controlsCfg.taskTypes : [];
+  const showTaskType = Boolean(supportedTaskTypes.length && (!mediaPlan.supportsGenModes || genMode === "omni"));
+  if (taskTypeField) {
+    taskTypeField.hidden = !showTaskType;
+    if (taskTypeSelect) {
+      const currentTask = supportedTaskTypes.includes(node.dataset.apiVideoTaskType) ? node.dataset.apiVideoTaskType : "auto";
+      taskTypeSelect.value = currentTask;
+      node.dataset.apiVideoTaskType = currentTask;
+    }
+  }
+  const activeTaskType = showTaskType ? (node.dataset.apiVideoTaskType || "auto") : "auto";
+
+  const showImageMode = Boolean(
+    !mediaPlan.supportsGenModes
+    && profile?.references?.supportsFirstLastFrame
+    && !activeVideos.length && !activeAudios.length
+    && !(mediaPlan.limits.maxImages > 1 && mediaPlan.hasPromptImageMention)
+    && activeImages.length > 0 && activeImages.length <= 2
+    && activeTaskType === "auto",
+  );
+  if (imageModeField) {
+    imageModeField.hidden = !showImageMode;
+    if (imageModeSelect) imageModeSelect.value = node.dataset.apiVideoImageMode || "first_last";
+  }
+
+  const ratioLockedAdaptive = Boolean(
+    (profile?.runtimeProtocol === "apimart-video" && mediaPlan.useFirstLast)
+    || activeTaskType === "edit"
+    || activeTaskType === "extend"
+    || ((profile?.family === "seedance-2.5-flash" || profile?.controls?.lockAdaptiveRatioForI2v) && mediaPlan.useFirstLast),
+  );
+  const durationLockedAuto = activeTaskType === "edit";
+
   const ratioField = node.querySelector(".canvas-api-video-ratio-field");
   const ratioSelect = ratioField?.querySelector("select");
+  const ratioChoices = ratioField?.querySelector(".canvas-api-video-ratio-choices");
   const durationField = node.querySelector(".canvas-api-video-duration-field");
-  const durationInput = durationField?.querySelector("input");
+  const durationInput = durationField?.querySelector("input[type='number']");
+  const durationSlider = durationField?.querySelector(".canvas-api-video-duration-slider");
+  const durationAutoWrap = durationField?.querySelector(".canvas-api-video-duration-auto");
+  const durationAutoInput = durationAutoWrap?.querySelector("input[type='checkbox']");
+  const resolutionField = node.querySelector(".canvas-api-video-resolution-field");
   const resolutionSelect = node.querySelector(".canvas-api-video-resolution");
+  const resolutionChoices = resolutionField?.querySelector(".canvas-api-video-resolution-choices");
+
   if (ratioSelect) {
-    const ratios = getCanvasApiVideoRatios(node);
+    let ratios = getCanvasApiVideoRatios(node);
+    if (genMode === "t2v") {
+      const nonAdaptive = ratios.filter(item => item !== "adaptive");
+      if (nonAdaptive.length) ratios = nonAdaptive;
+    }
     ratioSelect.dataset.apiVideoSuppressed = ratios.length ? "" : "true";
-    fillCanvasApiVideoOptions(ratioSelect, ratios, node.dataset.apiVideoRatio, (value) => value);
+    const preferredRatio = ratioLockedAdaptive && ratios.includes("adaptive")
+      ? "adaptive"
+      : (genMode === "first_last" && !node.dataset.apiVideoRatio && ratios.includes("adaptive")
+        ? "adaptive"
+        : (ratios.includes(node.dataset.apiVideoRatio) ? node.dataset.apiVideoRatio : (profile?.defaultRatio && ratios.includes(profile.defaultRatio) ? profile.defaultRatio : ratios[0] || "")));
+    fillCanvasApiVideoOptions(ratioSelect, ratios, preferredRatio, formatCanvasApiVideoRatioLabel);
+    ratioSelect.disabled = !ratios.length || ratioLockedAdaptive;
     node.dataset.apiVideoRatio = ratioSelect.value;
     if (ratioField) ratioField.hidden = !ratios.length;
+    renderCanvasApiVideoChoicePills(ratioChoices, ratios, ratioSelect.value, formatCanvasApiVideoRatioLabel, {
+      disabled: ratioSelect.disabled,
+      showRatioIcon: true,
+      onSelect: (val) => {
+        ratioSelect.value = val;
+        node.dataset.apiVideoRatio = val;
+        ratioSelect.dispatchEvent(new Event("change", { bubbles: true }));
+      },
+    });
   }
+
   if (resolutionSelect) {
-    fillCanvasApiVideoOptions(resolutionSelect, getCanvasApiVideoResolutions(node), node.dataset.apiVideoResolution);
+    const resolutions = getCanvasApiVideoResolutions(node);
+    const preferredRes = resolutions.includes(node.dataset.apiVideoResolution)
+      ? node.dataset.apiVideoResolution
+      : (profile?.defaultResolution || resolutions[0] || "");
+    fillCanvasApiVideoOptions(resolutionSelect, resolutions, preferredRes, formatCanvasApiVideoResolutionLabel);
     node.dataset.apiVideoResolution = resolutionSelect.value;
+    if (resolutionField) resolutionField.hidden = !resolutions.length;
+    renderCanvasApiVideoChoicePills(resolutionChoices, resolutions, resolutionSelect.value, formatCanvasApiVideoResolutionLabel, {
+      disabled: !resolutions.length,
+      showRatioIcon: false,
+      onSelect: (val) => {
+        resolutionSelect.value = val;
+        node.dataset.apiVideoResolution = val;
+        resolutionSelect.dispatchEvent(new Event("change", { bubbles: true }));
+      },
+    });
   }
+
   if (durationInput) {
     const range = getCanvasApiVideoDurationRange(node);
     durationInput.min = String(range.min);
     durationInput.max = String(range.max);
+    if (durationSlider) {
+      durationSlider.min = String(range.min);
+      durationSlider.max = String(range.max);
+    }
+    const supportsAuto = Boolean(range.supportsAuto);
+    if (durationAutoWrap) durationAutoWrap.hidden = !supportsAuto;
+    if (durationLockedAuto && supportsAuto) {
+      node.dataset.apiVideoDurationAuto = "true";
+    } else if (!supportsAuto) {
+      node.dataset.apiVideoDurationAuto = "false";
+    }
+    const isAuto = supportsAuto && node.dataset.apiVideoDurationAuto === "true";
+    if (durationAutoInput) {
+      durationAutoInput.checked = isAuto;
+      durationAutoInput.disabled = durationLockedAuto;
+    }
+    durationInput.disabled = isAuto;
+    if (durationSlider) durationSlider.disabled = isAuto;
     const current = Number(node.dataset.apiVideoDuration);
-    const next = Number.isFinite(current) ? Math.max(range.min, Math.min(range.max, current)) : range.min;
+    const fallbackDuration = Number(profile?.duration?.default) || range.min;
+    const next = Number.isFinite(current) && current > 0
+      ? Math.max(range.min, Math.min(range.max, current))
+      : Math.max(range.min, Math.min(range.max, fallbackDuration));
     durationInput.value = String(next);
+    if (durationSlider) durationSlider.value = String(next);
     node.dataset.apiVideoDuration = String(next);
     const hint = durationField.querySelector(".canvas-api-video-duration-hint");
-    if (hint) hint.textContent = `${range.min}-${range.max} 秒`;
+    if (hint) hint.textContent = isAuto ? "模型自动选择时长" : `${range.min}-${range.max} 秒`;
   }
+
+  if (formatField) {
+    const formats = Array.isArray(controlsCfg.outputFormats) ? controlsCfg.outputFormats : [];
+    formatField.hidden = !formats.length;
+    if (formatSelect && formats.length) {
+      const nextFmt = formats.includes(node.dataset.apiVideoOutputFormat) ? node.dataset.apiVideoOutputFormat : formats[0];
+      formatSelect.value = nextFmt;
+      node.dataset.apiVideoOutputFormat = nextFmt;
+    }
+  }
+  if (seedField) seedField.hidden = !controlsCfg.seed;
+
+  const flagVisibility = [
+    [".canvas-api-video-flag-audio", Boolean(controlsCfg.generateAudio)],
+    [".canvas-api-video-flag-last-frame", Boolean(controlsCfg.returnLastFrame)],
+    [".canvas-api-video-flag-auto-route", Boolean(controlsCfg.supportsAutoSuffixRouting)],
+    [".canvas-api-video-flag-watermark", Boolean(controlsCfg.watermark)],
+    [".canvas-api-video-flag-web-search", Boolean(controlsCfg.webSearch)],
+  ];
+  let visibleFlags = 0;
+  for (const [selector, visible] of flagVisibility) {
+    const el = node.querySelector(selector);
+    if (el) el.hidden = !visible;
+    if (visible) visibleFlags += 1;
+  }
+  if (flagsField) flagsField.hidden = visibleFlags === 0;
+  if (externalRefsField) {
+    const showExternal = (!mediaPlan.supportsGenModes || genMode === "omni")
+      && Boolean(profile?.references?.maxVideos > 0 || profile?.references?.maxAudios > 0 || profile?.references?.maxImages > 1);
+    externalRefsField.hidden = !showExternal;
+    const isApimartPlatform = profile?.platform === "apimart";
+    const summaryTitle = externalRefsField.querySelector("summary");
+    const textarea = externalRefsField.querySelector("textarea");
+    if (summaryTitle) summaryTitle.textContent = isApimartPlatform ? "外部素材链接 / asset://（可选）" : "外部素材链接（可选）";
+    if (textarea) {
+      textarea.placeholder = isApimartPlatform
+        ? "支持 https:// 公网图/音/视频链接或 APIMart asset:// ID（每行一条）"
+        : "支持 https:// 公网图/音/视频链接（每行一条）";
+    }
+  }
+  if (moreGroup) {
+    const hasMore = [taskTypeField, formatField, seedField, externalRefsField].some(el => el && !el.hidden);
+    moreGroup.hidden = !hasMore;
+  }
+
+  if (constraintNote) {
+    const notes = [];
+    if (ratioLockedAdaptive) notes.push("当前模式已自动锁定画幅为「自适应」");
+    if (durationLockedAuto) notes.push("视频编辑模式已自动锁定为「智能时长」");
+    if (controlsCfg.localMediaUpload === "image-only" && (activeVideos.some(v => !v.external) || activeAudios.some(a => !a.external))) {
+      notes.push("APIMart 视频/音频参考需填写公网链接或 asset:// ID，本机音视频文件请改选 api.seedance.nz 等支持直传的站点");
+    }
+    constraintNote.textContent = notes.join("；");
+    constraintNote.hidden = !notes.length;
+  }
+
   const reference = node.querySelector(".canvas-api-video-reference");
   if (reference) {
-    const plan = getCanvasApiVideoReferencePlan(node), first = plan[0];
-    const extra = plan.filter(ref => ref.workflowOnly);
-    reference.textContent = first
-      ? `首帧参考：${first.pending ? "等待上游图片生成" : first.name || "已连接图片"}`
-        + (extra.length ? `。额外 ${extra.length} 张图片仅保留工作流关联，未传入模型；当前 API 视频通道仅支持 1 张首帧。` : "")
-      : "连接图片节点作为首帧";
-    reference.classList.toggle("has-reference", Boolean(plan.length));
+    const parts = [];
+    if (genMode === "t2v") {
+      reference.textContent = "文生视频模式：仅使用文字描述生成。";
+    } else if (mediaPlan.useFirstLast) {
+      const first = mediaPlan.effectiveFrames.first;
+      const last = genMode === "first_last" ? mediaPlan.effectiveFrames.last : null;
+      if (first) parts.push(`首帧：${first.pending ? "等待生成" : first.name || "图片1"}`);
+      if (last) parts.push(`尾帧：${last.pending ? "等待生成" : last.name || "图片2"}`);
+      reference.textContent = parts.length ? parts.join(" · ") : (genMode === "first_last" ? "首尾帧模式：请在下方添加首帧和尾帧图片。" : "图生视频模式：请在下方添加首帧图片。");
+    } else {
+      if (activeImages.length) parts.push(`${activeImages.length} 图`);
+      if (activeVideos.length) parts.push(`${activeVideos.length} 视频`);
+      if (activeAudios.length) parts.push(`${activeAudios.length} 音频`);
+      const overflowCount = mediaPlan.images.filter(r => r.workflowOnly).length
+        + mediaPlan.videos.filter(r => r.workflowOnly).length
+        + mediaPlan.audios.filter(r => r.workflowOnly).length;
+      if (parts.length) {
+        const tagHint = !mediaPlan.useFirstLast && (activeImages.length > 1 || activeVideos.length || activeAudios.length)
+          ? "（提示词可用 @图片1 / @视频1 / @音频1）"
+          : "";
+        reference.textContent = `参考素材：${parts.join(" · ")}${tagHint}`
+          + (overflowCount ? `；另有 ${overflowCount} 项超出上限仅作连线保留` : "");
+      } else if (mediaPlan.limits.maxVideos > 0 || mediaPlan.limits.maxAudios > 0) {
+        reference.textContent = `可连接图片（≤${mediaPlan.limits.maxImages}）、视频（≤${mediaPlan.limits.maxVideos}）或音频（≤${mediaPlan.limits.maxAudios}）`;
+      } else {
+        reference.textContent = "连接图片节点作为首帧";
+      }
+    }
+    reference.classList.toggle("has-reference", parts.length > 0);
   }
+  window.FloraGeneratorParameters?.sync?.(node);
   syncCanvasVideoDependencyStatus(node);
 }
 
@@ -7188,8 +7817,66 @@ async function runCanvasApiVideoNode(node, options) {
   const references = node.dataset.apiVideoTaskId ? { materials: [] } : await prepareCanvasPromptMaterials(node);
   if (references.error) { setCanvasH3Status(node, references.error, true); return; }
   const prompt = getCanvasGenerationPrompt(node, ownPrompt);
-  const frames = mergeCanvasPromptMaterials(references.materials, getCanvasApiVideoRefs(node), "image").slice(0, 1);
-  if (!prompt) {
+  const profile = getCanvasApiVideoProfile(node);
+  const mediaPlan = getCanvasApiVideoMediaPlan(node);
+  const genMode = mediaPlan.genMode;
+  const activeImages = mediaPlan.images.filter(ref => !ref.workflowOnly && ref.url && !ref.pending);
+  const activeVideos = mediaPlan.videos.filter(ref => !ref.workflowOnly && ref.url);
+  const activeAudios = mediaPlan.audios.filter(ref => !ref.workflowOnly && ref.url);
+  let frames = [];
+  let videoRefs = [];
+  let audioRefs = [];
+  let referenceMode = "";
+  let effectiveUseFirstLast = false;
+
+  if (genMode === "t2v") {
+    frames = [];
+    videoRefs = [];
+    audioRefs = [];
+    referenceMode = "t2v";
+    effectiveUseFirstLast = false;
+  } else if (genMode === "i2v") {
+    const first = mediaPlan.effectiveFrames.first;
+    if (!first?.url && !node.dataset.apiVideoTaskId) {
+      setCanvasH3Status(node, "图生视频模式请先上传或选择首帧图片。", true);
+      return;
+    }
+    frames = first?.url ? [{ ...first, inputRole: "first_frame" }] : [];
+    referenceMode = "first_last";
+    effectiveUseFirstLast = true;
+  } else if (genMode === "first_last") {
+    const first = mediaPlan.effectiveFrames.first;
+    const last = mediaPlan.effectiveFrames.last;
+    if (!first?.url && !node.dataset.apiVideoTaskId) {
+      setCanvasH3Status(node, "首尾帧模式请先上传或选择首帧图片。", true);
+      return;
+    }
+    frames = [
+      ...(first?.url ? [{ ...first, inputRole: "first_frame" }] : []),
+      ...(last?.url ? [{ ...last, inputRole: "last_frame" }] : []),
+    ];
+    referenceMode = "first_last";
+    effectiveUseFirstLast = true;
+  } else {
+    frames = mergeCanvasPromptMaterials(references.materials, activeImages, "image")
+      .slice(0, mediaPlan.limits.maxImages);
+    videoRefs = mergeCanvasPromptMaterials(references.materials, activeVideos, "video")
+      .slice(0, mediaPlan.limits.maxVideos);
+    audioRefs = mergeCanvasPromptMaterials(references.materials, activeAudios, "audio")
+      .slice(0, mediaPlan.limits.maxAudios);
+    const hasExplicitImageMention = references.materials.some(item => item.type === "image")
+      || /@(?:图(?:片)?|Image)\s*\d+/i.test(prompt);
+    effectiveUseFirstLast = Boolean(
+      genMode !== "omni"
+      && mediaPlan.useFirstLast
+      && !videoRefs.length && !audioRefs.length
+      && frames.length > 0 && frames.length <= 2
+      && !(mediaPlan.limits.maxImages > 1 && hasExplicitImageMention)
+    );
+    referenceMode = effectiveUseFirstLast ? "first_last" : "reference";
+  }
+  const allowEmptyPrompt = profile?.runtimeProtocol !== "cli:jimeng" && genMode !== "t2v" && frames.length > 0 && !videoRefs.length && !audioRefs.length;
+  if (!prompt && !allowEmptyPrompt && !node.dataset.apiVideoTaskId) {
     setCanvasH3Status(node, "请先输入视频描述", true);
     return;
   }
@@ -7206,19 +7893,41 @@ async function runCanvasApiVideoNode(node, options) {
   const resumableTaskId = String(node.dataset.apiVideoTaskId || "");
   setCanvasH3Status(node, resumableTaskId ? "正在查询已提交的视频任务..." : "正在提交任务...");
   try {
+    const durationValue = profile?.duration?.supportsAuto && node.dataset.apiVideoDurationAuto === "true"
+      ? -1
+      : (Number(node.dataset.apiVideoDuration) || undefined);
+    const seedRaw = String(node.dataset.apiVideoSeed || "").trim();
+    const seedValue = seedRaw !== "" && Number.isInteger(Number(seedRaw)) ? Number(seedRaw) : undefined;
+    const submitBody = {
+      prompt,
+      modelId,
+      boardId: String(canvasState.activeBoardId || ""),
+      nodeId: String(node.dataset.id || ""),
+      aspect_ratio: node.dataset.apiVideoRatio || "",
+      resolution: node.dataset.apiVideoResolution || "",
+      duration: durationValue,
+      reference_images: frames.map((item, idx) => ({
+        ...canvasH3ReferencePayload(item),
+        role: effectiveUseFirstLast ? (idx === 0 ? "first_frame" : "last_frame") : "reference_image",
+      })),
+      ...(videoRefs.length ? { reference_videos: videoRefs.map(canvasH3ReferencePayload) } : {}),
+      ...(audioRefs.length ? { reference_audios: audioRefs.map(canvasH3ReferencePayload) } : {}),
+      ...(profile?.controls?.generateAudio ? { generate_audio: node.dataset.apiVideoAudio !== "false" } : {}),
+      ...(profile?.controls?.outputFormats?.length && node.dataset.apiVideoOutputFormat ? { output_format: node.dataset.apiVideoOutputFormat } : {}),
+      ...(profile?.controls?.taskTypes?.length && (!mediaPlan.supportsGenModes || genMode === "omni") && node.dataset.apiVideoTaskType ? { omni_reference_task_type: node.dataset.apiVideoTaskType } : {}),
+      ...(profile?.controls?.seed && seedValue !== undefined ? { seed: seedValue } : {}),
+      ...(profile?.controls?.returnLastFrame ? { return_last_frame: node.dataset.apiVideoReturnLastFrame === "true" } : {}),
+      ...(profile?.controls?.watermark ? { watermark: node.dataset.apiVideoWatermark === "true" } : {}),
+      ...(profile?.controls?.webSearch ? { web_search: node.dataset.apiVideoWebSearch === "true" } : {}),
+      ...(profile?.controls?.supportsAutoSuffixRouting ? { auto_route_suffix: node.dataset.apiVideoAutoRoute !== "false" } : {}),
+      ...(referenceMode ? { reference_mode: referenceMode } : {}),
+    };
     const response = resumableTaskId
       ? await fetch(`${API_VIDEO_API_URL}/${encodeURIComponent(resumableTaskId)}/resume`, { method: "POST" })
       : await fetch(API_VIDEO_API_URL, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          prompt,
-          modelId,
-          aspect_ratio: node.dataset.apiVideoRatio || "",
-          resolution: node.dataset.apiVideoResolution || "",
-          duration: Number(node.dataset.apiVideoDuration) || undefined,
-          reference_images: frames.map(canvasH3ReferencePayload),
-        }),
+        body: JSON.stringify(submitBody),
       });
     guard?.assertActive();
     const data = await response.json().catch(() => ({}));
@@ -7227,27 +7936,36 @@ async function runCanvasApiVideoNode(node, options) {
     const taskId = String(data.task_id || resumableTaskId || "");
     if (taskId) {
       node.dataset.apiVideoTaskId = taskId;
+      syncCanvasNodeModel(node);
       scheduleCanvasSave();
+      flushCanvasSave();
     }
     const videos = Array.isArray(data.videos) && data.videos.length
       ? data.videos
       : (await waitForCanvasApiVideoTask(node, taskId, guard)).videos || [];
     guard?.assertActive();
-    if (!deliverCanvasApiVideoResult(node, videos, prompt)) throw new Error("任务成功，但没有返回视频文件。");
+    if (!deliverCanvasApiVideoResult(node, videos, prompt, { taskId })) throw new Error("任务成功，但没有返回视频文件。");
     delete node.dataset.apiVideoTaskId;
     stopCanvasApiVideoWatch(taskId);
+    syncCanvasNodeModel(node);
     scheduleCanvasSave();
   } catch (error) {
     if (String(error?.code || "") === "video_task_pending") {
       setCanvasH3Status(node, String(error.message || ""), false);
-      watchCanvasApiVideoTask(node);
+      watchCanvasApiVideoTask(node, 4000);
     } else if (/没有找到这个视频任务/.test(String(error?.message || ""))) {
       // 任务记录过了保留期才会真的查不到，这时清掉旧编号并说明原因，
       // 而不是留一个点了也没用的按钮。
       delete node.dataset.apiVideoTaskId;
       setCanvasH3Status(node, "原任务记录已过期，需要重新生成视频。", true);
+      scheduleCanvasSave();
+    } else if (error?.terminalFailure === true) {
+      delete node.dataset.apiVideoTaskId;
+      setCanvasH3Status(node, `失败：${error.message}`, true);
+      scheduleCanvasSave();
     } else {
       setCanvasH3Status(node, `失败：${error.message}`, true);
+      if (node.dataset.apiVideoTaskId) watchCanvasApiVideoTask(node, 6000);
     }
   } finally {
     if (runButton) {
@@ -7270,7 +7988,16 @@ async function waitForCanvasApiVideoTask(node, taskId, guard = null) {
     lastMessage = String(task.message || "");
     setCanvasH3Status(node, `${lastMessage || "正在生成..."}${Number.isFinite(Number(task.progress)) ? ` · ${Math.round(Number(task.progress))}%` : ""}`);
     if (task.status === "success") return task;
-    if (task.status === "failed") throw new Error(task.error || task.message || "视频生成失败。");
+    if (task.status === "failed") {
+      const err = new Error(task.error || task.message || "视频生成失败。");
+      err.terminalFailure = task.terminalFailure !== false;
+      throw err;
+    }
+    if (task.status === "pending" && task.error) {
+      const pending = new Error(task.message || task.error);
+      pending.code = "video_task_pending";
+      throw pending;
+    }
     await new Promise((resolve) => setTimeout(resolve, 2000));
   }
   // The waiting window closed while the upstream task still exists, so this is a
@@ -7280,7 +8007,8 @@ async function waitForCanvasApiVideoTask(node, taskId, guard = null) {
   throw pending;
 }
 
-const CANVAS_API_VIDEO_WATCH_MS = 30000;
+const CANVAS_API_VIDEO_WATCH_MS = 3000;
+const CANVAS_API_VIDEO_WATCH_PENDING_MS = 8000;
 
 function stopCanvasApiVideoWatch(taskId) {
   const id = String(taskId || "");
@@ -7290,8 +8018,7 @@ function stopCanvasApiVideoWatch(taskId) {
   canvasApiVideoWatchers.delete(id);
 }
 
-// 即梦高峰排队可以持续十几个小时，所以节点不能只等一两分钟：结果出来时由这个
-// 慢速跟进把视频自动收进节点，用户不需要盯着，也不需要重新生成。
+// 后台跟进已提交的视频任务：无论用户离开画布还是重启 BenDo，只要任务完成就会自动落回节点并保存。
 function watchCanvasApiVideoTask(node, delayMs = CANVAS_API_VIDEO_WATCH_MS) {
   const taskId = String(node?.dataset?.apiVideoTaskId || "");
   if (!taskId || canvasApiVideoWatchers.has(taskId)) return;
@@ -7312,28 +8039,48 @@ function watchCanvasApiVideoTask(node, delayMs = CANVAS_API_VIDEO_WATCH_MS) {
     if (String(node.dataset.apiVideoTaskId || "") !== taskId) return;
     if (task?.status === "success" && Array.isArray(task.videos) && task.videos.length) {
       delete node.dataset.apiVideoTaskId;
-      deliverCanvasApiVideoResult(node, task.videos, node.dataset.apiVideoPrompt || "");
+      deliverCanvasApiVideoResult(node, task.videos, task.prompt || node.dataset.apiVideoPrompt || "", { taskId });
       syncCanvasApiVideoRunButton(node);
+      syncCanvasNodeModel(node);
       scheduleCanvasSave();
       return;
     }
-    if (task?.status === "failed") {
+    if (task?.status === "failed" && task.terminalFailure !== false) {
       delete node.dataset.apiVideoTaskId;
       syncCanvasApiVideoRunButton(node);
       setCanvasH3Status(node, `失败：${task.error || task.message || "视频生成失败。"}`, true);
+      syncCanvasNodeModel(node);
       scheduleCanvasSave();
       return;
     }
-    if (task?.message) setCanvasH3Status(node, String(task.message));
-    entry.timer = window.setTimeout(tick, CANVAS_API_VIDEO_WATCH_MS);
+    if (task?.status === "pending" && !canvasApiVideoAutoResumed.has(taskId)) {
+      canvasApiVideoAutoResumed.add(taskId);
+      fetch(`${API_VIDEO_API_URL}/${encodeURIComponent(taskId)}/resume`, { method: "POST" }).catch(() => {});
+    }
+    if (task?.message) {
+      const pct = Number.isFinite(Number(task.progress)) && Number(task.progress) > 0 ? ` · ${Math.round(Number(task.progress))}%` : "";
+      setCanvasH3Status(node, `${String(task.message)}${pct}`);
+    }
+    const nextDelay = task?.status === "running" ? CANVAS_API_VIDEO_WATCH_MS : CANVAS_API_VIDEO_WATCH_PENDING_MS;
+    entry.timer = window.setTimeout(tick, nextDelay);
     canvasApiVideoWatchers.set(taskId, entry);
   };
-  entry.timer = window.setTimeout(tick, Math.max(1000, Number(delayMs) || CANVAS_API_VIDEO_WATCH_MS));
+  entry.timer = window.setTimeout(tick, Math.max(800, Number(delayMs) || CANVAS_API_VIDEO_WATCH_MS));
 }
 
-function deliverCanvasApiVideoResult(node, videos, prompt = "") {
+function deliverCanvasApiVideoResult(node, videos, prompt = "", options = {}) {
   const videoUrl = (Array.isArray(videos) ? videos : [videos]).filter(Boolean)[0];
   if (!videoUrl) return false;
+  const taskId = String(options.taskId || node.dataset.apiVideoTaskId || "").trim();
+  const existingHistory = window.FloraGenerationHistory?.serialize?.(node)?.generationHistory || [];
+  const alreadyPresent = existingHistory.some((item) => (
+    (taskId && String(item?.id || "") === taskId)
+    || String(item?.src || "") === videoUrl
+  ));
+  if (alreadyPresent) {
+    setCanvasH3Status(node, "生成完成");
+    return true;
+  }
   const result = {
     src: videoUrl,
     name: `API 视频 ${new Date().toLocaleString()}.mp4`,
@@ -7342,10 +8089,77 @@ function deliverCanvasApiVideoResult(node, videos, prompt = "") {
     createdAt: new Date().toISOString(),
   };
   applyCanvasGenerationHistoryItem(node, { ...result, kind: "video" });
-  window.FloraGenerationHistory?.add(node, { ...result, id: node.dataset.apiVideoTaskId || createId(), kind: "video", prompt, model: node.dataset.apiVideoModel || "" });
+  window.FloraGenerationHistory?.add(node, { ...result, id: taskId || createId(), kind: "video", prompt, model: node.dataset.apiVideoModel || "" });
   setCanvasH3Status(node, "生成完成");
-  CanvasGenerationSound.playComplete(node, `video:${node.dataset.apiVideoTaskId || createId()}`);
+  if (!options.silent) CanvasGenerationSound.playComplete(node, `video:${taskId || createId()}`);
   return true;
+}
+
+async function reconcileCanvasApiVideoTasks(boardId) {
+  const targetBoardId = String(boardId || canvasState.activeBoardId || "").trim();
+  if (!targetBoardId) return;
+  let tasks = [];
+  try {
+    const response = await fetch(`${API_VIDEO_API_URL}/tasks?boardId=${encodeURIComponent(targetBoardId)}`);
+    if (!response.ok) return;
+    const data = await response.json().catch(() => ({}));
+    tasks = Array.isArray(data.tasks) ? data.tasks : [];
+  } catch {
+    return;
+  }
+  if (!tasks.length || String(canvasState.activeBoardId || "") !== targetBoardId) return;
+  let touched = false;
+  for (const task of tasks) {
+    if (!task?.id) continue;
+    let node = null;
+    if (task.nodeId) {
+      node = document.querySelector(`#canvasPlane .canvas-node-video-api[data-id="${CSS.escape(task.nodeId)}"]`);
+      if (!node && typeof ensureCanvasNodeMounted === "function" && canvasVirtualStore?.getModel?.(task.nodeId)?.kind === "video-api") {
+        node = ensureCanvasNodeMounted(task.nodeId);
+      }
+    }
+    if (!node) {
+      node = document.querySelector(`#canvasPlane .canvas-node-video-api[data-api-video-task-id="${CSS.escape(task.id)}"]`);
+    }
+    if (!node || !node.classList.contains("canvas-node-video-api")) continue;
+    if (task.status === "success" && Array.isArray(task.videos) && task.videos.length) {
+      const existingHistory = window.FloraGenerationHistory?.serialize?.(node)?.generationHistory || [];
+      const alreadyHas = existingHistory.some((item) => (
+        String(item?.id || "") === String(task.id)
+        || task.videos.includes(String(item?.src || ""))
+      ));
+      const hadPendingId = String(node.dataset.apiVideoTaskId || "") === String(task.id);
+      if (!alreadyHas) {
+        deliverCanvasApiVideoResult(node, task.videos, task.prompt || node.dataset.apiVideoPrompt || "", { taskId: task.id, silent: true });
+        touched = true;
+      }
+      if (hadPendingId) {
+        delete node.dataset.apiVideoTaskId;
+        stopCanvasApiVideoWatch(task.id);
+        syncCanvasApiVideoRunButton(node);
+        touched = true;
+      }
+      if (touched) syncCanvasNodeModel(node);
+    } else if (task.status === "running" || task.status === "pending") {
+      if (String(node.dataset.apiVideoTaskId || "") !== String(task.id)) {
+        node.dataset.apiVideoTaskId = String(task.id);
+        syncCanvasApiVideoRunButton(node);
+        syncCanvasNodeModel(node);
+        touched = true;
+      }
+      const pct = Number.isFinite(Number(task.progress)) && Number(task.progress) > 0 ? ` · ${Math.round(Number(task.progress))}%` : "";
+      setCanvasH3Status(node, `${task.message || "正在恢复视频任务..."}${pct}`);
+      watchCanvasApiVideoTask(node, 1200);
+    } else if (task.status === "failed" && task.terminalFailure === true && String(node.dataset.apiVideoTaskId || "") === String(task.id)) {
+      delete node.dataset.apiVideoTaskId;
+      stopCanvasApiVideoWatch(task.id);
+      syncCanvasApiVideoRunButton(node);
+      setCanvasH3Status(node, `失败：${task.error || task.message || "视频生成失败。"}`, true);
+      syncCanvasNodeModel(node);
+      touched = true;
+    }
+  }
+  if (touched && !isActiveCanvasBoardReadOnly()) scheduleCanvasSave();
 }
 
 /* --------------------------------------------------------------------------
@@ -16112,9 +16926,27 @@ function getCanvasH3ConnectionCapacity(sourceNode, targetNode, output, sourcePor
 // remain explicit workflow associations and are never passed as model input.
 function getCanvasApiVideoConnectionCapacity(sourceNode, targetNode, output, sourcePort = "output", sourceId = sourceNode?.dataset.id || "") {
   if (!targetNode?.classList.contains("canvas-node-video-api")) return { ok: true };
+  const profile = getCanvasApiVideoProfile(targetNode);
+  const maxImages = Math.max(1, Number(profile?.references?.maxImages ?? 1));
+  const maxVideos = Math.max(0, Number(profile?.references?.maxVideos ?? 0));
+  const maxAudios = Math.max(0, Number(profile?.references?.maxAudios ?? 0));
   const targetId = targetNode.dataset.id || "";
-  const incomingImages = getCanvasIncomingItems(targetId, { from: sourceId, fromPort: sourcePort })
-    .filter((item) => item.type === "image" && item.url).length
+  const incoming = getCanvasIncomingItems(targetId, { from: sourceId, fromPort: sourcePort });
+  if (output.type === "video") {
+    if (!maxVideos) return { ok: false, message: "当前所选视频模型不支持参考视频输入；请切换 Seedance 2.0 / 2.5 模型。" };
+    const count = incoming.filter((item) => item.type === "video" && item.url).length;
+    return count + 1 <= maxVideos
+      ? { ok: true, message: "已连接，视频会作为多模态参考视频。" }
+      : { ok: false, message: `当前视频模型最多支持 ${maxVideos} 个参考视频。` };
+  }
+  if (output.type === "audio") {
+    if (!maxAudios) return { ok: false, message: "当前所选视频模型不支持参考音频输入；请切换 Seedance 2.0 / 2.5 模型。" };
+    const count = incoming.filter((item) => item.type === "audio" && item.url).length;
+    return count + 1 <= maxAudios
+      ? { ok: true, message: "已连接，音频会作为多模态参考音频。" }
+      : { ok: false, message: `当前视频模型最多支持 ${maxAudios} 段参考音频。` };
+  }
+  const incomingImages = incoming.filter((item) => item.type === "image" && item.url).length
     + getCanvasPendingImageReferenceIds(targetId, { from: sourceId, fromPort: sourcePort }).length;
   const additional = output.type === "generator" && (sourceNode.classList.contains("canvas-node-image") || sourceNode.classList.contains("canvas-node-comfy"))
     ? 1 : output.type === "image" ? 1 : output.type === "group" || output.type === "images"
@@ -16122,9 +16954,9 @@ function getCanvasApiVideoConnectionCapacity(sourceNode, targetNode, output, sou
     : output.type === "assets" ? (output.assets || []).filter((item) => item.kind === "image" && item.src).length
     : 0;
   if (!additional) return { ok: true };
-  return incomingImages + additional <= 1
+  return incomingImages + additional <= maxImages
     ? { ok: true }
-    : { ok: true, message: "已保留工作流关联；当前 API 视频通道仅提交第一张首帧，其余图片未传入模型。" };
+    : { ok: true, message: `已保留工作流关联；当前模型最多传入 ${maxImages} 张参考图，超出部分未传入模型。` };
 }
 
 // Imagine takes up to four references and blend takes two to four, so the port
@@ -16165,9 +16997,9 @@ function getCanvasConnectionCompatibility(sourceNode, targetNode, output, option
   const sourcePort = String(options.sourcePort || "output");
   let assetsTargetKind = "";
   if (output.type === "assets") {
-    assetsTargetKind = targetNode.classList.contains("canvas-node-minimax-h3") ? "video-generator"
-      : targetNode.classList.contains("canvas-node-video-api") ? "image"
-        : targetNode.classList.contains("canvas-node-image") && targetNode.dataset.uploadOnly !== "true" && !targetNode.dataset.imageSrc
+    assetsTargetKind = targetNode.classList.contains("canvas-node-minimax-h3") || targetNode.classList.contains("canvas-node-video-api")
+      ? "video-generator"
+      : targetNode.classList.contains("canvas-node-image") && targetNode.dataset.uploadOnly !== "true" && !targetNode.dataset.imageSrc
           ? "image" : ["canvas-node-midjourney", "canvas-node-llm", "canvas-node-text", "canvas-node-comfy", "canvas-node-loop"]
             .some((kind) => targetNode.classList.contains(kind)) ? "image" : "";
     if (!assetsTargetKind) return { ok: false, message: "素材合集不能连接到这个节点。" };
@@ -16269,9 +17101,12 @@ function getCanvasConnectionCompatibility(sourceNode, targetNode, output, option
       return { ok: true, message: "已连接视频来源和输出节点。" };
     }
     if (targetNode.classList.contains("canvas-node-asset-collection")) return { ok: true, message: "已连接素材合集。" };
+    if (targetNode.classList.contains("canvas-node-video-api")) {
+      return { ok: true, message: apiVideoCapacity.message || `已连接，${output.type === "video" ? "视频" : "音频"}会作为视频生成参考素材。` };
+    }
     return targetNode.classList.contains("canvas-node-minimax-h3")
       ? { ok: true, message: `已连接，${output.type === "video" ? "视频" : "音频"}会作为 H3 参考素材。` }
-      : { ok: false, message: "视频和音频素材目前只能连接到 MiniMax H3 节点。" };
+      : { ok: false, message: "视频和音频素材目前只能连接到视频生成节点或素材合集。" };
   }
   return { ok: false, message: "这种节点暂不支持连接。" };
 }
@@ -16347,12 +17182,20 @@ function canvasPromptMaterialCompatibility(target, type) {
     accepted = ["image", "video", "audio"].filter(media => limits[`${media}s`] > 0);
     if (target.dataset.minimaxH3Model === "h3-commerce") accepted = ["image"];
     else accepted.push("text");
+  } else if (kind === "video-api") {
+    const refs = getCanvasApiVideoProfile(target)?.references || {};
+    accepted = ["text"];
+    if (Math.max(0, Number(refs.maxImages ?? 1)) > 0) accepted.push("image");
+    if (Math.max(0, Number(refs.maxVideos ?? 0)) > 0) accepted.push("video");
+    if (Math.max(0, Number(refs.maxAudios ?? 0)) > 0) accepted.push("audio");
   } else if (kind === "audio-generator") {
     accepted = window.CanvasAudioGenerator?.acceptsAudioReference?.(target) ? ["text", "audio"] : ["text"];
   } else if (["text", "llm"].includes(kind)) accepted = ["image", "text"];
-  else if (["image", "comfy", "video-api", "midjourney"].includes(kind)) accepted = ["image", "text"];
-  const message = kind === "image" ? "图片生成当前仅接受图片参考。" :
-    `当前节点或模式不接受${CANVAS_PROMPT_MEDIA_LABELS[type] || "此类"}参考。`;
+  else if (["image", "comfy", "midjourney"].includes(kind)) accepted = ["image", "text"];
+  const message = kind === "image" ? "图片生成当前仅接受图片参考。"
+    : kind === "video-api"
+      ? `当前视频模型不支持${CANVAS_PROMPT_MEDIA_LABELS[type] || "此类"}参考，请切换支持多模态参考的视频模型。`
+      : `当前节点或模式不接受${CANVAS_PROMPT_MEDIA_LABELS[type] || "此类"}参考。`;
   return { ok: accepted.includes(type), message };
 }
 
@@ -16360,11 +17203,18 @@ function canvasPromptMaterialLimit(target, type) {
   if (type === "text") return Infinity;
   const kind = getCanvasNodeKind(target);
   if (kind === "minimax-h3") return target.dataset.minimaxH3Model === "h3-commerce" ? 4 : getCanvasH3Mode(target).limits[`${type}s`];
+  if (kind === "video-api") {
+    const refs = getCanvasApiVideoProfile(target)?.references || {};
+    if (type === "image") return Math.max(0, Number(refs.maxImages ?? 1));
+    if (type === "video") return Math.max(0, Number(refs.maxVideos ?? 0));
+    if (type === "audio") return Math.max(0, Number(refs.maxAudios ?? 0));
+    return Infinity;
+  }
   if (kind === "comfy") {
     const mode = target.querySelector(".canvas-comfy-mode")?.value || target.dataset.comfyMode || "qwen-image21";
     return mode === "qwen-image21" ? 8 : mode === "shoe-swap" ? 2 : 1;
   }
-  if (kind === "video-api" || kind === "audio-generator") return 1;
+  if (kind === "audio-generator") return 1;
   if (kind === "image" || kind === "midjourney") return 4;
   return Infinity;
 }
@@ -17555,9 +18405,16 @@ function getCanvasIncomingReferenceMaterials(nodeId) {
     }));
     return sortCanvasReferenceItems([...incoming.filter(item => !["text", "llm"].includes(item.type)), ...textRefs], getCanvasNodeRefOrder(node));
   }
-  return node?.classList.contains("canvas-node-video-api")
-    ? [...getCanvasApiVideoReferencePlan(node), ...incoming.filter(item => item.type !== "image")]
-    : incoming;
+  if (node?.classList.contains("canvas-node-video-api")) {
+    const plan = getCanvasApiVideoMediaPlan(node);
+    return [
+      ...plan.images,
+      ...plan.videos,
+      ...plan.audios,
+      ...incoming.filter(item => !["image", "video", "audio"].includes(item.type)),
+    ];
+  }
+  return incoming;
 }
 
 function getCanvasH3ConnectedTexts(node) {
@@ -21114,7 +21971,7 @@ function unmountCanvasVirtualNode(id, node, { preserveModel = true } = {}) {
   window.FloraNodeTags?.unmount(node);
   window.CanvasFloraNodeShell?.unmount?.(node);
   window.CanvasAudioGenerator?.unmount?.(node);
-  node.querySelectorAll(".canvas-node-model").forEach(releaseCanvasImageModelPicker);
+  node.querySelectorAll(".canvas-node-model, .canvas-api-video-model").forEach(releaseCanvasImageModelPicker);
   node.querySelectorAll('video,audio').forEach(media => {
     media.pause?.(); media.removeAttribute('src');
     media.querySelectorAll('source').forEach(source => source.removeAttribute('src'));
@@ -21223,11 +22080,13 @@ function clearCanvasPlane({ preserveTextures = false } = {}) {
     window.CanvasAudioGenerator?.unmount?.(node);
     window.FloraNodeTags?.unmount(node);
     window.CanvasFloraNodeShell?.unmount?.(node);
-    node.querySelectorAll(".canvas-node-model").forEach(releaseCanvasImageModelPicker);
+    node.querySelectorAll(".canvas-node-model, .canvas-api-video-model").forEach(releaseCanvasImageModelPicker);
     node.remove();
   });
   canvasVirtualStore.clear();
-  canvasSceneLayer?.clear();
+  if (!preserveTextures) {
+    canvasSceneLayer?.clear();
+  }
   canvasSceneInteractionSequence += 1;
   canvasSceneNodeRequests.clear();
   for (const entry of canvasSceneTextureCache.values()) {
@@ -21237,19 +22096,18 @@ function clearCanvasPlane({ preserveTextures = false } = {}) {
   if (!preserveTextures) {
     canvasSceneTextureCache.clear();
     canvasImageDimensions.clear();
+    canvasSceneVisibleTextureKeys.clear();
   } else {
     for (const [key, entry] of canvasSceneTextureCache) {
       if (entry?.state !== "ready") canvasSceneTextureCache.delete(key);
     }
-    while (canvasSceneTextureCache.size > 512) {
-      const oldest = canvasSceneTextureCache.keys().next().value;
-      if (!oldest) break;
-      canvasSceneTextureCache.delete(oldest);
-    }
+    evictCanvasSceneTextures();
   }
   canvasSceneOriginalDemand.clear();
   canvasConnectionPortPointCache.clear();
-  document.querySelector("#infiniteCanvas")?.classList.remove("has-scene-layer");
+  if (!preserveTextures) {
+    document.querySelector("#infiniteCanvas")?.classList.remove("has-scene-layer");
+  }
   canvasPersistedNodes.clear();
   canvasPersistedConnections.clear();
   canvasOverviewMap.clear();
@@ -21389,6 +22247,20 @@ function serializeCanvasNode(node) {
       base.apiVideoRatio = node.dataset.apiVideoRatio || "";
       base.apiVideoResolution = node.dataset.apiVideoResolution || "";
       base.apiVideoDuration = Number(node.dataset.apiVideoDuration || 0);
+      base.apiVideoDurationAuto = node.dataset.apiVideoDurationAuto === "true";
+      base.apiVideoAudio = node.dataset.apiVideoAudio !== "false";
+      base.apiVideoTaskType = node.dataset.apiVideoTaskType || "auto";
+      base.apiVideoOutputFormat = node.dataset.apiVideoOutputFormat || "mp4";
+      base.apiVideoSeed = node.dataset.apiVideoSeed || "";
+      base.apiVideoReturnLastFrame = node.dataset.apiVideoReturnLastFrame === "true";
+      base.apiVideoWatermark = node.dataset.apiVideoWatermark === "true";
+      base.apiVideoWebSearch = node.dataset.apiVideoWebSearch === "true";
+      base.apiVideoAutoRoute = node.dataset.apiVideoAutoRoute !== "false";
+      base.apiVideoImageMode = node.dataset.apiVideoImageMode || "first_last";
+      base.apiVideoGenMode = node.dataset.apiVideoGenMode || "";
+      base.apiVideoFirstFrame = node.dataset.apiVideoFirstFrame || "";
+      base.apiVideoLastFrame = node.dataset.apiVideoLastFrame || "";
+      base.apiVideoExternalRefs = node.dataset.apiVideoExternalRefs || "";
       base.apiVideoTaskId = node.dataset.apiVideoTaskId || "";
     } else if (base.kind === "midjourney") {
       base.midjourneyOperation = readCanvasMidjourneyOperation(node);
@@ -21530,7 +22402,8 @@ function syncCanvasNodeNameFromModel(node, model) {
   }
 }
 
-function applyCanvasOperationLocally(operation) {
+function applyCanvasOperationLocally(operation, { batch = false } = {}) {
+  const dirty = { stacked: false, connections: false, virtualize: false };
   const entityId = String(operation.entityId || operation.after?.id || operation.before?.id || "");
   if (operation.type === "node.delete") {
     canvasState.selectedIds.delete(entityId);
@@ -21542,11 +22415,33 @@ function applyCanvasOperationLocally(operation) {
       canvasPagedStore.setMounted(entityId, null);
     }
     canvasRepresentation?.ui.delete(entityId);
+    invalidateCanvasRepresentationPortCache(entityId);
+    dirty.connections = true;
   } else if (operation.type === "node.upsert" && operation.after) {
     const representation = canvasPagedStore.getMounted(entityId);
     const mounted = getCanvasNode(entityId);
-    if (representation?.dataset.virtualLevel === 'light') canvasVirtualizer.unmountId(entityId);
-    if (mounted) {
+    if (representation?.dataset.virtualLevel === 'light') {
+      const sameKind = !operation.before?.kind || !operation.after.kind || operation.before.kind === operation.after.kind;
+      if (sameKind) {
+        ["x", "y", "width", "height", "zOrder"].forEach((field) => {
+          if (operation.after[field] !== undefined) representation.dataset[field] = String(operation.after[field]);
+        });
+        representation.dataset.nodeLabelId = String(operation.after.nodeLabelId || "");
+        if (representation.dataset.floraNode === "true" && Number(operation.after.width) > 0 && Number(operation.after.height) > 0) {
+          representation.style.setProperty("--flora-node-width", `${operation.after.width}px`);
+          representation.style.setProperty("--flora-node-height", `${operation.after.height}px`);
+        }
+        applyCanvasNodeSize(representation);
+        updateCanvasNodePosition(representation);
+        representation.paintLightVisual?.();
+        invalidateCanvasRepresentationPortCache(entityId);
+        dirty.stacked = true;
+        dirty.connections = true;
+      } else {
+        canvasVirtualizer.unmountId(entityId);
+        dirty.virtualize = true;
+      }
+    } else if (mounted) {
       if (operation.after.productionWorkflow) {
         window.CanvasScriptProduction?.hydrate(mounted, operation.after);
         window.CanvasScriptProduction?.decorate(mounted);
@@ -21592,16 +22487,24 @@ function applyCanvasOperationLocally(operation) {
       ["x", "y", "width", "height", "zOrder"].forEach((field) => {
         if (operation.after[field] !== undefined) mounted.dataset[field] = String(operation.after[field]);
       });
-      if (operation.after.kind === 'group') applyCanvasNodeSize(mounted);
+      if (mounted.dataset.floraNode === "true" && Number(operation.after.width) > 0 && Number(operation.after.height) > 0) {
+        mounted.style.setProperty("--flora-node-width", `${operation.after.width}px`);
+        mounted.style.setProperty("--flora-node-height", `${operation.after.height}px`);
+      }
+      if (operation.after.kind === 'group' || operation.after.mediaSizeMode === 'manual') applyCanvasNodeSize(mounted);
       if (operation.after.text !== undefined) {
         setCanvasTextValue(mounted, operation.after.text, { richHtml: operation.after.textRichHtml, preserveEditing: false });
         window.FloraGenerationHistory?.hydrate(mounted, operation.after.generationHistory || [],
           operation.after.currentGenerationId, operation.after.imageGenerationSnapshots);
       }
       updateCanvasNodePosition(mounted);
-      syncCanvasNodeStacking();
+      invalidateCanvasRepresentationPortCache(entityId);
+      dirty.stacked = true;
+      dirty.connections = true;
     } else {
-      canvasVirtualizer.schedule();
+      invalidateCanvasRepresentationPortCache(entityId);
+      dirty.virtualize = true;
+      dirty.connections = true;
     }
   } else if (operation.type === "board.patch" && operation.after?.labelDefinitions !== undefined) {
     window.FloraNodeTags?.setDefinitions(operation.after.labelDefinitions);
@@ -21614,13 +22517,18 @@ function applyCanvasOperationLocally(operation) {
       const edge = operation.after || operation.before;
       if (edge?.to) updateCanvasNodeRefs(getCanvasNode(edge.to));
     }
-    scheduleCanvasConnectionRender();
+    dirty.connections = true;
   }
   if (operation.type === "node.upsert" && operation.after) syncCanvasOverviewNode(operation.after);
   else if (operation.type === "node.delete") removeCanvasOverviewNode(operation.entityId || operation.before?.id);
+  if (batch) return dirty;
+  if (dirty.stacked) syncCanvasNodeStacking();
+  if (dirty.virtualize) canvasVirtualizer.schedule();
+  if (dirty.connections) scheduleCanvasConnectionRender();
   scheduleCanvasSceneRender();
   scheduleCanvasMinimapRender();
   dispatchCanvasSelectionChange();
+  return dirty;
 }
 
 function stageCanvasOperation(operation, options = {}) {
@@ -22064,6 +22972,42 @@ function focusCanvasOnWorldPoint(worldX, worldY) {
   applyCanvasTransform({ saveViewport: true });
 }
 
+const canvasCollabViewportSize = { width: 0, height: 0, observer: null, target: null };
+let canvasCollabEdgeFrame = 0;
+
+function getCachedCollabViewportSize(viewport) {
+  if (!viewport) return { width: window.innerWidth || 1280, height: window.innerHeight || 720 };
+  if (canvasCollabViewportSize.target !== viewport) {
+    canvasCollabViewportSize.observer?.disconnect();
+    canvasCollabViewportSize.target = viewport;
+    canvasCollabViewportSize.width = viewport.clientWidth || window.innerWidth || 1280;
+    canvasCollabViewportSize.height = viewport.clientHeight || window.innerHeight || 720;
+    if (typeof ResizeObserver === "function") {
+      canvasCollabViewportSize.observer = new ResizeObserver((entries) => {
+        const box = entries[0]?.contentRect;
+        if (box && box.width > 0 && box.height > 0) {
+          canvasCollabViewportSize.width = Math.round(box.width);
+          canvasCollabViewportSize.height = Math.round(box.height);
+        }
+      });
+      canvasCollabViewportSize.observer.observe(viewport);
+    }
+  }
+  if (!(canvasCollabViewportSize.width > 0 && canvasCollabViewportSize.height > 0)) {
+    canvasCollabViewportSize.width = viewport.clientWidth || window.innerWidth || 1280;
+    canvasCollabViewportSize.height = viewport.clientHeight || window.innerHeight || 720;
+  }
+  return { width: canvasCollabViewportSize.width, height: canvasCollabViewportSize.height };
+}
+
+function scheduleCanvasCollabEdgeUpdate() {
+  if (canvasCollabEdgeFrame) return;
+  canvasCollabEdgeFrame = requestAnimationFrame(() => {
+    canvasCollabEdgeFrame = 0;
+    updateCanvasCollabEdgeIndicators(Date.now());
+  });
+}
+
 function updateCanvasCollabEdgeIndicators(now = Date.now()) {
   const edgeLayer = canvasCollabEdgeLayer();
   if (!edgeLayer) return;
@@ -22072,8 +23016,9 @@ function updateCanvasCollabEdgeIndicators(now = Date.now()) {
     edgeLayer.classList.add("is-idle");
     return;
   }
-  const vw = Math.max(1, viewport.clientWidth || window.innerWidth || 1280);
-  const vh = Math.max(1, viewport.clientHeight || window.innerHeight || 720);
+  const size = getCachedCollabViewportSize(viewport);
+  const vw = Math.max(1, size.width);
+  const vh = Math.max(1, size.height);
   const compact = vw <= 768;
   const margins = { left: compact ? 10 : 16, right: compact ? 10 : 16, top: compact ? 64 : 72, bottom: 58 };
   const ttl = Number(window.CanvasCollabClient?.CURSOR_TTL_MS) || 6000;
@@ -22137,6 +23082,8 @@ function pruneCanvasCollabCursors(now = Date.now()) {
   updateCanvasCollabEdgeIndicators(now);
 }
 
+const COLLAB_CURSOR_POINTER_SVG = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4.037 4.688a.495.495 0 0 1 .651-.651l16 6.5a.5.5 0 0 1-.063.947l-6.124 1.58a2 2 0 0 0-1.438 1.435l-1.579 6.126a.5.5 0 0 1-.947.063z"/></svg>';
+
 function renderCanvasCollabCursor(cursor) {
   const layer = canvasCollabCursorLayer();
   if (!layer) return;
@@ -22149,7 +23096,7 @@ function renderCanvasCollabCursor(cursor) {
     element.style.setProperty("--collab-hue", hue);
     const dot = document.createElement("i");
     dot.className = "canvas-collab-cursor-dot";
-    dot.innerHTML = '<i data-lucide="mouse-pointer-2"></i>';
+    dot.innerHTML = COLLAB_CURSOR_POINTER_SVG;
     const name = document.createElement("span");
     name.className = "canvas-collab-cursor-name";
     element.append(dot, name);
@@ -22206,18 +23153,22 @@ function renderCanvasCollabCursor(cursor) {
   entry.x = Number(cursor.x) || 0;
   entry.y = Number(cursor.y) || 0;
   entry.seenAt = cursor.seenAt;
-  entry.element.dataset.nodeId = cursor.nodeId || "";
-  entry.element.classList.toggle("is-over-node", Boolean(cursor.nodeId));
-  entry.element.style.transform = `translate(${entry.x}px, ${entry.y}px) scale(var(--collab-inverse-scale, 1))`;
-  window.lucide?.createIcons({ attrs: { "aria-hidden": "true", "stroke-width": 1.8 } });
-  updateCanvasCollabEdgeIndicators(entry.seenAt || Date.now());
-  scheduleCanvasMinimapRender();
+  const nextNodeId = cursor.nodeId || "";
+  if (entry.element.dataset.nodeId !== nextNodeId) entry.element.dataset.nodeId = nextNodeId;
+  entry.element.classList.toggle("is-over-node", Boolean(nextNodeId));
+  entry.element.style.transform = `translate3d(${entry.x}px, ${entry.y}px, 0) scale(var(--collab-inverse-scale, 1))`;
+  scheduleCanvasCollabEdgeUpdate();
+  scheduleCanvasMinimapRender({ throttled: true });
   if (!canvasCollabState.cursorPruneTimer) {
     canvasCollabState.cursorPruneTimer = window.setInterval(() => pruneCanvasCollabCursors(), 1500);
   }
 }
 
 function clearCanvasCollabCursors() {
+  if (canvasCollabEdgeFrame) {
+    cancelAnimationFrame(canvasCollabEdgeFrame);
+    canvasCollabEdgeFrame = 0;
+  }
   for (const cursor of canvasCollabState.cursors.values()) {
     cursor.element?.remove();
     cursor.edgeElement?.remove();
@@ -22239,17 +23190,37 @@ function applyCanvasCollabOperations(operations) {
   const list = (Array.isArray(operations) ? operations : []).filter((operation) => operation && typeof operation === "object");
   const entityOperations = [];
   let title = "";
+  let labelPatched = false;
   for (const operation of list) {
     if (operation.type === "board.patch") {
       if (operation.after?.title !== undefined) title = String(operation.after.title);
-      if (operation.after?.labelDefinitions !== undefined) applyCanvasOperationLocally(operation);
+      if (operation.after?.labelDefinitions !== undefined) {
+        applyCanvasOperationLocally(operation, { batch: true });
+        labelPatched = true;
+      }
       continue;
     }
     entityOperations.push(operation);
   }
   const applied = canvasPagedStore.applyCommitted(entityOperations);
   recordCanvasPersistedOperations(entityOperations);
-  entityOperations.forEach((operation) => applyCanvasOperationLocally(operation));
+  let stacked = false;
+  let connections = false;
+  let virtualize = false;
+  for (const operation of entityOperations) {
+    const dirty = applyCanvasOperationLocally(operation, { batch: true });
+    if (dirty?.stacked) stacked = true;
+    if (dirty?.connections) connections = true;
+    if (dirty?.virtualize) virtualize = true;
+  }
+  if (entityOperations.length || labelPatched) {
+    if (stacked) syncCanvasNodeStacking();
+    if (virtualize) canvasVirtualizer.schedule();
+    if (connections) scheduleCanvasConnectionRender();
+    scheduleCanvasSceneRender();
+    scheduleCanvasMinimapRender();
+    dispatchCanvasSelectionChange();
+  }
   if (title && title !== canvasState.activeBoardTitle) {
     canvasState.activeBoardTitle = title;
     renderCanvasBoardList();
@@ -22982,6 +23953,20 @@ function restoreCanvasBoardNode(item, board, context) {
       ratio: item.apiVideoRatio || "",
       resolution: item.apiVideoResolution || "",
       duration: item.apiVideoDuration || "",
+      durationAuto: item.apiVideoDurationAuto,
+      audio: item.apiVideoAudio,
+      taskType: item.apiVideoTaskType || "auto",
+      outputFormat: item.apiVideoOutputFormat || "mp4",
+      seed: item.apiVideoSeed || "",
+      returnLastFrame: item.apiVideoReturnLastFrame,
+      watermark: item.apiVideoWatermark,
+      webSearch: item.apiVideoWebSearch,
+      autoRoute: item.apiVideoAutoRoute,
+      imageMode: item.apiVideoImageMode || "first_last",
+      genMode: item.apiVideoGenMode || "",
+      firstFrame: item.apiVideoFirstFrame || "",
+      lastFrame: item.apiVideoLastFrame || "",
+      externalRefs: item.apiVideoExternalRefs || "",
       taskId: item.apiVideoTaskId || "",
     });
   } else if (item.kind === "midjourney") {
@@ -23221,6 +24206,7 @@ function completeCanvasBoardRestore(context, { refsAlreadyRefreshed = false } = 
   warmCanvasViewportThumbnails();
   scheduleCanvasThumbnailSweep();
   void fetchCanvasBoardOverview(canvasState.activeBoardId);
+  void reconcileCanvasApiVideoTasks(canvasState.activeBoardId);
   scheduleCanvasMinimapRender();
   if (context.migratedLegacyCount) scheduleCanvasSave();
   if (!canvasState.isUndoing) resetCanvasUndoHistory();
@@ -24582,6 +25568,20 @@ function commitCanvasClipboard(clipboard) {
         ratio: item.apiVideoRatio || "",
         resolution: item.apiVideoResolution || "",
         duration: item.apiVideoDuration || "",
+        durationAuto: item.apiVideoDurationAuto,
+        audio: item.apiVideoAudio,
+        taskType: item.apiVideoTaskType || "auto",
+        outputFormat: item.apiVideoOutputFormat || "mp4",
+        seed: item.apiVideoSeed || "",
+        returnLastFrame: item.apiVideoReturnLastFrame,
+        watermark: item.apiVideoWatermark,
+        webSearch: item.apiVideoWebSearch,
+        autoRoute: item.apiVideoAutoRoute,
+        imageMode: item.apiVideoImageMode || "first_last",
+        genMode: item.apiVideoGenMode || "",
+        firstFrame: item.apiVideoFirstFrame || "",
+        lastFrame: item.apiVideoLastFrame || "",
+        externalRefs: item.apiVideoExternalRefs || "",
         taskId: item.apiVideoTaskId || "",
       });
     } else if (item.kind === "midjourney") {
@@ -29615,6 +30615,7 @@ window.addEventListener("flora-generator-reference-upload", async (event) => {
   const targetId = node.dataset.id;
   const uploadKey = `${boardId}:${targetId}`;
   const promptMention = event.detail?.promptMention;
+  const videoFrameSlot = event.detail?.videoFrameSlot;
   if (canvasReferenceUploads.has(uploadKey)) return;
   canvasReferenceUploads.add(uploadKey);
   const add = node.querySelector(".flora-generator-add-reference");
@@ -29626,11 +30627,23 @@ window.addEventListener("flora-generator-reference-upload", async (event) => {
   };
   let phase = "上传";
   try {
-    setCanvasNodeStatus(node, "正在添加参考素材…");
+    setCanvasNodeStatus(node, videoFrameSlot ? `正在上传${videoFrameSlot === "last" ? "尾帧" : "首帧"}图片…` : "正在添加参考素材…");
     for (const [index, file] of files.entries()) {
       assertTarget();
       phase = "上传";
       const type = window.CanvasFileImport?.kind?.(file) || "";
+      if (videoFrameSlot) {
+        if (type !== "image") throw new Error("首尾帧槽位仅支持上传图片文件。");
+        const uploaded = await uploadCanvasImageFile(file, { returnAsset: true });
+        assertTarget();
+        setCanvasApiVideoFrameSlot(node, videoFrameSlot, {
+          url: uploaded.url,
+          name: file.name || uploaded.filename || (videoFrameSlot === "last" ? "尾帧图片" : "首帧图片"),
+          assetId: uploaded.assetId || "",
+        });
+        setCanvasNodeStatus(node, `${videoFrameSlot === "last" ? "尾帧" : "首帧"}已更新`);
+        return;
+      }
       if (typeof promptMention === "function") {
         const supported = canvasPromptMaterialCompatibility(node, ["txt", "md", "docx", "pdf"].includes(type) ? "text" : type);
         if (!supported.ok) throw new Error(supported.message);
@@ -30754,105 +31767,435 @@ async function beginCanvasGroupResize(event, group) {
   }
 }
 
+function getCanvasSelectionNodeResizeLimits(model) {
+  if (!model) return { scalable: false, minWidth: 0, minHeight: 0, maxWidth: Infinity, maxHeight: Infinity };
+  const kind = String(model.kind || "");
+  const single = kind === "asset-collection" && model.assetCollection?.mode === "single" && model.assetCollection.members?.length === 1
+    ? model.assetCollection.members[0]
+    : null;
+  if (["audio", "audio-generator", "asset-audio", "gallery-container", "gallery"].includes(kind) || single?.kind === "audio") {
+    return { scalable: false, minWidth: 0, minHeight: 0, maxWidth: Infinity, maxHeight: Infinity };
+  }
+  const isMedia = single?.kind === "image"
+    || single?.kind === "video"
+    || (kind === "asset-collection" && !model.assetCollection && Boolean(model.previewSource))
+    || (kind === "image" && Boolean(model.uploadOnly || model.imageSrc))
+    || (["video", "asset-video"].includes(kind) && Boolean(model.mediaSrc || model.videoSrc))
+    || (kind === "comfy" && Boolean(model.resultSrc || model.result?.src));
+  if (isMedia) {
+    return { scalable: true, minEdge: 48, maxEdge: 4000 };
+  }
+  if (kind === "group") {
+    return { scalable: true, minWidth: 180, minHeight: 120, maxWidth: 8000, maxHeight: 8000 };
+  }
+  if (kind === "grid-editor") {
+    return { scalable: true, minWidth: 420, minHeight: 180, maxWidth: 4000, maxHeight: 4000 };
+  }
+  if (["generator", "video-api", "minimax-h3"].includes(kind)
+    || (kind === "image" && !model.uploadOnly && !model.imageSrc)
+    || (["video", "asset-video"].includes(kind) && !model.mediaSrc && !model.videoSrc)
+    || (kind === "comfy" && !model.resultSrc && !model.result?.src)) {
+    return { scalable: true, minWidth: 320, minHeight: 180, maxWidth: 4000, maxHeight: 4000 };
+  }
+  return { scalable: true, minWidth: 220, minHeight: 120, maxWidth: 4000, maxHeight: 4000 };
+}
+
+function createCanvasSelectionResizePlan(models, resolveGeometry = resolveNodeVisualGeometry) {
+  const frames = [];
+  for (const model of Array.isArray(models) ? models : []) {
+    if (!model?.id) continue;
+    const geo = typeof resolveGeometry === "function" ? resolveGeometry(model) : null;
+    const outer = geo?.outerBounds || getCanvasModelAlignmentRect(model);
+    if (!outer) continue;
+    const width = Math.max(1, outer.right - outer.left);
+    const height = Math.max(1, outer.bottom - outer.top);
+    const headerOffset = outer.top - (Number(model.y) || 0);
+    const limits = getCanvasSelectionNodeResizeLimits(model);
+    frames.push({ model, outer, width, height, headerOffset, limits });
+  }
+  const startBounds = CanvasGeometryRules.unionRects(frames.map((item) => item.outer));
+  if (!startBounds || !frames.length) return null;
+  let minFactor = 0.05;
+  let maxFactor = 8;
+  for (const frame of frames) {
+    const { limits, width, height } = frame;
+    if (!limits.scalable) continue;
+    if (limits.minEdge) {
+      const shortEdge = Math.max(1, Math.min(width, height));
+      const longEdge = Math.max(1, Math.max(width, height));
+      minFactor = Math.max(minFactor, limits.minEdge / shortEdge);
+      maxFactor = Math.min(maxFactor, limits.maxEdge / longEdge);
+    } else {
+      minFactor = Math.max(minFactor, limits.minWidth / width, limits.minHeight / height);
+      maxFactor = Math.min(maxFactor, limits.maxWidth / width, limits.maxHeight / height);
+    }
+  }
+  minFactor = Math.min(minFactor, 1);
+  maxFactor = Math.max(maxFactor, 1);
+  return { frames, startBounds, minFactor, maxFactor };
+}
+
+function computeCanvasSelectionResizeFactor(startBounds, dx, dy, { corner = "se", minFactor = 0.05, maxFactor = 8 } = {}) {
+  const normalizedCorner = ["nw", "ne", "sw", "se"].includes(String(corner || "").toLowerCase())
+    ? String(corner).toLowerCase()
+    : "se";
+  const dirX = normalizedCorner.includes("w") ? -1 : 1;
+  const dirY = normalizedCorner.includes("n") ? -1 : 1;
+  const anchorX = dirX > 0 ? startBounds.left : startBounds.right;
+  const anchorY = dirY > 0 ? startBounds.top : startBounds.bottom;
+  const W = Math.max(1, startBounds.right - startBounds.left);
+  const H = Math.max(1, startBounds.bottom - startBounds.top);
+  const vx = dirX * W;
+  const vy = dirY * H;
+  const diagSq = vx * vx + vy * vy;
+  const rawFactor = diagSq > 0 ? ((vx + dx) * vx + (vy + dy) * vy) / diagSq : 1;
+  const clampedFactor = Math.max(minFactor, Math.min(maxFactor, rawFactor));
+  return {
+    corner: normalizedCorner,
+    factor: clampedFactor,
+    rawFactor,
+    clampedMin: rawFactor < minFactor - 1e-4,
+    clampedMax: rawFactor > maxFactor + 1e-4,
+    anchorX,
+    anchorY,
+  };
+}
+
+function applyCanvasSelectionResizeFactor(plan, factor, anchor) {
+  const anchorX = Number(anchor?.anchorX ?? plan.startBounds.left);
+  const anchorY = Number(anchor?.anchorY ?? plan.startBounds.top);
+  return plan.frames.map((frame) => {
+    const { model, outer, width, height, headerOffset, limits } = frame;
+    if (!limits.scalable) {
+      const centerX = outer.left + width / 2;
+      const centerY = outer.top + height / 2;
+      const nextCenterX = anchorX + (centerX - anchorX) * factor;
+      const nextCenterY = anchorY + (centerY - anchorY) * factor;
+      return {
+        ...model,
+        x: nextCenterX - width / 2,
+        y: nextCenterY - height / 2 - headerOffset,
+      };
+    }
+    const nextLeft = anchorX + (outer.left - anchorX) * factor;
+    const nextOuterTop = anchorY + (outer.top - anchorY) * factor;
+    return {
+      ...model,
+      x: nextLeft,
+      y: nextOuterTop - headerOffset,
+      width: width * factor,
+      height: height * factor,
+      mediaSizeMode: "manual",
+    };
+  });
+}
+
+window.CanvasSelectionResizeRules = {
+  getNodeResizeLimits: getCanvasSelectionNodeResizeLimits,
+  createResizePlan: createCanvasSelectionResizePlan,
+  computeResizeFactor: computeCanvasSelectionResizeFactor,
+  applyResizeFactor: applyCanvasSelectionResizeFactor,
+};
+
+function collectResidentCanvasSelectionModels(ids) {
+  const map = new Map();
+  const queue = [...new Set(Array.from(ids || [], String))];
+  while (queue.length) {
+    const id = queue.shift();
+    if (!id || map.has(id)) continue;
+    const mounted = getCanvasNode(id);
+    const model = mounted ? syncCanvasNodeModel(mounted) : canvasVirtualStore.get(id);
+    if (!model || canvasPagedStore.deletedNodeIds.has(id)) return null;
+    const opNode = toCanvasOperationNode(model);
+    map.set(id, opNode);
+    if (opNode.kind === "group") {
+      for (const memberId of opNode.groupMembers || []) {
+        const key = String(memberId || "");
+        if (key && !map.has(key)) queue.push(key);
+      }
+    }
+  }
+  return [...map.values()];
+}
+
+function applyCanvasResizeDomModel(model, { preview = false } = {}) {
+  const mounted = canvasVirtualStore.getMounted(model.id) || getCanvasNode(model.id);
+  if (!mounted) return;
+  mounted.dataset.x = String(model.x);
+  mounted.dataset.y = String(model.y);
+  if (Number(model.width) > 0) mounted.dataset.width = String(model.width);
+  if (Number(model.height) > 0) mounted.dataset.height = String(model.height);
+  if (model.mediaSizeMode) mounted.dataset.mediaSizeMode = String(model.mediaSizeMode);
+  else delete mounted.dataset.mediaSizeMode;
+  if (mounted.dataset.floraNode === "true" && Number(model.width) > 0 && Number(model.height) > 0) {
+    mounted.style.setProperty("--flora-node-width", `${model.width}px`);
+    mounted.style.setProperty("--flora-node-height", `${model.height}px`);
+  }
+  applyCanvasNodeSize(mounted);
+  updateCanvasNodePosition(mounted, { preview });
+}
+
 async function beginCanvasSelectionResize(event) {
   if (event.button !== 0) return;
   event.preventDefault();
   event.stopPropagation();
+  if (isActiveCanvasBoardReadOnly()) {
+    setCanvasStatus("当前画布为只读模式，无法整体缩放节点。");
+    return;
+  }
   const ids = [...canvasState.selectedIds].map(String);
-  if (ids.length < 2 || getSelectedCanvasNodes().some(node => node.classList.contains("canvas-node-group"))) return;
-  // Snapshot the mounted DOM models synchronously. The old implementation
-  // awaited a second API read after pointerdown; that read could contain the
-  // previous saved coordinates and overwrite the live drag state.
-  const before = ids.map(id => {
-    const mounted = getCanvasNode(id);
-    const model = mounted ? syncCanvasNodeModel(mounted) : canvasVirtualStore.get(id);
-    return model ? toCanvasOperationNode(model) : null;
-  }).filter(Boolean);
-  if (before.length !== ids.length) return;
-  const startBounds = CanvasGeometryRules.unionRects(before.map(model => getCanvasGroupSubjectBounds(model)).filter(Boolean));
-  if (!startBounds) return;
-  const start = { x: event.clientX, y: event.clientY, bounds: startBounds, boardId: canvasState.activeBoardId };
-  let latest = null, ended = false, failed = false;
-  const frames = before.map(model => ({
-    model,
-    bounds: resolveNodeVisualGeometry(model)?.outerBounds || getCanvasGroupSubjectBounds(model),
-  }));
+  if (ids.length < 2) return;
+  const viewport = document.querySelector("#infiniteCanvas");
+  if (!viewport) return;
+  const corner = String(event.currentTarget?.dataset?.resizeCorner || "se").toLowerCase();
+  const pointerId = event.pointerId;
+  if (event.isTrusted) {
+    try { event.currentTarget?.setPointerCapture?.(pointerId); } catch {}
+  }
+  const { unitX, unitY } = getCanvasViewportCoordinates(viewport);
+  const start = {
+    x: event.clientX,
+    y: event.clientY,
+    boardId: canvasState.activeBoardId,
+    selectionRevision: canvasState.selectionRevision,
+    selectionIds: [...ids],
+  };
+  let selected = null;
+  let plan = null;
+  let latest = null;
+  let ended = null;
+  let frameId = 0;
+  let failed = false;
+  let lastResult = null;
+  let lastScaledModels = null;
+
+  const isSelectionStillCurrent = () => (
+    canvasState.activeBoardId === start.boardId
+    && canvasState.selectionRevision === start.selectionRevision
+    && canvasState.selectedIds.size === start.selectionIds.length
+    && start.selectionIds.every((id) => canvasState.selectedIds.has(id))
+  );
+
   const cleanup = () => {
     window.removeEventListener("pointermove", move);
     window.removeEventListener("pointerup", stop);
     window.removeEventListener("pointercancel", stop);
+    if (frameId) cancelAnimationFrame(frameId);
+    frameId = 0;
     document.querySelector("#canvasSelectionBox")?.removeAttribute("data-resizing");
   };
-  const paint = () => {
-    if (!before || !latest || failed || canvasState.activeBoardId !== start.boardId) return;
-    const dx = toSystemDelta(latest.clientX - start.x) / canvasState.scale;
-    const dy = toSystemDelta(latest.clientY - start.y) / canvasState.scale;
-    const width = Math.max(1, start.bounds.right - start.bounds.left);
-    const height = Math.max(1, start.bounds.bottom - start.bounds.top);
-    const factor = Math.max(0.2, Math.min(8, Math.abs(dx / width) >= Math.abs(dy / height)
-      ? (width + dx) / width : (height + dy) / height));
-    frames.forEach(({ model, bounds }) => {
-      if (!bounds) return;
-      const nextLeft = start.bounds.left + (bounds.left - start.bounds.left) * factor;
-      const nextTop = start.bounds.top + (bounds.top - start.bounds.top) * factor;
-      const nextWidth = Math.max(48, (bounds.right - bounds.left) * factor);
-      const nextHeight = Math.max(48, (bounds.bottom - bounds.top) * factor);
-      const flora = model.kind !== "group";
-      const next = {
-        ...model,
-        x: nextLeft,
-        y: flora ? nextTop - 48 : nextTop,
-        width: nextWidth,
-        height: nextHeight,
-        mediaSizeMode: "manual",
-      };
-      canvasVirtualStore.mergeSerialized(next.id, next);
-      const mounted = getCanvasNode(next.id);
-      if (!mounted) return;
-      mounted.dataset.x = String(next.x);
-      mounted.dataset.y = String(next.y);
-      mounted.dataset.width = String(next.width);
-      mounted.dataset.height = String(next.height);
-      mounted.dataset.mediaSizeMode = "manual";
-      if (mounted.dataset.floraNode === "true") {
-        mounted.style.setProperty("--flora-node-width", `${next.width}px`);
-        mounted.style.setProperty("--flora-node-height", `${next.height}px`);
+
+  const restore = () => {
+    canvasState.selectionDragging = false;
+    if (!selected || canvasState.activeBoardId !== start.boardId) return;
+    selected.nodes.forEach((before) => {
+      const id = String(before.id);
+      if (canvasState.selectedIds.has(id)) {
+        const existing = canvasState.selectedSceneItems.get(id);
+        canvasState.selectedSceneItems.set(id, existing ? { ...existing, ...before } : before);
+      } else {
+        canvasState.selectedSceneItems.delete(id);
       }
-      applyCanvasNodeSize(mounted);
-      updateCanvasNodePosition(mounted);
+      invalidateCanvasRepresentationPortCache(id);
+      applyCanvasResizeDomModel(before, { preview: true });
     });
     updateCanvasSelectionFrame();
-    scheduleCanvasConnectionRender({ trailing: false });
-    scheduleCanvasSceneRender();
+    renderCanvasSceneLayer();
+    renderCanvasConnectionsNow();
   };
-  const finish = () => {
-    cleanup();
-    if (failed || !before || !latest || canvasState.activeBoardId !== start.boardId) return;
-    const after = before.map(model => canvasVirtualStore.get(model.id) || model);
-    const forward = after.map((model, index) => ({
-      type: "node.upsert", entityId: model.id, before: before[index],
-      after: toCanvasOperationNode(model),
-    }));
-    if (forward.some(op => !sameCanvasOperationValue(op.before, op.after))) {
-      recordCanvasUndo({ label: "整体缩放节点", forward, inverse: forward.map(op => ({ ...op, before: op.after, after: op.before })) });
-      forward.forEach(op => stageCanvasOperation(op));
-      scheduleCanvasSave();
+
+  const paint = () => {
+    frameId = 0;
+    if (!selected || !plan || !latest || failed) return;
+    if (!isSelectionStillCurrent()) {
+      cleanup();
+      restore();
+      return;
     }
+    const dx = (latest.clientX - start.x) / unitX / Math.max(0.000001, canvasState.scale);
+    const dy = (latest.clientY - start.y) / unitY / Math.max(0.000001, canvasState.scale);
+    if (Math.hypot(latest.clientX - start.x, latest.clientY - start.y) < 0.01 && !lastResult) return;
+    const result = computeCanvasSelectionResizeFactor(plan.startBounds, dx, dy, {
+      corner,
+      minFactor: plan.minFactor,
+      maxFactor: plan.maxFactor,
+    });
+    lastResult = result;
+    const scaledModels = applyCanvasSelectionResizeFactor(plan, result.factor, result);
+    lastScaledModels = scaledModels;
+    scaledModels.forEach((next) => {
+      const id = String(next.id);
+      const existing = canvasState.selectedSceneItems.get(id);
+      canvasState.selectedSceneItems.set(id, existing ? { ...existing, ...next } : next);
+      invalidateCanvasRepresentationPortCache(id);
+      applyCanvasResizeDomModel(next, { preview: true });
+    });
+    renderCanvasSceneLayer();
+    updateCanvasSelectionFrame();
+    renderCanvasConnectionsNow();
+    const pct = Math.round(result.factor * 100);
+    const count = start.selectionIds.length;
+    if (result.clampedMin) setCanvasStatus(`已达最小缩放尺寸（${pct}%，${count} 个节点）。`);
+    else if (result.clampedMax) setCanvasStatus(`已达最大缩放尺寸（${pct}%，${count} 个节点）。`);
+    else setCanvasStatus(`正在整体缩放 ${count} 个节点（${pct}%）`);
+  };
+
+  const finish = (endEvent) => {
+    cleanup();
+    if (!selected || !plan || failed) {
+      canvasState.selectionDragging = false;
+      return;
+    }
+    if (endEvent?.type === "pointercancel" || !isSelectionStillCurrent()) {
+      restore();
+      if (endEvent?.type === "pointercancel") setCanvasStatus("已取消整体缩放，节点已恢复原位。");
+      return;
+    }
+    try {
+      if (endEvent) {
+        latest = endEvent;
+        paint();
+      }
+      if (!lastScaledModels || !lastResult || Math.abs(lastResult.factor - 1) < 1e-4) {
+        restore();
+        return;
+      }
+      const beforeById = new Map(selected.nodes.map((model) => [String(model.id), model]));
+      const scaledIds = new Set(lastScaledModels.map((model) => String(model.id)));
+      const unselectedAncestors = getCanvasGroupAncestorIds([...scaledIds])
+        .filter((id) => !scaledIds.has(String(id)));
+      const ancestorBefore = new Map(
+        unselectedAncestors
+          .map((id) => {
+            const m = canvasVirtualStore.get(id);
+            return m ? [String(id), toCanvasOperationNode(m)] : null;
+          })
+          .filter(Boolean),
+      );
+      lastScaledModels.forEach((after) => {
+        const id = String(after.id);
+        canvasVirtualStore.mergeSerialized(id, after);
+        if (canvasState.selectedIds.has(id)) {
+          const existing = canvasState.selectedSceneItems.get(id);
+          canvasState.selectedSceneItems.set(id, existing ? { ...existing, ...after } : after);
+        } else {
+          canvasState.selectedSceneItems.delete(id);
+        }
+        invalidateCanvasRepresentationPortCache(id);
+        applyCanvasResizeDomModel(after, { preview: false });
+      });
+      // Expand scaled groups (innermost first) and unselected ancestor groups if needed
+      // so Flora headers and group padding remain contained cleanly.
+      const scaledGroups = lastScaledModels
+        .filter((model) => model.kind === "group")
+        .reverse();
+      scaledGroups.forEach((group) => expandCanvasGroupFrameToMembers(group.id));
+      unselectedAncestors.forEach((ancestorId) => expandCanvasGroupFrameToMembers(ancestorId));
+
+      const afterModels = lastScaledModels.map((model) => canvasVirtualStore.get(model.id) || model);
+      const groupOperations = updateCanvasGroupMembership(afterModels);
+      const forward = [];
+      const seenEntityIds = new Set();
+      for (const model of lastScaledModels) {
+        const id = String(model.id);
+        const before = beforeById.get(id);
+        const finalModel = toCanvasOperationNode(canvasVirtualStore.get(id) || model);
+        if (before && !sameCanvasOperationValue(before, finalModel)) {
+          forward.push({ type: "node.upsert", entityId: id, before, after: finalModel });
+          seenEntityIds.add(id);
+        }
+      }
+      for (const [id, before] of ancestorBefore.entries()) {
+        if (seenEntityIds.has(id)) continue;
+        const current = canvasVirtualStore.get(id);
+        if (!current) continue;
+        const finalModel = toCanvasOperationNode(current);
+        if (!sameCanvasOperationValue(before, finalModel)) {
+          forward.push({ type: "node.upsert", entityId: id, before, after: finalModel });
+          seenEntityIds.add(id);
+        }
+      }
+      for (const op of groupOperations || []) {
+        if (!op?.entityId || seenEntityIds.has(String(op.entityId))) continue;
+        forward.push(op);
+        seenEntityIds.add(String(op.entityId));
+      }
+      if (forward.length) {
+        recordCanvasUndo({
+          label: "整体缩放节点",
+          forward,
+          inverse: forward.map((op) => ({ ...op, before: op.after, after: op.before })),
+        });
+        forward.forEach((op) => stageCanvasOperation(op, { applyLocal: true }));
+        scheduleCanvasSave();
+        setCanvasStatus(`已整体缩放 ${start.selectionIds.length} 个节点（${Math.round(lastResult.factor * 100)}%）。`);
+      }
+    } catch (error) {
+      restore();
+      setCanvasStatus(`整体缩放失败：${error.message || "请重试。"}`);
+      return;
+    }
+    canvasState.selectionDragging = false;
+    for (const model of selected.nodes) {
+      const id = String(model.id);
+      if (!canvasState.selectedIds.has(id)) canvasState.selectedSceneItems.delete(id);
+    }
+    updateCanvasSelectionFrame();
     scheduleCanvasImageQualityUpdate();
     scheduleCanvasSceneRender();
+    scheduleCanvasConnectionRender({ trailing: false });
   };
-  const move = next => { latest = next; paint(); };
-  const stop = () => { ended = true; finish(); };
+
+  const move = (next) => {
+    if (next.pointerId !== pointerId) return;
+    latest = next;
+    if (selected && !frameId) frameId = requestAnimationFrame(paint);
+  };
+  const stop = (next) => {
+    if (next.pointerId !== pointerId) return;
+    ended = next;
+    if (!selected) {
+      if (next.type === "pointercancel") {
+        failed = true;
+        cleanup();
+      }
+      return;
+    }
+    finish(next);
+  };
+
   document.querySelector("#canvasSelectionBox")?.setAttribute("data-resizing", "true");
   window.addEventListener("pointermove", move);
-  window.addEventListener("pointerup", stop, { once: true });
-  window.addEventListener("pointercancel", stop, { once: true });
+  window.addEventListener("pointerup", stop);
+  window.addEventListener("pointercancel", stop);
+
   try {
-    paint();
-    if (ended) finish();
+    const residentNodes = collectResidentCanvasSelectionModels(ids);
+    let loaded;
+    if (residentNodes) {
+      loaded = { nodes: residentNodes, assertCurrent: () => { if (!isSelectionStillCurrent()) throw new Error("选择已改变，本次操作已取消。"); } };
+    } else {
+      loaded = await loadCanvasSelectedModels(ids, { includeGroupMembers: true });
+      loaded.assertCurrent();
+    }
+    if (failed) {
+      cleanup();
+      return;
+    }
+    const nextPlan = createCanvasSelectionResizePlan(loaded.nodes, resolveNodeVisualGeometry);
+    if (!nextPlan) {
+      cleanup();
+      return;
+    }
+    selected = loaded;
+    plan = nextPlan;
+    canvasState.selectionDragging = true;
+    if (ended) finish(ended);
+    else if (latest) paint();
   } catch (error) {
     failed = true;
     cleanup();
+    restore();
     setCanvasStatus(`整体缩放失败：${error.message || "请重试。"}`);
   }
 }
@@ -31750,6 +33093,11 @@ function updateCanvasSelectionFrame() {
   box.style.top = `${top}px`;
   box.style.width = `${Math.max(0, right - left)}px`;
   box.style.height = `${Math.max(0, bottom - top)}px`;
+  const readOnly = isActiveCanvasBoardReadOnly();
+  box.querySelectorAll(".canvas-selection-resize-handle").forEach((handle) => {
+    handle.hidden = readOnly;
+    handle.disabled = readOnly;
+  });
 }
 
 function getCanvasNodesBounds(nodes) {
@@ -32768,12 +34116,42 @@ function zoomCanvasToOneToOne({ saveViewport = true } = {}) {
   if (saveViewport) scheduleCanvasViewportSave();
 }
 
-function scheduleCanvasMinimapRender() {
+function scheduleCanvasMinimapRender({ throttled = false } = {}) {
   if (canvasMinimapState.renderFrame) return;
+  if (throttled) {
+    const now = performance.now();
+    const elapsed = now - Number(canvasMinimapState.lastRenderAt || 0);
+    if (elapsed < 120) {
+      if (canvasMinimapState.throttleTimer) return;
+      canvasMinimapState.throttleTimer = window.setTimeout(() => {
+        canvasMinimapState.throttleTimer = 0;
+        scheduleCanvasMinimapRender();
+      }, Math.max(16, 120 - elapsed));
+      return;
+    }
+  }
+  if (canvasMinimapState.throttleTimer) {
+    clearTimeout(canvasMinimapState.throttleTimer);
+    canvasMinimapState.throttleTimer = 0;
+  }
   canvasMinimapState.renderFrame = requestAnimationFrame(() => {
     canvasMinimapState.renderFrame = 0;
+    canvasMinimapState.lastRenderAt = performance.now();
     renderCanvasMinimap();
   });
+}
+
+function getCachedCanvasMinimapPrimary(rootEl) {
+  const docEl = document.documentElement;
+  const themeKey = `${docEl?.dataset?.theme || ""}|${docEl?.className || ""}`;
+  if (canvasMinimapState.primaryThemeKey === themeKey && canvasMinimapState.primaryColor) {
+    return canvasMinimapState.primaryColor;
+  }
+  const rawPrimary = getComputedStyle(rootEl).getPropertyValue("--neon-primary").trim();
+  const neonPrimary = rawPrimary && !rawPrimary.includes("var(") ? rawPrimary : "#4ade80";
+  canvasMinimapState.primaryThemeKey = themeKey;
+  canvasMinimapState.primaryColor = neonPrimary;
+  return neonPrimary;
 }
 
 function renderCanvasMinimap() {
@@ -32786,13 +34164,20 @@ function renderCanvasMinimap() {
   const editor = document.querySelector("#canvasEditorScreen");
   if (editor?.hidden) return;
   const entries = getCanvasOverviewEntries();
-  if (countEl) countEl.textContent = `${entries.length} 节点`;
-  if (zoomEl) zoomEl.textContent = CanvasViewRules.scaleLabel(canvasState.scale);
+  if (countEl) {
+    const nextCount = `${entries.length} 节点`;
+    if (countEl.textContent !== nextCount) countEl.textContent = nextCount;
+  }
+  if (zoomEl) {
+    const nextZoom = CanvasViewRules.scaleLabel(canvasState.scale);
+    if (zoomEl.textContent !== nextZoom) zoomEl.textContent = nextZoom;
+  }
   if (canvasMinimapState.collapsed) return;
 
   const viewport = document.querySelector("#infiniteCanvas");
-  const vw = Math.max(1, viewport?.clientWidth || window.innerWidth || 1280);
-  const vh = Math.max(1, viewport?.clientHeight || window.innerHeight || 720);
+  const cachedVp = getCachedCollabViewportSize(viewport);
+  const vw = Math.max(1, cachedVp.width);
+  const vh = Math.max(1, cachedVp.height);
   const scale = Math.max(0.000001, Number(canvasState.scale) || 1);
   const viewRect = {
     left: -canvasState.x / scale,
@@ -32802,8 +34187,24 @@ function renderCanvasMinimap() {
   };
 
   const stage = document.querySelector("#canvasMinimapStage");
-  const cssW = Math.max(120, Math.round(stage?.clientWidth || canvasMinimapState.width || 208));
-  const cssH = Math.max(80, Math.round(stage?.clientHeight || canvasMinimapState.height || 124));
+  if (stage && canvasMinimapState.stageEl !== stage) {
+    canvasMinimapState.stageObserver?.disconnect();
+    canvasMinimapState.stageEl = stage;
+    canvasMinimapState.width = Math.max(120, Math.round(stage.clientWidth || 208));
+    canvasMinimapState.height = Math.max(80, Math.round(stage.clientHeight || 124));
+    if (typeof ResizeObserver === "function") {
+      canvasMinimapState.stageObserver = new ResizeObserver((items) => {
+        const box = items[0]?.contentRect;
+        if (box && box.width > 0 && box.height > 0) {
+          canvasMinimapState.width = Math.max(120, Math.round(box.width));
+          canvasMinimapState.height = Math.max(80, Math.round(box.height));
+        }
+      });
+      canvasMinimapState.stageObserver.observe(stage);
+    }
+  }
+  const cssW = Math.max(120, Math.round(canvasMinimapState.width || stage?.clientWidth || 208));
+  const cssH = Math.max(80, Math.round(canvasMinimapState.height || stage?.clientHeight || 124));
   const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
   if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
     canvas.width = Math.round(cssW * dpr);
@@ -32864,8 +34265,7 @@ function renderCanvasMinimap() {
     ctx.fillRect(x, y, w, h);
     ctx.strokeRect(x, y, w, h);
   }
-  const rawPrimary = getComputedStyle(rootEl).getPropertyValue("--neon-primary").trim();
-  const neonPrimary = rawPrimary && !rawPrimary.includes("var(") ? rawPrimary : "#4ade80";
+  const neonPrimary = getCachedCanvasMinimapPrimary(rootEl);
   for (const item of entries) {
     if (item.kind === "group") continue;
     const x = toMapX(item.x);

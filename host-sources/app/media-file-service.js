@@ -779,7 +779,7 @@ function createMediaFileService({
     const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 300_000;
     if (storage && options.ownerUserId) {
       const signal = AbortSignal.timeout(timeoutMs);
-      const response = await fetchImpl(remoteUrl, { signal });
+      const response = await fetchImpl(remoteUrl, { signal, ...(options.headers ? { headers: options.headers } : {}) });
       if (!response.ok || !response.body) throw new Error(`视频下载失败：HTTP ${response.status}。`);
       const contentType = response.headers.get("content-type") || "";
       const extension = extensionFromContentType(contentType) || extensionFromUrl(remoteUrl) || "mp4";
@@ -791,7 +791,11 @@ function createMediaFileService({
         mimeTypes[`.${extension}`], { ...options, signal, origin: "api-video" });
       return saved.url;
     }
-    const { response, buffer } = await fetchBufferResponseWithTimeout(remoteUrl, {}, timeoutMs);
+    const { response, buffer } = await fetchBufferResponseWithTimeout(
+      remoteUrl,
+      options.headers ? { headers: options.headers } : {},
+      timeoutMs,
+    );
     if (!response.ok) throw new Error(`Video download failed: ${response.status}`);
     const contentType = response.headers.get("content-type") || "";
     const extension = extensionFromContentType(contentType) || extensionFromUrl(remoteUrl) || "mp4";

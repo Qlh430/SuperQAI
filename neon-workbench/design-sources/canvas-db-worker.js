@@ -1158,7 +1158,7 @@ const handlers = {
       const scene = selectVisibleSprites(viewportVisualRows(board.pk, bounds), {
         bounds,
         scale: params.scale,
-        maxTexturedSprites: 512,
+        maxTexturedSprites: 1500,
       });
       const sceneConnectionLimit = Math.max(1200, Math.min(2400, connectionLimit));
       const visualConnections = viewportVisualConnectionRows(board.pk, bounds, sceneConnectionLimit);

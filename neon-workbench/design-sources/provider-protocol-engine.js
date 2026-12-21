@@ -155,6 +155,7 @@ function normalizeError(error, provider, model, options = {}) {
   }), {
     upstreamStatus: Number(error?.upstreamStatus || error?.status || 0),
     requestId: String(error?.requestId || ""),
+    ...(error?.terminalFailure === true ? { terminalFailure: true } : {}),
     ...(["not_submitted", "unknown", "submitted"].includes(error?.submissionState) ? { submissionState: error.submissionState } : {}),
   });
 }
@@ -864,13 +865,29 @@ function createProtocolEngine({ registry = createProtocolRegistry(), fetchImpl, 
     } catch {
       knownApimartRoute = false;
     }
+    let knownVideoRoute = "";
+    try {
+      const legacyVideoProtocol = String(intent) === "video.generate"
+        && (normalizedModelProtocol === "video-adapter"
+          || normalizedModelProtocol === "apimart"
+          || (normalizedModelProtocol === "openai" && String(model?.type || "").toLowerCase() === "video"));
+      if (legacyVideoProtocol) {
+        const isApimartVideo = providerHasHost(provider, "apimart.ai")
+          || providerHasHost(provider, "apib.ai")
+          || normalizedProviderProtocol === "apimart"
+          || String(provider?.metadata?.legacyPlatformProtocol || "").toLowerCase() === "apimart";
+        knownVideoRoute = isApimartVideo ? "apimart-video" : "openai-videos";
+      }
+    } catch {
+      knownVideoRoute = "";
+    }
     const providerAdapterProtocol = providerDefinition && registry.getAdapter(providerDefinition.runtimeProtocol || providerDefinition.id)
       && (normalizedModelProtocol === "openai-images" || normalizedModelProtocol === "apimart" || normalizedModelProtocol === "midjourney")
       ? providerDefinition.id
       : "";
     const protocolId = String(
       knownApimartRoute ? "apimart"
-        : providerAdapterProtocol || normalizedModelProtocol || normalizedProviderProtocol || "openai",
+        : knownVideoRoute || providerAdapterProtocol || normalizedModelProtocol || normalizedProviderProtocol || "openai",
     ).toLowerCase();
     const definition = registry.get(protocolId);
     if (!definition) {

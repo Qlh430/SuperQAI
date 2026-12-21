@@ -24,10 +24,24 @@
   const COMPOSER_MAX_WIDTH = 760;
   const COMPOSER_WIDE_MAX_WIDTH = 960;
 
-  function composerPanelWidth(viewportWidth, { wide = false } = {}) {
-    const limit = wide ? COMPOSER_WIDE_MAX_WIDTH : COMPOSER_MAX_WIDTH;
+  function composerPanelWidth(viewportWidth, { wide = false, extraWidth = 0 } = {}) {
+    const base = wide ? COMPOSER_WIDE_MAX_WIDTH : COMPOSER_MAX_WIDTH;
+    const limit = Math.min(COMPOSER_WIDE_MAX_WIDTH, base + Math.max(0, Math.round(Number(extraWidth) || 0)));
     return Math.min(limit, Math.max(0, viewportWidth - 32));
   }
+
+  function modelPickerWidthNeed(state) {
+    const label = state?.modelPicker?.mount?.querySelector?.(".image-model-trigger-copy strong")?.textContent?.trim()
+      || state?.modelSelect?.selectedOptions?.[0]?.textContent?.trim()
+      || "";
+    if (!label) return { pickerWidth: 0, extraWidth: 0 };
+    let textPx = 0;
+    for (const ch of label) textPx += /[\u3000-\u9fff\uff00-\uffef]/.test(ch) ? 14 : 8.4;
+    const pickerWidth = Math.min(340, Math.max(132, Math.ceil(textPx + 52)));
+    const extraWidth = Math.min(200, Math.max(0, pickerWidth - 136));
+    return { pickerWidth, extraWidth };
+  }
+
 
   let selectedIds = null;
   let globalListenersBound = false;
@@ -360,11 +374,11 @@
           });
         });
       },
-      anchor() { return this.mention?.anchor || this.commerceAnchor || state.addReference; },
+      anchor() { return this.mention?.anchor || this.commerceAnchor || this.videoFrameAnchor || state.addReference; },
       isAdded(item) {
         if (external) return external.has(item);
         if (this.mention) return this.mention.editor.has(item);
-        if (Number.isInteger(this.commerceSlot)) return false;
+        if (Number.isInteger(this.commerceSlot) || this.videoFrameSlot) return false;
         return root.CanvasReferenceBridge.isAdded({
           targetNodeId: state.node.dataset.id,
           sourceNodeId: item.sourceNodeId,
@@ -435,6 +449,8 @@
         this.placementFrame = null;
         this.commerceSlot = null;
         this.commerceAnchor = null;
+        this.videoFrameSlot = null;
+        this.videoFrameAnchor = null;
         this.mention = null;
         if (previous) {
           Object.assign(this, previous);
@@ -594,7 +610,7 @@
           if (query && !`${label}${item.name} ${item.text || ""}`.toLocaleLowerCase("zh-CN").includes(query)) return false;
           if (external) return external.accept(item);
           if (mention) return ["image", "video", "audio", "text"].includes(item.type);
-          return Number.isInteger(this.commerceSlot) ? item.type === "image" : item.compatible !== false;
+          return (Number.isInteger(this.commerceSlot) || this.videoFrameSlot) ? item.type === "image" : item.compatible !== false;
         });
         if (reset) elements.grid.scrollTop = 0;
         this.visibleItems = visible;
@@ -790,6 +806,19 @@
           return;
         }
         if (this.isAdded(item)) return;
+        if (this.videoFrameSlot) {
+          if (item.type !== "image") {
+            state.status.textContent = "首尾帧槽位只接受图片。";
+            state.status.hidden = false;
+            return;
+          }
+          const slot = this.videoFrameSlot;
+          this.videoFrameSlot = null;
+          this.videoFrameAnchor = null;
+          root.CanvasApiVideoFrames?.setSlot?.(state.node, slot, item);
+          this.close();
+          return;
+        }
         if (Number.isInteger(this.commerceSlot)) {
           if (item.type !== "image") {
             state.status.textContent = "H3 带货素材槽只接受图片。";
@@ -890,6 +919,12 @@
         state.referencePicker.close();
         return;
       }
+      if (state.referencePicker.videoFrameSlot) {
+        const frameSlot = state.referencePicker.videoFrameSlot;
+        state.referencePicker.close();
+        triggerVideoFrameUpload(state, frameSlot);
+        return;
+      }
       state.referenceInput?.click();
     });
     elements.tabs.forEach(tab => tab.addEventListener("click", () => {
@@ -924,6 +959,7 @@
         || (state.referencePicker.mention && state.referencesView?.contains(event.target))
         || state.referencePicker.mention?.anchor?.closest?.(".flora-prompt-mention-trigger")?.contains(event.target)
         || state.referencePicker.commerceAnchor?.contains(event.target)
+        || state.referencePicker.videoFrameAnchor?.contains(event.target)
         || (event.button === 1 && event.target.closest?.("#infiniteCanvas"))
       ) return;
       close();
@@ -1064,7 +1100,7 @@
     if (!slots?.length) return -1;
     if (item.type === "image") return root.getCanvasImageReferenceSlotIndex(slots, item);
     return slots.findIndex(slot => slot.sourceNodeId === item.sourceNodeId
-      && (slot.sourcePort || "output") === (item.sourcePort || "output") && (!item.url || slot.url === item.url));
+      && (slot.sourcePort || "output") === (item.sourcePort || "output") && (!item.url || slot.url === item.url || slot.originalUrl === item.url));
   }
 
   function setPromptReferencePreview(container, type, item) {
@@ -1284,7 +1320,7 @@
       walkPrompt(editor, text => { value += text; }, node => {
         const image = reference(node);
         const previousLabel = chipLabel(node);
-        const prefix = image.type === "image" && !previousLabel.startsWith("@图片") ? "图" : referencePickerKindLabel(image.type);
+        const prefix = image.type === "image" && state.node.dataset.floraKind !== "video-api" && !previousLabel.startsWith("@图片") ? "图" : referencePickerKindLabel(image.type);
         const preserve = image.referencePosition || root.usesCanvasImageReferencePositions(state.node) && image.type === "image"
           || previous.some(entry => entry.type === image.type && entry.label === previousLabel && identity(entry) === identity(image));
         const label = locked || preserve ? previousLabel : `@${prefix}${part ? image.commerceSlot + 1 : numberFor(image)}`;
@@ -1349,8 +1385,16 @@
           && !state.node.dataset.photoFidelity && !state.node.dataset.productionOwner) {
           let slots = root.getCanvasPromptReferenceSlots(state.node, image.type);
           let index = findPromptReferenceSlot(slots, image);
-          if (index < 0 && image.type === "image" && state.node.dataset.floraKind === "video-api" && slots.length) {
-            throw new Error("当前视频接口只提交首帧，请先替换首帧素材。");
+          const materialLimit = typeof root.canvasPromptMaterialLimit === "function"
+            ? root.canvasPromptMaterialLimit(state.node, image.type)
+            : Infinity;
+          if (index < 0 && Number.isFinite(materialLimit) && slots.length >= materialLimit) {
+            const typeLabel = referencePickerKindLabel(image.type);
+            throw new Error(
+              state.node.dataset.floraKind === "video-api" && image.type === "image" && materialLimit <= 1
+                ? "当前视频模型仅支持 1 张首帧参考图，请先替换首帧素材或切换支持多模态参考的模型。"
+                : `当前模型最多支持 ${materialLimit} 项${typeLabel}参考，请先断开或替换已有素材。`,
+            );
           }
           if (index < 0 && !bridge.isAdded({ targetNodeId, sourceNodeId: image.sourceNodeId, sourcePort: image.sourcePort })) {
             bridge.add({ targetNodeId, sourceNodeId: image.sourceNodeId, sourcePort: image.sourcePort });
@@ -1589,7 +1633,12 @@
       state.mentionSource = supported ? source : null;
       state.mentionEditor = supported ? createPromptMentionEditor(state, source) : null;
     }
-    if (state.mentionButton && !state.visualPresetHost?.hidden && state.visualPresetHost.previousElementSibling !== state.mentionButton) {
+    if (state.mentionButton) {
+      const videoGenMode = state.node.dataset.floraKind === "video-api" ? (root.CanvasApiVideoFrames?.getState?.(state.node)?.genMode || "") : "";
+      const hideMention = videoGenMode && videoGenMode !== "omni";
+      if (state.mentionButton.hidden !== Boolean(hideMention)) state.mentionButton.hidden = Boolean(hideMention);
+    }
+    if (state.mentionButton && !state.mentionButton.hidden && !state.visualPresetHost?.hidden && state.visualPresetHost.previousElementSibling !== state.mentionButton) {
       state.visualPresetHost.before(state.mentionButton);
     }
     state.mentionEditor?.sync();
@@ -1710,7 +1759,10 @@
     // 带生成方式分段控件的操作区（MiniMax H3）要宽一些，最下面那排参数与生成方式
     // 才能排在同一行。宽度按节点类型判定，不能等控件搬进底排后再猜；窗口确实放不下
     // 时仍回落到可用宽度，交给 CSS 换行。
-    const width = composerPanelWidth(viewportWidth, { wide: state.node.dataset.floraKind === "minimax-h3" });
+    const { pickerWidth, extraWidth } = modelPickerWidthNeed(state);
+    if (pickerWidth > 0) state.panel?.style.setProperty("--flora-model-picker-width", `${pickerWidth}px`);
+    else state.panel?.style.removeProperty("--flora-model-picker-width");
+    const width = composerPanelWidth(viewportWidth, { wide: state.node.dataset.floraKind === "minimax-h3", extraWidth });
     // 操作区属于节点：横向始终以节点为中心，绝不因为贴边而滑离节点。
     // 靠边时由 requestReveal 平移画布让位，见 canvas 的 flora-generator-reveal。
     const left = shellRect.left + shellRect.width / 2 - width / 2;
@@ -1955,17 +2007,178 @@
     state.cleanups.push(cancel);
   }
 
+  function triggerVideoFrameUpload(state, slotKey) {
+    if (!state.videoFrameInput) {
+      const input = document.createElement("input");
+      input.type = "file";
+      input.accept = "image/*";
+      input.hidden = true;
+      input.className = "flora-video-frame-upload-input";
+      input.addEventListener("change", (event) => {
+        event.stopPropagation();
+        const files = Array.from(input.files || []);
+        const targetSlot = input.dataset.targetSlot || "first";
+        input.value = "";
+        if (files.length) {
+          root.dispatchEvent(new CustomEvent("flora-generator-reference-upload", {
+            detail: { node: state.node, files: files.slice(0, 1), videoFrameSlot: targetSlot },
+          }));
+        }
+      });
+      state.referenceArea.append(input);
+      state.videoFrameInput = input;
+    }
+    state.videoFrameInput.dataset.targetSlot = slotKey === "last" ? "last" : "first";
+    state.videoFrameInput.click();
+  }
+
+  function openVideoFramePicker(state, slotKey, anchorEl) {
+    const picker = ensureReferencePicker(state);
+    if (picker.mention) picker.close();
+    picker.videoFrameSlot = slotKey === "last" ? "last" : "first";
+    picker.videoFrameAnchor = anchorEl || state.addReference;
+    picker.kind = "image";
+    picker.title.textContent = slotKey === "last" ? "选择尾帧图片" : "选择首帧图片";
+    picker.kinds.forEach((btn) => {
+      btn.hidden = btn.dataset.referenceType !== "image";
+      btn.classList.toggle("is-active", btn.dataset.referenceType === "image");
+    });
+    picker.open();
+  }
+
+  function createVideoFrameSlotElement(state, slotKey, label, item) {
+    const wrap = document.createElement("div");
+    wrap.className = `flora-video-frame-slot is-${slotKey}${item?.url ? " is-filled" : ""}`;
+    wrap.dataset.frameSlot = slotKey;
+    if (item?.url) {
+      const card = document.createElement("div");
+      card.className = "flora-video-frame-filled";
+      const thumb = document.createElement("button");
+      thumb.type = "button";
+      thumb.className = "canvas-ref-thumb flora-reference-thumb flora-video-frame-thumb";
+      thumb.title = `${label}：${item.name || "参考图"}\n点击更换图片`;
+      thumb.setAttribute("aria-label", `更换${label}图片`);
+      const img = document.createElement("img");
+      img.src = item.url;
+      img.alt = label;
+      img.decoding = "async";
+      const badge = document.createElement("span");
+      badge.className = "flora-reference-index";
+      badge.textContent = label;
+      thumb.append(img, badge);
+      thumb.addEventListener("click", (event) => {
+        event.stopPropagation();
+        openVideoFramePicker(state, slotKey, thumb);
+      });
+      const clearBtn = document.createElement("button");
+      clearBtn.type = "button";
+      clearBtn.className = "flora-reference-remove";
+      clearBtn.title = `移除${label}`;
+      clearBtn.setAttribute("aria-label", `移除${label}`);
+      const xIcon = document.createElement("i");
+      xIcon.dataset.lucide = "x";
+      xIcon.setAttribute("aria-hidden", "true");
+      clearBtn.append(xIcon);
+      clearBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        root.CanvasApiVideoFrames?.clearSlot?.(state.node, slotKey);
+      });
+      card.append(thumb, clearBtn);
+      wrap.append(card);
+    } else {
+      const controls = document.createElement("div");
+      controls.className = "flora-video-frame-empty";
+      const uploadBtn = document.createElement("button");
+      uploadBtn.type = "button";
+      uploadBtn.className = "flora-video-frame-action is-upload";
+      uploadBtn.title = `上传${label}`;
+      uploadBtn.setAttribute("aria-label", `上传${label}`);
+      const plusIcon = document.createElement("i");
+      plusIcon.dataset.lucide = "plus";
+      plusIcon.setAttribute("aria-hidden", "true");
+      const text = document.createElement("span");
+      text.textContent = label;
+      uploadBtn.append(plusIcon, text);
+      uploadBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        triggerVideoFrameUpload(state, slotKey);
+      });
+      const pickBtn = document.createElement("button");
+      pickBtn.type = "button";
+      pickBtn.className = "flora-video-frame-action is-library";
+      pickBtn.title = `从画布或资产库选择${label}`;
+      pickBtn.setAttribute("aria-label", `从画布或资产库选择${label}`);
+      const libIcon = document.createElement("i");
+      libIcon.dataset.lucide = "library";
+      libIcon.setAttribute("aria-hidden", "true");
+      pickBtn.append(libIcon);
+      pickBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        openVideoFramePicker(state, slotKey, pickBtn);
+      });
+      controls.append(uploadBtn, pickBtn);
+      wrap.append(controls);
+    }
+    return wrap;
+  }
+
+  function syncVideoFrameSlots(state) {
+    const isVideoApi = state.node.dataset.floraKind === "video-api";
+    const frameState = isVideoApi ? root.CanvasApiVideoFrames?.getState?.(state.node) : null;
+    const genMode = frameState?.supportsGenModes ? frameState.genMode : "";
+    const showSlots = genMode === "i2v" || genMode === "first_last";
+    if (!showSlots) {
+      if (state.videoFrameSlotsView) state.videoFrameSlotsView.hidden = true;
+      return genMode;
+    }
+    if (!state.videoFrameSlotsView) {
+      state.videoFrameSlotsView = document.createElement("div");
+      state.videoFrameSlotsView.className = "flora-video-frame-slots";
+      state.referenceArea.prepend(state.videoFrameSlotsView);
+    }
+    state.videoFrameSlotsView.hidden = false;
+    const sig = JSON.stringify([genMode, frameState.first?.url || "", frameState.first?.name || "", frameState.last?.url || "", frameState.last?.name || ""]);
+    if (state.videoFrameSlotsSignature !== sig) {
+      state.videoFrameSlotsSignature = sig;
+      state.videoFrameSlotsView.replaceChildren();
+      state.videoFrameSlotsView.append(createVideoFrameSlotElement(state, "first", "首帧", frameState.first));
+      if (genMode === "first_last") {
+        const swapBtn = document.createElement("button");
+        swapBtn.type = "button";
+        swapBtn.className = "flora-video-frame-swap";
+        swapBtn.title = "互换首尾帧";
+        swapBtn.setAttribute("aria-label", "互换首尾帧");
+        swapBtn.disabled = !(frameState.first?.url || frameState.last?.url);
+        const swapIcon = document.createElement("i");
+        swapIcon.dataset.lucide = "arrow-left-right";
+        swapIcon.setAttribute("aria-hidden", "true");
+        swapBtn.append(swapIcon);
+        swapBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
+          root.CanvasApiVideoFrames?.swap?.(state.node);
+        });
+        state.videoFrameSlotsView.append(swapBtn, createVideoFrameSlotElement(state, "last", "尾帧", frameState.last));
+      }
+      root.lucide?.createIcons?.({ root: state.videoFrameSlotsView, attrs: { "aria-hidden": "true", "stroke-width": 1.8 } });
+    }
+    return genMode;
+  }
+
   function syncReferenceMaterials(state) {
     const refs = state.sources?.refs;
-    // Native renderers still own the connection data and upload state. The
-    // composer presents one compact, typed view so empty media columns never
-    // create gaps in the operation area.
     if (refs) {
       refs.hidden = true;
-      // The legacy list remains in the DOM for the host renderer, but must not
-      // duplicate cards in the visible operation area or accessibility tree.
       if (refs.matches?.(".canvas-node-refs")) refs.replaceChildren();
     }
+    const videoGenMode = syncVideoFrameSlots(state);
+    if (videoGenMode === "t2v" || videoGenMode === "i2v" || videoGenMode === "first_last") {
+      if (state.referencesView) state.referencesView.hidden = true;
+      if (state.addReference) state.addReference.hidden = true;
+      state.referenceArea.hidden = videoGenMode === "t2v";
+      return;
+    }
+    state.referenceArea.hidden = false;
+    if (state.referencesView && state.referencesView.children.length) state.referencesView.hidden = false;
     const incoming = (root.getCanvasIncomingReferenceMaterials?.(state.node.dataset.id) || [])
       .filter(item => state.node.dataset.floraKind !== 'audio-generator' || item.type !== 'audio');
     const items = incoming.map(item => ({ ...item, referenceType: referenceType(item) }))
@@ -2552,15 +2765,17 @@
         panel.append(state.nativeStatus);
       }
     }
-    const modelSelect = node.querySelector(".canvas-node-model");
-    if (["generator", "text", "llm"].includes(node.dataset.floraKind) && modelSelect && !modelSelect.classList.contains("canvas-comfy-mode") && state.modelSelect !== modelSelect) {
+    const modelSelect = node.querySelector(".canvas-node-model, .canvas-api-video-model");
+    if (["generator", "video-api", "text", "llm"].includes(node.dataset.floraKind) && modelSelect && !modelSelect.classList.contains("canvas-comfy-mode") && state.modelSelect !== modelSelect) {
       state.modelSelect = modelSelect;
       state.modelPicker = root.enhanceCanvasImageModelSelect?.(modelSelect);
       state.modelPicker?.setPresentation?.("flora");
       const trigger = state.modelPicker?.mount?.querySelector(".image-model-picker-trigger");
       const modelOpen = () => root.FloraGeneratorParameters?.close?.(node);
       trigger?.addEventListener("click", modelOpen);
-      state.cleanups.push(() => trigger?.removeEventListener("click", modelOpen));
+      const modelChanged = () => { if (state.panel && !state.panel.hidden) { placePanel(state); requestReveal?.(state); } };
+      modelSelect.addEventListener("change", modelChanged);
+      state.cleanups.push(() => { trigger?.removeEventListener("click", modelOpen); modelSelect.removeEventListener("change", modelChanged); });
     }
     let placeholder = resultArea?.querySelector(":scope > .flora-generator-placeholder") || null;
     if (resultArea && !placeholder) {

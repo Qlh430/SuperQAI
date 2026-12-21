@@ -94,6 +94,7 @@ function createProviderCatalogHttpApi({
       const platforms = Object.fromEntries(models.map((model) => [model.id, model.platform]));
       const ratios = Object.fromEntries(models.map((model) => [model.id, model.ratios]));
       const durations = Object.fromEntries(models.filter((model) => model.duration).map((model) => [model.id, model.duration]));
+      const videoParameters = Object.fromEntries(models.filter((model) => model.videoParameters).map((model) => [model.id, model.videoParameters]));
       const candidates = models.map((model, order) => ({
         id: model.id,
         providerId: model.providerId,
@@ -112,6 +113,7 @@ function createProviderCatalogHttpApi({
         resolutions: model.resolutions,
         ratios: model.ratios,
         duration: model.duration,
+        ...(model.videoParameters ? { videoParameters: model.videoParameters } : {}),
       }));
       const identity = readCatalogIdentity();
       sendJson(res, 200, {
@@ -124,6 +126,7 @@ function createProviderCatalogHttpApi({
         platforms,
         ratios,
         durations,
+        videoParameters,
         candidates,
       });
     } catch (error) {
