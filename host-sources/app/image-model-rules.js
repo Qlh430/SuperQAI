@@ -11,8 +11,24 @@ const APIMART_IMAGE_PARAMETERS = Object.freeze({
     resolutions: ["1", "2", "4", "8"],
     defaultSize: "auto",
     defaultResolution: "1",
+    maxReferenceImages: 14,
   },
 });
+
+function maxReferenceImagesForModel(modelId = "", modelConfig = null) {
+  const declared = Number(
+    modelConfig?.maxReferenceImages
+    || modelConfig?.imageParameters?.maxReferenceImages
+    || 0,
+  );
+  if (Number.isInteger(declared) && declared > 0) return declared;
+  const raw = String(modelId || modelConfig?.modelId || modelConfig?.id || "").trim().toLowerCase();
+  if (!raw) return 4;
+  if (raw === "midjourney" || raw.includes("midjourney")) return 4;
+  if (raw.includes("nano-banana") || raw.includes("gemini") || raw.includes("zhenzhen-image-nb")) return 14;
+  if (raw.includes("gpt-image") || raw.includes("qwen-image") || raw.includes("seedream")) return 8;
+  return 4;
+}
 
 function imageParametersForModel(model = {}) {
   const host = String(model.providerHost || "").toLowerCase();
@@ -164,7 +180,8 @@ function createImageModelRules({ midjourneyImageModelAlias = "midjourney" } = {}
     normalizeImageModelFamily,
     defaultImageResolutionsForModel,
     catalogImageResolutions,
+    maxReferenceImagesForModel,
   });
 }
 
-module.exports = { createImageModelRules, RESOLUTION_ORDER, imageParametersForModel };
+module.exports = { createImageModelRules, RESOLUTION_ORDER, imageParametersForModel, maxReferenceImagesForModel };

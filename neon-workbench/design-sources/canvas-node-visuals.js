@@ -10,8 +10,17 @@
   // canvas. It never mounts controls, changes geometry, or owns media playback.
   const renderers = new Map(), layouts = new Map(), waves = new Map(), posters = new Map();
   const posterQueue = [], posterJobs = new Set(); let posterEpoch = 0, posterPixels = 0;
+  let visiblePosterSources = new Set(), lastVisiblePosterSources = new Set();
+  let localVideoDecodeActive = 0;
+  const localVideoDecodeWaiters = [];
   const LIMIT = 4096, MAX_TEXT = 12000;
-  const MAX_POSTER_PIXELS = 12 * 1024 * 1024;
+  const MAX_POSTER_PIXELS = 48 * 1024 * 1024;
+  const MAX_POSTER_ENTRIES = 512;
+  const MAX_POSTER_QUEUE = 256;
+  const POSTER_THUMB_MAX_SIDE = 480;
+  const POSTER_RETRY_MS = 60 * 1000;
+  const MAX_POSTER_CONCURRENCY = 5;
+  const MAX_LOCAL_VIDEO_DECODE_CONCURRENCY = 2;
   let layoutHits = 0, layoutMisses = 0, paintCount = 0;
   let imagePlaceholderPaths;
   const register = (kinds, renderer, label, semantics) => kinds.forEach(kind => renderers.set(kind, { renderer, label, semantics }));
@@ -215,23 +224,126 @@
     if (waves.size >= 256) waves.delete(waves.keys().next().value);
     waves.set(key,bars); return bars;
   }
+  function beginPosterFrame() {
+    lastVisiblePosterSources = visiblePosterSources;
+    visiblePosterSources = new Set();
+  }
+  function touchPoster(source, entry) {
+    if (!posters.has(source)) return;
+    posters.delete(source);
+    posters.set(source, entry);
+  }
+  function isPosterProtected(key, protectedSource = '') {
+    return key === protectedSource || visiblePosterSources.has(key) || lastVisiblePosterSources.has(key);
+  }
+  function evictPostersIfNeeded(incomingPixels = 0, protectedSource = '', limitEntries = MAX_POSTER_ENTRIES) {
+    while (posters.size > limitEntries || (incomingPixels >= 0 && posterPixels + incomingPixels > MAX_POSTER_PIXELS)) {
+      let victim = null;
+      for (const pair of posters) {
+        const [key, entry] = pair;
+        if (entry.state === 'loading' || isPosterProtected(key, protectedSource)) continue;
+        victim = pair;
+        break;
+      }
+      if (!victim) break;
+      evictPoster(victim);
+    }
+  }
+  async function acquireLocalVideoDecodeSlot(signal) {
+    if (localVideoDecodeActive < MAX_LOCAL_VIDEO_DECODE_CONCURRENCY) {
+      localVideoDecodeActive++;
+      return;
+    }
+    await new Promise((resolve, reject) => {
+      const waiter = { resolve, reject, settled: false };
+      const onAbort = () => {
+        if (waiter.settled) return;
+        waiter.settled = true;
+        const idx = localVideoDecodeWaiters.indexOf(waiter);
+        if (idx >= 0) localVideoDecodeWaiters.splice(idx, 1);
+        reject(signal.reason || new DOMException('Aborted', 'AbortError'));
+      };
+      waiter.cleanup = () => signal.removeEventListener('abort', onAbort);
+      if (signal.aborted) { onAbort(); return; }
+      signal.addEventListener('abort', onAbort, { once: true });
+      localVideoDecodeWaiters.push(waiter);
+    });
+  }
+  function releaseLocalVideoDecodeSlot() {
+    while (localVideoDecodeWaiters.length) {
+      const waiter = localVideoDecodeWaiters.shift();
+      if (waiter.settled) continue;
+      waiter.settled = true;
+      waiter.cleanup?.();
+      waiter.resolve();
+      return;
+    }
+    localVideoDecodeActive = Math.max(0, localVideoDecodeActive - 1);
+  }
+  async function downsamplePosterBitmap(bitmap) {
+    const bw = Number(bitmap?.width || 0), bh = Number(bitmap?.height || 0);
+    const maxSide = Math.max(bw, bh);
+    if (!(maxSide > POSTER_THUMB_MAX_SIDE)) return bitmap;
+    const fit = POSTER_THUMB_MAX_SIDE / maxSide;
+    const resizeWidth = Math.max(1, Math.round(bw * fit));
+    const resizeHeight = Math.max(1, Math.round(bh * fit));
+    try {
+      const resized = await createImageBitmap(bitmap, { resizeWidth, resizeHeight, resizeQuality: 'medium' });
+      if (resized && resized !== bitmap) {
+        bitmap.close?.();
+        return resized;
+      }
+    } catch {
+      if (globalThis.document?.createElement) {
+        try {
+          const canvas = document.createElement('canvas');
+          canvas.width = resizeWidth;
+          canvas.height = resizeHeight;
+          canvas.getContext('2d')?.drawImage(bitmap, 0, 0, resizeWidth, resizeHeight);
+          bitmap.close?.();
+          return canvas;
+        } catch {
+          return bitmap;
+        }
+      }
+    }
+    return bitmap;
+  }
   function poster(source) {
     const runtime = globalThis;
     if (!source || !runtime.document) return null;
-    if (posters.has(source)) return posters.get(source).image;
-    if (posterQueue.length >= 32) return null;
-    if (posters.size >= 64) { const old=[...posters].find(([,entry])=>entry.state!=='loading'); if(old)evictPoster(old);else return null; }
-    const entry={state:'loading',image:null};posters.set(source,entry);posterQueue.push({source,entry,epoch:posterEpoch});drainPosters();return null;
+    visiblePosterSources.add(source);
+    if (posters.has(source)) {
+      const existing = posters.get(source);
+      if (existing.state === 'unavailable' && Date.now() >= Number(existing.retryAfter || 0)) {
+        posters.delete(source);
+      } else {
+        touchPoster(source, existing);
+        return existing.image;
+      }
+    }
+    if (posterQueue.length >= MAX_POSTER_QUEUE) return null;
+    if (posters.size >= MAX_POSTER_ENTRIES) {
+      evictPostersIfNeeded(0, source, MAX_POSTER_ENTRIES - 1);
+    }
+    const entry = { state: 'loading', image: null, pixels: 0, retryAfter: 0 };
+    posters.set(source, entry);
+    posterQueue.push({ source, entry, epoch: posterEpoch });
+    drainPosters();
+    return null;
   }
   function drainPosters() {
-    while (posterJobs.size < 2 && posterQueue.length) {
+    while (posterJobs.size < MAX_POSTER_CONCURRENCY && posterQueue.length) {
       const task = posterQueue.shift();
       const controller = new AbortController();
       const cancel = () => controller.abort();
       posterJobs.add(cancel);
       const timer = setTimeout(cancel, 20000);
       loadPoster(task, controller.signal).catch(() => {
-        if (!task.entry.image) task.entry.state = 'unavailable';
+        if (!task.entry.image) {
+          task.entry.state = 'unavailable';
+          task.entry.retryAfter = Date.now() + POSTER_RETRY_MS;
+        }
       }).finally(() => {
         clearTimeout(timer);
         posterJobs.delete(cancel);
@@ -245,10 +357,13 @@
     const url = new URL(task.source, location.href);
     const local = url.origin === location.origin && url.pathname.startsWith('/output/');
     const endpoint = '/api/image-thumbnails/poster?' + new URLSearchParams({source: url.pathname, ms: '0', size});
-    let image, id;
+    let image, uploadCanvas, id;
     if (local) {
+      let attempt = 0;
       while (!signal.aborted) {
-        const response = await fetch(endpoint, {signal, cache: 'no-store'});
+        const fetchOptions = attempt === 0 ? { signal } : { signal, cache: 'no-store' };
+        attempt++;
+        const response = await fetch(endpoint, fetchOptions);
         if (response.status === 403 || response.status === 401) throw new Error('视频授权失效。');
         if (!response.ok) break;
         if (response.status === 202) {
@@ -256,13 +371,15 @@
           continue;
         }
         if (response.headers.get('content-type') === 'image/webp') {
-          image = await createImageBitmap(await response.blob());
+          const decoded = await createImageBitmap(await response.blob());
+          image = await downsamplePosterBitmap(decoded);
         } else id = (await response.json()).id;
         break;
       }
     }
     signal.throwIfAborted();
     if (!image) {
+      await acquireLocalVideoDecodeSlot(signal);
       const video = document.createElement('video');
       video.muted = true;
       video.playsInline = true;
@@ -277,41 +394,51 @@
           video.load();
         });
         signal.throwIfAborted();
+        const maxVideoSide = Math.max(video.videoWidth || 1, video.videoHeight || 1);
+        const thumbFit = Math.min(1, POSTER_THUMB_MAX_SIDE / maxVideoSide);
         image = document.createElement('canvas');
-        const fit = Math.min(1, size / Math.max(video.videoWidth, video.videoHeight));
-        image.width = Math.max(1, Math.round(video.videoWidth * fit));
-        image.height = Math.max(1, Math.round(video.videoHeight * fit));
+        image.width = Math.max(1, Math.round(video.videoWidth * thumbFit));
+        image.height = Math.max(1, Math.round(video.videoHeight * thumbFit));
         image.getContext('2d').drawImage(video, 0, 0, image.width, image.height);
+        if (id) {
+          const uploadFit = Math.min(1, size / maxVideoSide);
+          const uw = Math.max(1, Math.round(video.videoWidth * uploadFit));
+          const uh = Math.max(1, Math.round(video.videoHeight * uploadFit));
+          if (uw === image.width && uh === image.height) {
+            uploadCanvas = image;
+          } else {
+            uploadCanvas = document.createElement('canvas');
+            uploadCanvas.width = uw;
+            uploadCanvas.height = uh;
+            uploadCanvas.getContext('2d').drawImage(video, 0, 0, uw, uh);
+          }
+        }
       } finally {
         video.onloadeddata = video.onerror = null;
         video.pause();
         video.removeAttribute('src');
         video.load();
+        releaseLocalVideoDecodeSlot();
       }
     }
-    if (signal.aborted || task.epoch !== posterEpoch) { image.close?.(); return; }
-    const pixels = image.width * image.height;
-    while (posters.size > 1 && posterPixels + pixels > MAX_POSTER_PIXELS) {
-      const old = [...posters].find(([key, entry]) => key !== task.source && entry.state !== 'loading');
-      if (!old) break;
-      evictPoster(old);
-    }
-    if (posterPixels + pixels > MAX_POSTER_PIXELS) {
+    if (signal.aborted || task.epoch !== posterEpoch || posters.get(task.source) !== task.entry) {
       image.close?.();
-      task.entry.state = 'unavailable';
       return;
     }
-    Object.assign(task.entry, {image, pixels, state: 'ready'});
+    const pixels = Math.max(0, Number(image.width || 0) * Number(image.height || 0));
+    evictPostersIfNeeded(pixels, task.source, MAX_POSTER_ENTRIES);
+    Object.assign(task.entry, { image, pixels, state: 'ready', retryAfter: 0 });
+    touchPoster(task.source, task.entry);
     posterPixels += pixels;
-    globalThis.scheduleCanvasSceneRender?.();
-    if (id) {
-      const blob = await new Promise(resolve => image.toBlob(resolve, 'image/webp', 0.9));
+    (globalThis.scheduleCanvasSceneTextureRender || globalThis.scheduleCanvasSceneRender)?.();
+    if (id && uploadCanvas) {
+      const blob = await new Promise(resolve => uploadCanvas.toBlob(resolve, 'image/webp', 0.9));
       if (blob) await fetch(endpoint, {method: 'POST', headers: {'X-Poster-Id': id}, body: blob, signal});
     }
   }
 
   function evictPoster([key, entry]) {
-    posterPixels -= entry.pixels || 0;
+    posterPixels = Math.max(0, posterPixels - (entry.pixels || 0));
     entry.image?.close?.();
     posters.delete(key);
   }
@@ -540,5 +667,5 @@
     });
     return imagePlaceholderPaths;
   }
-  return Object.freeze({ textLayoutVersion:2, project, paint, resolveImageSurface, layoutText, layoutRichText, list:()=>[...renderers.keys()], clear(){layouts.clear();textLayoutIndex.clear();waves.clear();posterEpoch++;posterQueue.length=0;for(const cancel of [...posterJobs])cancel();for(const item of posters)evictPoster(item);posterPixels=0;layoutHits=layoutMisses=paintCount=0;},diagnostics:()=>({layoutEntries:layouts.size,layoutLimit:LIMIT,layoutHits,layoutMisses,waveformEntries:waves.size,waveformLimit:256,posterEntries:posters.size,posterLimit:64,posterPixels,posterPixelLimit:MAX_POSTER_PIXELS,posterJobs:posterJobs.size,posterQueue:posterQueue.length,paintCount}) });
+  return Object.freeze({ textLayoutVersion:2, project, paint, resolveImageSurface, layoutText, layoutRichText, beginPosterFrame, list:()=>[...renderers.keys()], clear(){layouts.clear();textLayoutIndex.clear();waves.clear();visiblePosterSources.clear();lastVisiblePosterSources.clear();posterEpoch++;posterQueue.length=0;for(const cancel of [...posterJobs])cancel();for(const item of posters)evictPoster(item);posterPixels=0;layoutHits=layoutMisses=paintCount=0;},diagnostics:()=>({layoutEntries:layouts.size,layoutLimit:LIMIT,layoutHits,layoutMisses,waveformEntries:waves.size,waveformLimit:256,posterEntries:posters.size,posterLimit:MAX_POSTER_ENTRIES,posterPixels,posterPixelLimit:MAX_POSTER_PIXELS,posterJobs:posterJobs.size,posterQueue:posterQueue.length,paintCount}) });
 });

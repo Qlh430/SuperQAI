@@ -999,3 +999,313 @@ test("scene texture cache uses visible-set LRU (>=1500), zero hot-loop DOM queri
   assert.match(hostSrc, /this\.hoverPortTimer=root\.setTimeout/);
   assert.match(hostSrc, /this\.viewportResizeObserver/);
 });
+
+test("image generation nodes use dynamic per-model reference limits (6-14 images) and surface validation errors as failed instead of green running", () => {
+  const imageModelRules = require(path.join(root, "host-sources/app/image-model-rules.js"));
+  const imageResRules = require(path.join(root, "host-sources/app/image-resolution-rules.js"));
+  const script = fs.readFileSync(path.join(root, "neon-workbench/design-sources/script-before-save-bridge.js"), "utf8");
+  const composer = fs.readFileSync(path.join(root, "neon-workbench/design-sources/flora-generator-composer.js"), "utf8");
+
+  // 1. Dynamic model reference limits across backend & shared resolution rules
+  assert.equal(imageModelRules.maxReferenceImagesForModel("gemini-nano-banana-3"), 14);
+  assert.equal(imageModelRules.maxReferenceImagesForModel("nano-banana-pro"), 14);
+  assert.equal(imageModelRules.maxReferenceImagesForModel("zhenzhen-image-nb-pro-lowprice"), 14);
+  assert.equal(imageModelRules.maxReferenceImagesForModel("gpt-image-2"), 8);
+  assert.equal(imageModelRules.maxReferenceImagesForModel("midjourney"), 4);
+  assert.equal(imageModelRules.maxReferenceImagesForModel("custom-model", { maxReferenceImages: 10 }), 10);
+  assert.equal(imageResRules.maxReferenceImagesForModel("gemini-nano-banana-3"), 14);
+  assert.equal(imageResRules.normalizeImageParameterProfile(imageModelRules.imageParametersForModel({ id: "gemini-nano-banana-3", providerHost: "api.apimart.ai" })).maxReferenceImages, 14);
+
+  // 2. Execute getCanvasImageReferenceLimit + getCanvasPromptImageRequest + getCanvasPositionedImageRequest with 6 and 8 refs
+  const limitStart = script.indexOf("function getCanvasImageReferenceLimit(");
+  const limitEnd = script.indexOf("\nlet canvasReferenceCatalogCache;", limitStart);
+  const reqStart = script.indexOf("function getCanvasPromptImageRequest(");
+  const reqEnd = script.indexOf("\nfunction getCanvasImageReferenceSlots(", reqStart);
+  const statusStart = script.indexOf("function canvasNodeStatusState(");
+  const statusEnd = script.indexOf("\nfunction canvasNodeStatusHasContent(", statusStart);
+  const combinedSource = [
+    script.slice(limitStart, limitEnd),
+    script.slice(reqStart, reqEnd),
+    script.slice(statusStart, statusEnd),
+  ].join("\n");
+
+  let currentModel = "gemini-nano-banana-3";
+  const makeRefs = (count) => Array.from({ length: count }, (_, i) => ({
+    key: `image:src-${i + 1}:output`,
+    sourceNodeId: `src-${i + 1}`,
+    sourcePort: "output",
+    url: `/output/ref-${i + 1}.png`,
+    originalUrl: `/output/ref-${i + 1}.png`,
+  }));
+  const makeMentions = (count) => Array.from({ length: count }, (_, i) => ({
+    type: "image",
+    label: `@图片${i + 1}`,
+    referencePosition: i + 1,
+    sourceNodeId: `src-${i + 1}`,
+    sourcePort: "output",
+    offset: i * 5,
+  }));
+
+  let activeRefs = makeRefs(6);
+  let activeMentions = makeMentions(6);
+  const scope = {
+    Number, String, Boolean, Array, Map, Set, Math, Object, Infinity,
+    window: { ImageResolutionRules: imageResRules },
+    canvasImageModelCandidates: [],
+    getCanvasNodeKind: () => "image",
+    isMidjourneyModel: (id) => String(id || "").toLowerCase().includes("midjourney"),
+    getCanvasImageCatalogModel: (id) => ({ id }),
+    getCanvasPhotoPromptReferenceState: () => null,
+    readCanvasPromptMentions: () => activeMentions,
+    findUnboundCanvasPromptMentions: () => [],
+    canvasPromptMaterialCompatibility: () => ({ ok: true }),
+    findCanvasReferenceConnection: () => true,
+    resolveCanvasPromptMaterial: () => ({ ok: true }),
+    resolveCanvasPromptImage: (_n, m) => activeRefs[(m.referencePosition || 1) - 1] || null,
+    getCanvasImageReferenceSlots: () => activeRefs,
+  };
+  vm.createContext(scope);
+  vm.runInContext(combinedSource, scope);
+
+  const makeNode = (model) => ({
+    dataset: { id: "gen-1", canvasEngine: "api", canvasModel: model },
+    querySelector: (sel) => (sel === ".canvas-node-model" ? { value: model } : sel === ".canvas-node-prompt" ? { value: activeMentions.map(m => m.label).join(" ") } : null),
+  });
+
+  // 6 refs on gemini-nano-banana-3 -> ALLOWED (all 6 passed through!)
+  const res6 = scope.getCanvasPromptImageRequest(makeNode("gemini-nano-banana-3"), activeMentions.map(m => m.label).join(" "), activeRefs);
+  assert.equal(res6.error, undefined);
+  assert.equal(res6.refs.length, 6);
+
+  // 8 refs on gemini-nano-banana-3 -> ALLOWED (all 8 passed through!)
+  activeRefs = makeRefs(8);
+  activeMentions = makeMentions(8);
+  const res8 = scope.getCanvasPromptImageRequest(makeNode("gemini-nano-banana-3"), activeMentions.map(m => m.label).join(" "), activeRefs);
+  assert.equal(res8.error, undefined);
+  assert.equal(res8.refs.length, 8);
+
+  // 6 refs on midjourney (limit 4) -> rejected with explicit Chinese error message
+  activeRefs = makeRefs(6);
+  activeMentions = makeMentions(6);
+  const resMj = scope.getCanvasPromptImageRequest(makeNode("midjourney"), activeMentions.map(m => m.label).join(" "), activeRefs);
+  assert.match(resMj.error || "", /当前模型最多支持 4 张参考图/);
+
+  // 3. Verify canvasNodeStatusState NEVER misclassifies validation/limit messages as "running" (green)
+  assert.equal(scope.canvasNodeStatusState("当前模型最多提交 4 张参考图，请减少提示词引用。"), "failed");
+  assert.equal(scope.canvasNodeStatusState("当前模型最多支持 4 张参考图，请减少提示词引用。"), "failed");
+  assert.equal(scope.canvasNodeStatusState("请输入提示词"), "failed");
+  assert.equal(scope.canvasNodeStatusState("请选择模型"), "failed");
+  assert.equal(scope.canvasNodeStatusState("正在生成图片..."), "running");
+  assert.equal(scope.canvasNodeStatusState("编辑中..."), "running");
+  assert.equal(scope.canvasNodeStatusState("生成完成"), "done");
+
+  // 4. Verify composer syncStatus shows limit/reduction guidance and dynamically checks model reference limit
+  assert.match(composer, /最多\(\?:支持\|提交\)\|请减少/);
+  assert.match(composer, /root\.getCanvasImageReferenceLimit\(state\.node\)/);
+  assert.match(composer, /syncStatus:\s*syncNodeStatus/);
+});
+
+test("video poster cache prevents cyclic flicker on 45+ visible video nodes, protects visible set, downsamples to 480px, batches redraw, and caches persisted posters", async () => {
+  const visualsSrc = fs.readFileSync(
+    path.join(__dirname, "design-sources", "canvas-node-visuals.js"),
+    "utf8",
+  );
+  const scriptSrc = fs.readFileSync(
+    path.join(__dirname, "design-sources", "script-before-save-bridge.js"),
+    "utf8",
+  );
+  assert.match(scriptSrc, /window\.CanvasNodeVisuals\?\.beginPosterFrame\?\.\(\);\s*\r?\n\s*layer\.render\(renderOptions\);/);
+
+  let fakeNow = 1_700_000_000_000;
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let textureRenderCalls = 0;
+  let immediateRenderCalls = 0;
+  let fullClosed = 0;
+  let thumbClosed = 0;
+  const fetchLog = [];
+  const failOnceSources = new Set(["/output/video-retry.mp4"]);
+
+  const FakeDate = class extends Date {
+    static now() { return fakeNow; }
+  };
+
+  const scope = {
+    Math, Number, String, Boolean, Array, Map, Set, Object, Promise, Error, DOMException,
+    URL, URLSearchParams, AbortController, setTimeout, clearTimeout,
+    Date: FakeDate,
+    location: { href: "http://127.0.0.1:33200/canvas", origin: "http://127.0.0.1:33200" },
+    document: { createElement: () => ({ getContext: () => ({ drawImage() {} }) }) },
+    scheduleCanvasSceneTextureRender: () => { textureRenderCalls++; },
+    scheduleCanvasSceneRender: () => { immediateRenderCalls++; },
+    fetch: async (url, options = {}) => {
+      fetchLog.push({ url, cache: options.cache });
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise(resolve => setTimeout(resolve, 4));
+      inFlight--;
+      const parsed = new URL(url, "http://127.0.0.1:33200");
+      const src = parsed.searchParams.get("source") || "";
+      if (failOnceSources.has(src)) {
+        failOnceSources.delete(src);
+        return { ok: false, status: 403, headers: { get: () => "application/json" } };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: (k) => (String(k).toLowerCase() === "content-type" ? "image/webp" : null) },
+        blob: async () => ({ source: src }),
+      };
+    },
+    createImageBitmap: async (input, opts) => {
+      if (opts && opts.resizeWidth && opts.resizeHeight) {
+        return {
+          width: opts.resizeWidth,
+          height: opts.resizeHeight,
+          isThumb: true,
+          closed: false,
+          close() { this.closed = true; thumbClosed++; },
+        };
+      }
+      return {
+        width: 1440,
+        height: 810,
+        isFull: true,
+        closed: false,
+        close() { this.closed = true; fullClosed++; },
+      };
+    },
+  };
+  scope.globalThis = scope;
+  vm.createContext(scope);
+  vm.runInContext(visualsSrc, scope);
+
+  const api = scope.CanvasNodeVisuals;
+  assert.ok(api && typeof api.beginPosterFrame === "function");
+  assert.equal(api.diagnostics().posterLimit, 512);
+  assert.equal(api.diagnostics().posterPixelLimit, 48 * 1024 * 1024);
+
+  const makeCtx = () => ({
+    drawn: [],
+    save() {}, restore() {}, beginPath() {}, rect() {}, clip() {}, arc() {},
+    roundRect() {}, moveTo() {}, lineTo() {}, quadraticCurveTo() {}, closePath() {},
+    fill() {}, stroke() {}, fillRect() {}, fillText() {}, translate() {}, scale() {},
+    measureText: () => ({ width: 40 }),
+    drawImage(img) { this.drawn.push(img); },
+  });
+  const geom = {
+    outerBounds: { left: 0, top: 0, right: 320, bottom: 180 },
+    contentBounds: { left: 0, top: 0, right: 320, bottom: 180 },
+  };
+  const paintVideo = (source) => {
+    const ctx = makeCtx();
+    api.paint(ctx, { renderer: "video", mediaSource: source, source }, geom, {});
+    return ctx.drawn;
+  };
+
+  // 1. Render 45 visible video nodes in one scene frame (previously >10 caused cyclic eviction)
+  const sources = Array.from({ length: 45 }, (_, i) => `/output/vid-${i}.mp4`);
+  api.beginPosterFrame();
+  sources.forEach(src => paintVideo(src));
+
+  for (let i = 0; i < 60 && (api.diagnostics().posterJobs > 0 || api.diagnostics().posterQueue > 0); i++) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+
+  const diag = api.diagnostics();
+  assert.equal(diag.posterEntries, 45, "All 45 visible video posters must stay resident without eviction");
+  assert.equal(fullClosed, 45, "All 45 full-resolution 1440px bitmaps must be closed right after downsampling");
+  assert.equal(thumbClosed, 0, "Zero downsampled visible posters should be evicted");
+  assert.equal(diag.posterPixels, 45 * 480 * 270, "Downsampled 480x270 posters should occupy 5.83M px instead of 52.5M px");
+  assert.ok(maxInFlight >= 3 && maxInFlight <= 5, `HTTP poster concurrency should scale up to 5 (observed ${maxInFlight})`);
+  assert.ok(textureRenderCalls > 0, "Poster ready should use batched scheduleCanvasSceneTextureRender");
+  assert.equal(immediateRenderCalls, 0, "Poster ready should not bypass batching via scheduleCanvasSceneRender");
+  assert.ok(fetchLog.every(item => item.cache !== "no-store"), "Initial poster GET should allow private browser HTTP cache");
+
+  // 2. Subsequent frame hits every single one of the 45 visible posters with ZERO extra network fetches
+  const fetchCountAfterLoad = fetchLog.length;
+  api.beginPosterFrame();
+  let drawnCount = 0;
+  for (const src of sources) {
+    const drawn = paintVideo(src);
+    if (drawn.length === 1 && drawn[0].width === 480 && drawn[0].height === 270) drawnCount++;
+  }
+  assert.equal(drawnCount, 45, "All 45 visible videos must draw immediately on next frame without black flash");
+  assert.equal(fetchLog.length, fetchCountAfterLoad, "No re-fetch should happen for resident visible posters");
+
+  // 3. Unavailable cooldown: first 403 enters unavailable, immediate re-paint doesn't hammer, after 60s it recovers
+  api.beginPosterFrame();
+  paintVideo("/output/video-retry.mp4");
+  for (let i = 0; i < 20 && api.diagnostics().posterJobs > 0; i++) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  const fetchesAfterFail = fetchLog.length;
+  paintVideo("/output/video-retry.mp4");
+  assert.equal(fetchLog.length, fetchesAfterFail, "Unavailable poster should not retry before cooldown expires");
+
+  fakeNow += 61_000;
+  paintVideo("/output/video-retry.mp4");
+  for (let i = 0; i < 20 && api.diagnostics().posterJobs > 0; i++) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  const recovered = paintVideo("/output/video-retry.mp4");
+  assert.equal(recovered.length, 1, "Poster should recover cleanly after 60s unavailable cooldown");
+
+  // 4. Backend thumbnail-http-api.js returns private max-age=86400 for cached WebP posters and no-store otherwise
+  const { createThumbnailHttpApi } = require("../host-sources/app/thumbnail-http-api.js");
+  const webpBytes = Buffer.from("RIFFxxxxWEBPVP8 ", "ascii");
+  let cachedBytes = webpBytes;
+  const mockApi = createThumbnailHttpApi({
+    thumbnailStore: {
+      lookup: () => null,
+      save: () => null,
+      poster: () => ({ key: "k1", read: () => cachedBytes, save() {} }),
+    },
+    serverThumbnails: { ensure: async () => null },
+    assertOutputMediaRead: async () => ({ resource: { refId: "ref-1", ownerUserId: "u1" } }),
+    readBodyBuffer: async () => Buffer.alloc(0),
+    registerSavedMedia: async () => null,
+    sendJson: (res, status, payload, headers = {}) => {
+      res.statusCode = status;
+      res.headers = headers;
+      res.body = payload;
+    },
+    sendError: (res, err) => {
+      res.statusCode = err?.statusCode || 500;
+      res.body = { error: err?.message || "err" };
+    },
+  });
+
+  const hitRes = { writeHead(status, headers) { this.statusCode = status; this.headers = headers; }, end(buf) { this.body = buf; } };
+  await mockApi.handle({
+    method: "GET",
+    url: "/api/image-thumbnails/poster?source=%2Foutput%2Fvid-0.mp4&ms=0&size=1440",
+    headers: { host: "127.0.0.1:3199" },
+    auth: { user: { id: "u1" } },
+  }, hitRes);
+  assert.equal(hitRes.statusCode, 200);
+  assert.equal(hitRes.headers["Cache-Control"], "private, max-age=86400");
+  assert.equal(hitRes.headers["Content-Type"], "image/webp");
+
+  cachedBytes = null;
+  const missRes = {};
+  await mockApi.handle({
+    method: "GET",
+    url: "/api/image-thumbnails/poster?source=%2Foutput%2Fvid-0.mp4&ms=0&size=1440",
+    headers: { host: "127.0.0.1:3199" },
+    auth: { user: { id: "u1" } },
+  }, missRes);
+  assert.equal(missRes.statusCode, 200);
+  assert.equal(missRes.headers["Cache-Control"], "private, no-store");
+  assert.ok(missRes.body && missRes.body.id);
+
+  const pendingRes = {};
+  await mockApi.handle({
+    method: "GET",
+    url: "/api/image-thumbnails/poster?source=%2Foutput%2Fvid-0.mp4&ms=0&size=1440",
+    headers: { host: "127.0.0.1:3199" },
+    auth: { user: { id: "u1" } },
+  }, pendingRes);
+  assert.equal(pendingRes.statusCode, 202);
+  assert.equal(pendingRes.headers["Cache-Control"], "private, no-store");
+});

@@ -391,6 +391,7 @@
     if (profile.mode === "ratio-resolution" && (!ratios.length || !resolutions.length)) return null;
     if (profile.mode === "fixed-size" && !sizes.length) return null;
     const requestedDefault = normalizeResolutionLevel(profile.defaultResolution);
+    const maxReferenceImages = Number(profile.maxReferenceImages || 0);
     return {
       mode: profile.mode,
       ratios,
@@ -398,6 +399,7 @@
       resolutions: profile.mode === "ratio-resolution" ? resolutions : [],
       defaultSize: options.includes(profile.defaultSize) ? profile.defaultSize : options[0] || "custom",
       defaultResolution: resolutions.includes(requestedDefault) ? requestedDefault : resolutions[0] || "",
+      ...(Number.isInteger(maxReferenceImages) && maxReferenceImages > 0 ? { maxReferenceImages } : {}),
     };
   }
 
@@ -704,6 +706,21 @@
     return choices;
   }
 
+  function maxReferenceImagesForModel(modelId = "", modelConfig = null) {
+    const declared = Number(
+      modelConfig?.maxReferenceImages
+      || modelConfig?.imageParameters?.maxReferenceImages
+      || 0,
+    );
+    if (Number.isInteger(declared) && declared > 0) return declared;
+    const raw = String(modelId || modelConfig?.modelId || modelConfig?.id || "").trim().toLowerCase();
+    if (!raw) return 4;
+    if (raw === "midjourney" || raw.includes("midjourney")) return 4;
+    if (raw.includes("nano-banana") || raw.includes("gemini") || raw.includes("zhenzhen-image-nb")) return 14;
+    if (raw.includes("gpt-image") || raw.includes("qwen-image") || raw.includes("seedream")) return 8;
+    return 4;
+  }
+
   return {
     JIMENG_VIDEO_RATIOS,
     SEEDANCE_VIDEO_RATIOS,
@@ -713,6 +730,7 @@
     parseResolutionChoice,
     normalizeImageParameterProfile,
     normalizeImageParameters,
+    maxReferenceImagesForModel,
     validateOpenAiDimensions,
     videoResolutionsFor,
     videoDurationRangeFor,

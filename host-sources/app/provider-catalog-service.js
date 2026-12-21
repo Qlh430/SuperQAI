@@ -1,7 +1,7 @@
 "use strict";
 
 const DefaultImageResolutionRules = require("./image-resolution-rules");
-const { imageParametersForModel } = require("./image-model-rules");
+const { imageParametersForModel, maxReferenceImagesForModel } = require("./image-model-rules");
 const { summarizeProviderCatalogHealth } = require("./provider-catalog-health");
 
 function normalizeModelPrice(value) {
@@ -31,6 +31,7 @@ function catalogImagePresentation(model, imageCatalog) {
     modelProtocolRuntime: model.modelProtocolRuntime || model.modelProtocol,
     resolutions: imageParameters?.resolutions || imageCatalog.catalogImageResolutions(model, jimeng),
     ...(imageParameters ? { imageParameters } : {}),
+    maxReferenceImages: maxReferenceImagesForModel(model.modelId || model.id, { ...model, imageParameters }),
     platform: jimeng ? "jimeng" : imageCatalog.catalogImagePlatform(model),
     family: jimeng
       ? imageCatalog.normalizeJimengImageFamily("", model.modelId || model.id)

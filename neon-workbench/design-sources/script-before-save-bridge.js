@@ -1567,6 +1567,7 @@ function renderCanvasSceneLayer() {
     y: canvasState.y,
   };
   try {
+    window.CanvasNodeVisuals?.beginPosterFrame?.();
     layer.render(renderOptions);
     if (interaction) {
       interaction.canvas.parentElement.hidden = activeRows.length === 0;
@@ -17199,6 +17200,31 @@ function canvasPromptMaterialCompatibility(target, type) {
   return { ok: accepted.includes(type), message };
 }
 
+function getCanvasImageReferenceLimit(node, modelId = "", catalogModel = null) {
+  const kind = getCanvasNodeKind(node);
+  if (kind === "comfy" || node?.dataset?.canvasEngine === "comfyui") {
+    const mode = node?.querySelector?.(".canvas-comfy-mode")?.value || node?.dataset?.comfyMode || "qwen-image21";
+    return mode === "qwen-image21" ? 8 : mode === "shoe-swap" ? 2 : 1;
+  }
+  const activeModel = String(modelId || node?.querySelector?.(".canvas-node-model")?.value || node?.dataset?.canvasModel || "").trim();
+  if (kind === "midjourney" || (activeModel && isMidjourneyModel(activeModel))) return 4;
+  const catalog = catalogModel || (activeModel ? getCanvasImageCatalogModel(activeModel) : null);
+  const candidate = activeModel ? canvasImageModelCandidates.find((item) => String(item?.id || "") === activeModel) : null;
+  const merged = { ...(candidate || {}), ...(catalog || {}) };
+  if (typeof window.ImageResolutionRules?.maxReferenceImagesForModel === "function") {
+    return window.ImageResolutionRules.maxReferenceImagesForModel(activeModel, merged);
+  }
+  const declared = Number(merged.maxReferenceImages || merged.imageParameters?.maxReferenceImages || 0);
+  if (Number.isInteger(declared) && declared > 0) return declared;
+  const raw = String(activeModel || merged.modelId || merged.id || "").trim().toLowerCase();
+  if (!raw) return 4;
+  if (raw === "midjourney" || raw.includes("midjourney")) return 4;
+  if (raw.includes("nano-banana") || raw.includes("gemini") || raw.includes("zhenzhen-image-nb")) return 14;
+  if (raw.includes("gpt-image") || raw.includes("qwen-image") || raw.includes("seedream")) return 8;
+  return 4;
+}
+window.getCanvasImageReferenceLimit = getCanvasImageReferenceLimit;
+
 function canvasPromptMaterialLimit(target, type) {
   if (type === "text") return Infinity;
   const kind = getCanvasNodeKind(target);
@@ -17215,7 +17241,8 @@ function canvasPromptMaterialLimit(target, type) {
     return mode === "qwen-image21" ? 8 : mode === "shoe-swap" ? 2 : 1;
   }
   if (kind === "audio-generator") return 1;
-  if (kind === "image" || kind === "midjourney") return 4;
+  if (kind === "midjourney") return 4;
+  if (kind === "image") return getCanvasImageReferenceLimit(target);
   return Infinity;
 }
 
@@ -17912,10 +17939,11 @@ function getCanvasPromptImageRequest(node, ownPrompt, refs) {
       return { error: `${mention.label} 的素材或连线已失效，请重新引用。` };
     }
   }
-  if (!images.length) return refs.length > 4 && usesCanvasImageReferencePositions(node)
-    ? { error: `当前 API 图片生成最多支持 4 张参考图，当前有 ${refs.length} 张。请调整参考图或切换到兼容的生成模型。` }
+  const referenceLimit = getCanvasImageReferenceLimit(node);
+  if (!images.length) return refs.length > referenceLimit && usesCanvasImageReferencePositions(node)
+    ? { error: `当前模型最多支持 ${referenceLimit} 张参考图，当前有 ${refs.length} 张。请减少参考图或切换支持更多参考图的模型。` }
     : { refs: refs.map(ref => ({ ...ref, url: ref.originalUrl || ref.url })) };
-  const positioned = getCanvasPositionedImageRequest(node, ownPrompt, refs, 4, images);
+  const positioned = getCanvasPositionedImageRequest(node, ownPrompt, refs, referenceLimit, images);
   if (positioned) return positioned;
   const selected = new Map();
   const slots = new Map();
@@ -17928,7 +17956,7 @@ function getCanvasPromptImageRequest(node, ownPrompt, refs) {
     const image = resolveCanvasPromptImage(node, mention);
     if (!image) return { error: `${mention.label} 的原始素材已不可用，请移除后重新引用。` };
     const number = Number(mention.label.match(/\d+$/)[0]);
-    if (!node.dataset.photoFidelity && (number > 4 || slots.has(number) && slots.get(number) !== image.url)) {
+    if (!node.dataset.photoFidelity && (number > referenceLimit || slots.has(number) && slots.get(number) !== image.url)) {
       return { error: `${mention.label} 的素材编号不一致，请重新引用。` };
     }
     slots.set(number, image.url);
@@ -17944,8 +17972,7 @@ function getCanvasPromptImageRequest(node, ownPrompt, refs) {
     && !explicit.some(image => image.sourceNodeId === ref.sourceNodeId
       && (image.sourcePort || "output") === (ref.sourcePort || "output")
       && (ref.key === `image:${ref.sourceNodeId}:output` || ref.sourcePort?.startsWith("member-output:"))));
-  // The existing image edit service accepts at most four original images.
-  if (explicit.length + implicit.length > 4) return { error: "当前图片生成最多支持 4 张参考图，请减少引用或已连接图片。" };
+  if (explicit.length + implicit.length > referenceLimit) return { error: `当前模型最多支持 ${referenceLimit} 张参考图，请减少引用或已连接图片。` };
   if (node.dataset.photoFidelity) return { refs: [...explicit, ...implicit] };
   const inputs = Array.from({ length: explicit.length + implicit.length }, (_, index) => {
     const url = slots.get(index + 1);
@@ -17981,7 +18008,7 @@ function getCanvasPositionedImageRequest(node, prompt, refs, limit, mentions = r
     if (bound && identity(bound) !== identity(image)) return { error: `${mention.label} 同时指向不同素材，请重新引用。` };
     selected.set(number, image);
   }
-  if (selected.size > limit) return { error: `当前模型最多提交 ${limit} 张参考图，请减少提示词引用。` };
+  if (selected.size > limit) return { error: `当前模型最多支持 ${limit} 张参考图，请减少提示词引用。` };
   const explicit = [...selected.entries()].sort(([a], [b]) => a - b);
   const implicit = refs.filter(ref => !explicit.some(([, image]) => image.key && ref.key ? image.key === ref.key
     : image.sourceNodeId === ref.sourceNodeId && (image.sourcePort || "output") === (ref.sourcePort || "output")))
@@ -19277,10 +19304,10 @@ async function runCanvasImageEditRequest(node, options) {
   if (engine === "comfyui") {
     return runCanvasComfyNode(node, options);
   }
-  if (node.querySelector(".canvas-node-model")?.dataset.catalogUnavailable === "true") { setCanvasNodeStatus(node, "所选模型已移除或能力不匹配，请重新选择。"); return { ok: false, code: "model_unavailable" }; }
+  if (node.querySelector(".canvas-node-model")?.dataset.catalogUnavailable === "true") { setCanvasNodeStatus(node, "所选模型已移除或能力不匹配，请重新选择。", { state: "failed" }); return { ok: false, code: "model_unavailable" }; }
   const pendingPrompt = getCanvasPendingPromptInput(node);
   if (pendingPrompt) {
-    setCanvasNodeStatus(node, pendingPrompt);
+    setCanvasNodeStatus(node, pendingPrompt, { state: "warning" });
     return { ok: false, code: "upstream_text_pending", error: pendingPrompt };
   }
   syncCanvasPromptFromTextInputs(node);
@@ -19294,7 +19321,7 @@ async function runCanvasImageEditRequest(node, options) {
     }
   }
   const sourceError = await hydrateCanvasPromptSources(node);
-  if (sourceError) { setCanvasNodeStatus(node, sourceError); return { ok: false, error: sourceError }; }
+  if (sourceError) { setCanvasNodeStatus(node, sourceError, { state: "failed" }); return { ok: false, error: sourceError }; }
   const visualPresets = window.FloraVisualPresets?.serialize?.(node) || {};
   let prompt = getCanvasGenerationPrompt(node, ownPrompt);
   const presetNegative = window.FloraVisualPresets?.buildNegativePrompt?.(node) || "";
@@ -19304,7 +19331,7 @@ async function runCanvasImageEditRequest(node, options) {
   let refs = getCanvasIncomingRefs(node.dataset.id);
   const mentionRequest = getCanvasPromptImageRequest(node, ownPrompt, refs);
   if (mentionRequest.error) {
-    setCanvasNodeStatus(node, mentionRequest.error);
+    setCanvasNodeStatus(node, mentionRequest.error, { state: "failed" });
     return { ok: false, code: "invalid_prompt_reference", error: mentionRequest.error };
   }
   refs = mentionRequest.refs;
@@ -19344,17 +19371,17 @@ async function runCanvasImageEditRequest(node, options) {
         throw new Error("摄影节点的图像编辑模型或接口与确认方案不一致，请重新确认后再提交。");
       }
     } catch (cause) {
-      setCanvasNodeStatus(node, cause.message);
+      setCanvasNodeStatus(node, cause.message, { state: "failed" });
       return { ok: false, code: "photo_fidelity_changed", error: cause.message };
     }
   }
   const referenceSignature = getCanvasImageReferenceSignature(node);
   if (!prompt) {
-    setCanvasNodeStatus(node, "请输入提示词");
+    setCanvasNodeStatus(node, "请输入提示词", { state: "failed" });
     return { ok: false, code: "prompt_required", error: "请输入提示词" };
   }
   if (!activeModel) {
-    setCanvasNodeStatus(node, "请选择模型");
+    setCanvasNodeStatus(node, "请选择模型", { state: "failed" });
     return { ok: false, code: "model_required", error: "请选择模型" };
   }
   const explicitReferences = readCanvasPromptMentions(node, ownPrompt).some(item => item.type === "image");
@@ -19362,7 +19389,7 @@ async function runCanvasImageEditRequest(node, options) {
   if (explicitReferences && !automaticSelection && (isMidjourneyModel(activeModel)
     || Array.isArray(candidate?.capabilities) && !candidate.capabilities.some(capability => ["image.edit", "edit"].includes(capability)))) {
     const error = "当前模型不支持此处的 @ 参考图，请选择支持参考图的图片模型。";
-    setCanvasNodeStatus(node, error);
+    setCanvasNodeStatus(node, error, { state: "failed" });
     return { ok: false, code: "unsupported_prompt_reference", error };
   }
   if (!refs.length && node.dataset.imageSrc) refs.push({ name: node.dataset.imageName || "当前图片", url: node.dataset.imageSrc });
@@ -19396,12 +19423,12 @@ async function runCanvasImageEditRequest(node, options) {
     while (activeModel) {
       guard?.assertActive();
       if (node.querySelector(".canvas-node-size")?.value === "custom" && !applyCanvasCustomImageSize(node)) {
-        setCanvasNodeStatus(node, "自定义尺寸不符合 OpenAI 规则");
+        setCanvasNodeStatus(node, "自定义尺寸不符合 OpenAI 规则", { state: "failed" });
         return { ok: false, code: "invalid_size", error: "自定义尺寸不符合 OpenAI 规则" };
       }
       const compatibility = syncCanvasNodeResolutionState(node);
       if (!compatibility.supported && !validatesDimensionsOnSubmit) {
-        setCanvasNodeStatus(node, compatibility.reason);
+        setCanvasNodeStatus(node, compatibility.reason, { state: "failed" });
         return { ok: false, code: "unsupported_resolution", error: compatibility.reason };
       }
 
@@ -21657,22 +21684,27 @@ function createCanvasResultDownload(node) {
   return button;
 }
 
-function setCanvasNodeStatus(node, message) {
+function setCanvasNodeStatus(node, message, { state = "" } = {}) {
   // Status always lands in the node's own status band. It must never fall back
   // to a title-band span: that used to overwrite the node name with progress
   // text on every node kind that had no dedicated status element.
   const target = getCanvasNodeStatusElement(node);
   if (!target) return;
   const text = String(message ?? "");
+  const resolvedState = state || canvasNodeStatusState(text);
   target.textContent = text;
-  target.dataset.state = canvasNodeStatusState(text);
+  target.dataset.state = resolvedState;
   if (text) target.title = text;
   else target.removeAttribute("title");
   syncCanvasNodeFooterVisibility(node);
   // 壳体的状态行是从节点状态镜像过来的，而它只监听节点的直接子节点变化，只改文字不会同步；
   // 这里直接写状态行，不调整节点同步 —— 同步流程里还会回写节点状态，会形成循环刷新。
   const shellStatus = node.querySelector(":scope > .flora-node-shell > .flora-node-live-status");
-  if (shellStatus && shellStatus.textContent !== text) shellStatus.textContent = text;
+  if (shellStatus) {
+    if (shellStatus.textContent !== text) shellStatus.textContent = text;
+    if (shellStatus.dataset.state !== resolvedState) shellStatus.dataset.state = resolvedState;
+  }
+  window.FloraGeneratorComposer?.syncStatus?.(node);
 }
 
 function refreshCanvasConnectedNodes(sourceId) {
@@ -27589,9 +27621,13 @@ function resolveCanvasNodeKind(node) {
 
 function canvasNodeStatusState(text) {
   const value = String(text || "");
-  if (/失败|错误|不可用/.test(value)) return "failed";
+  if (/失败|错误|不可用|不支持|不符合|无法|不能|最多(?:支持|提交)|请减少|请先|请重新|请输入|请选择|请连接|请上传|请检查|请调整|已断开|已失效|已移除/.test(value)) {
+    return "failed";
+  }
   if (/部分内容|未完成|输出上限|提前中断/.test(value)) return "warning";
-  if (/正在|生成中|处理中|提交|排队|编辑中|上传中/.test(value)) return "running";
+  if (/^(?:正在|已提交|排队|生成中|处理中|编辑中|上传中)|(?:生成中|处理中|编辑中|上传中)[….]*$/.test(value)) {
+    return "running";
+  }
   // Historical placeholder labels are never rendered as default node status;
   // retain this guard for old saved board data without treating them as results.
   if (/^待|^等待/.test(value)) return "idle";

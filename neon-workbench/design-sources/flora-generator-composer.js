@@ -1696,21 +1696,30 @@
     const native = state.node.querySelector(":scope > .canvas-node-footer > .canvas-node-status")
       || state.nativeStatus || state.node.querySelector(".canvas-node-bar-status, .canvas-node-status, .canvas-h3-status, .canvas-audio-generator-status");
     const nativeText = native?.textContent?.trim() || "";
-    const tone = native?.dataset.state || (/失败|错误|不可用/.test(nativeText) ? "failed" : "idle");
+    const tone = native?.dataset.state || (/失败|错误|不可用|不支持|不符合|无法|不能|最多(?:支持|提交)|请减少/.test(nativeText) ? "failed" : "idle");
     // The composer keeps no permanent status row: the run button already carries
     // the busy state, and progress or completion copy only pushed the panel
     // down. Guidance and failures keep their words so nothing is lost.
     const showText = tone === "failed" || tone === "error" || tone === "warning"
-      || /^(?:请输入|请选择|请先|请连接|请上传|请检查|请重试|请重新)/.test(nativeText)
+      || /^(?:请输入|请选择|请先|请连接|请上传|请检查|请重试|请重新|当前模型最多|当前.*最多支持)/.test(nativeText)
       || (state.node.classList.contains("canvas-node-image")
-        && /请(?:先|连接|移除|在画布|重新|返回|勿重复)|^等待上游图片/.test(nativeText))
-      || /不支持|不可用|不符合|已移除|无法|不能/.test(nativeText);
+        && /请(?:先|连接|移除|减少|调整|在画布|重新|返回|勿重复)|^等待上游图片/.test(nativeText))
+      || /不支持|不可用|不符合|已移除|已断开|已失效|无法|不能|最多/.test(nativeText);
     const mentionWarning = state.node.dataset.photoFidelity
       && state.panel.querySelector(".flora-prompt-mention-warning:not([hidden])");
-    const text = showText && nativeText !== "待完成" && nativeText !== mentionWarning?.textContent ? nativeText : "";
+    let text = showText && nativeText !== "待完成" && nativeText !== mentionWarning?.textContent ? nativeText : "";
+    let resolvedTone = tone;
+    if (!text && state.node.dataset.floraKind === "generator" && typeof root.getCanvasImageReferenceLimit === "function") {
+      const limit = root.getCanvasImageReferenceLimit(state.node);
+      const refCount = state.referencesView?.querySelectorAll?.(".flora-generator-reference-card")?.length || 0;
+      if (Number.isFinite(limit) && refCount > limit) {
+        text = `当前模型最多支持 ${limit} 张参考图，当前已有 ${refCount} 张，请减少后再生成。`;
+        resolvedTone = "warning";
+      }
+    }
     if (state.status.textContent !== text) state.status.textContent = text;
     if (state.status.hidden !== !text) state.status.hidden = !text;
-    if (state.status.dataset.state !== tone) state.status.dataset.state = tone;
+    if (state.status.dataset.state !== resolvedTone) state.status.dataset.state = resolvedTone;
     const run = state.actions.querySelector(".canvas-node-run");
     if (run) {
       const busy = String(run.getAttribute("aria-busy") === "true"
@@ -2226,13 +2235,18 @@
     // 到上限后收起加号入口，删掉任意一张才会重新出现。
     if (state.addReference) {
       const kind = state.node.dataset.floraKind;
-      const limit = kind === "minimax-h3" ? 9 : kind === "generator" ? 8 : Infinity;
+      const limit = kind === "minimax-h3"
+        ? 9
+        : kind === "generator"
+          ? (typeof root.getCanvasImageReferenceLimit === "function" ? root.getCanvasImageReferenceLimit(state.node) : 8)
+          : Infinity;
       const overLimit = items.length >= limit;
       if (state.addReference.hidden !== overLimit) state.addReference.hidden = overLimit;
       state.addReference.title = overLimit
-        ? `最多 ${limit} 张参考素材，删除一张后可继续添加`
+        ? `当前模型最多支持 ${limit} 张参考素材，删除多余素材后可继续添加`
         : "添加参考素材";
     }
+    syncStatus(state);
   }
 
   // The add button sits directly behind the material cards; host captions such
@@ -2945,7 +2959,12 @@
     unmountEnginePickers(node);
   }
 
-  root.FloraGeneratorComposer = Object.freeze({ mount, sync, syncViewport, unmount, mountEnginePicker, unmountEnginePickers,
+  function syncNodeStatus(node) {
+    const state = mounted.get(node);
+    if (state) syncStatus(state);
+  }
+
+  root.FloraGeneratorComposer = Object.freeze({ mount, sync, syncStatus: syncNodeStatus, syncViewport, unmount, mountEnginePicker, unmountEnginePickers,
     resetForEngineSwitch, findPromptClipboardReferences, exportPromptClipboardText, formatPromptReferenceLabel, setPromptReferencePreview, createPromptReferenceChip,
     createAgentReferencePicker });
 })(typeof window !== "undefined" ? window : globalThis);

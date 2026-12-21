@@ -49,7 +49,7 @@ function createThumbnailHttpApi({
     if (req.method === "GET") {
       const data = cache.read();
       if (data) {
-        res.writeHead(200, { ...headers, "Content-Type": "image/webp", "Content-Length": data.length });
+        res.writeHead(200, { "Cache-Control": "private, max-age=86400", "Content-Type": "image/webp", "Content-Length": data.length });
         return res.end(data);
       }
       if (!owner) return sendJson(res, 200, { localOnly: true }, headers);
