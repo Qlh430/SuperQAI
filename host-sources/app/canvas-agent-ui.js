@@ -14362,6 +14362,22 @@
     return `继续完成刚才中断的任务。原始目标：${String(prompt || "").slice(0, 6000)}\n先检查当前画布和对话里的已完成工具结果，不要重复创建节点或重复提交已经尝试过的付费生成。`;
   }
 
+  function isCanvasAgentBalanceExhausted(rawText, httpStatus = 0) {
+    if (typeof window !== "undefined" && typeof window.isBalanceExhaustedMessage === "function") {
+      return window.isBalanceExhaustedMessage(rawText, httpStatus);
+    }
+    if (Number(httpStatus) === 402) return true;
+    const text = String(rawText || "").toLowerCase().replace(/[_-]+/g, " ");
+    const withoutRefund = text
+      .replace(/[^.!?\n。！？]*\b(?:refund|refunded|returned|restored)\b[^.!?\n。！？]*/gi, " ")
+      .replace(/[^。！？\n]*(?:已退还|已退款|已返还|自动退回)[^。！？\n]*/g, " ");
+    return /\binsufficient\s+(?:user\s+)?(?:balance|quota|credits?|funds)\b/.test(withoutRefund)
+      || /\b(?:balance|quota|credits?|funds)\b.{0,40}\b(?:insufficient|exhausted|depleted|exceeded|not enough|too low)\b/.test(withoutRefund)
+      || /\b(?:exceeded|exhausted|out of|no)\b.{0,25}\b(?:quota|credits?|balance)\b/.test(withoutRefund)
+      || /\bbilling\s+hard\s+limit\s+reached\b/.test(withoutRefund)
+      || /(?:余额|额度|配额|积分|点数).{0,12}(?:不足|耗尽|用尽|超限|已用完)|(?:超出|超过).{0,12}(?:额度|配额)|欠费/.test(withoutRefund);
+  }
+
   function getCanvasAgentRecoveryCategory(error) {
     const raw = String(error?.message || error || "").toLowerCase();
     if (error?.name === "AbortError") return "cancelled";
@@ -14369,7 +14385,7 @@
       return String(error.category).toLowerCase();
     }
     if (/api\s*key|unauthori[sz]ed|forbidden|鉴权|无权限/.test(raw)) return "auth";
-    if (/balance|quota|credit|billing|余额|欠费/.test(raw)) return "balance";
+    if (isCanvasAgentBalanceExhausted(raw, error?.httpStatus || error?.status)) return "balance";
     if (/没有已配置且支持当前任务|requires a current board|当前画布已改变|专业流程当前不可用/.test(raw)) return "task";
     if (isCanvasAgentProtocolStateError(error)) return "protocol";
     if (/timeout|timed out|超时/.test(raw)) return "timeout";
@@ -14744,7 +14760,7 @@
     if (/api\s*key|未配置|unauthori[sz]ed|forbidden|鉴权|无权限/i.test(raw)) {
       return "Agent 服务尚未配置好，请先检查 API 接入设置。当前画布和对话已保留。";
     }
-    if (/balance|quota|credit|billing|余额|欠费/i.test(raw)) {
+    if (isCanvasAgentBalanceExhausted(raw, error?.httpStatus || error?.status)) {
       return "当前服务额度不足，任务没有丢失；补充额度后可以继续。";
     }
     if (/(?:401|unauthorized|invalid.{0,12}api.?key|鉴权|认证失败)/i.test(`${raw} ${detail}`)) {
@@ -14756,7 +14772,7 @@
     if (/(?:429|rate.?limit|too many requests|请求过于频繁)/i.test(`${raw} ${detail}`)) {
       return detail ? `Agent 模型服务限流：${detail}` : "Agent 模型服务暂时限流，请稍后重试。";
     }
-    if (/(?:balance|quota|credit|billing|余额|欠费|额度)/i.test(`${raw} ${detail}`)) {
+    if (isCanvasAgentBalanceExhausted(`${raw} ${detail}`, error?.httpStatus || error?.status)) {
       return detail ? `Agent 服务额度不足：${detail}` : "Agent 服务额度不足，请检查当前模型服务余额。";
     }
     if (error?.recoverable || /timeout|timed out|network|fetch failed|服务暂时不可用|所有可用(?:模型)?服务|模型服务|Agent 服务/i.test(raw)) {

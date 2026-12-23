@@ -1309,3 +1309,704 @@ test("video poster cache prevents cyclic flicker on 45+ visible video nodes, pro
   assert.equal(pendingRes.statusCode, 202);
   assert.equal(pendingRes.headers["Cache-Control"], "private, no-store");
 });
+
+test("canvas wires enforce single ownership across Scene/SVG, unify +48px Flora port geometry, stop 80/240 dropping, and invalidate scenePage across 30% zoom", async () => {
+  const scriptSrc = fs.readFileSync(
+    path.join(__dirname, "design-sources", "script-before-save-bridge.js"),
+    "utf8",
+  );
+  const { CanvasViewportDataSource } = require("../host-sources/app/canvas-viewport-data-source.js");
+
+  const extractFn = (name) => {
+    const start = scriptSrc.indexOf(`function ${name}(`);
+    assert.ok(start >= 0, `Expected function ${name} in script-before-save-bridge.js`);
+    let parenDepth = 0;
+    let paramsEnd = -1;
+    for (let i = start + `function ${name}`.length; i < scriptSrc.length; i++) {
+      if (scriptSrc[i] === "(") parenDepth++;
+      else if (scriptSrc[i] === ")") {
+        parenDepth--;
+        if (parenDepth === 0) { paramsEnd = i; break; }
+      }
+    }
+    assert.ok(paramsEnd > start, `Unbalanced params for ${name}`);
+    let depth = 0;
+    let bodyStart = -1;
+    for (let i = paramsEnd + 1; i < scriptSrc.length; i++) {
+      const ch = scriptSrc[i];
+      if (ch === "{") {
+        if (bodyStart < 0) bodyStart = i;
+        depth++;
+      } else if (ch === "}") {
+        depth--;
+        if (bodyStart >= 0 && depth === 0) return scriptSrc.slice(start, i + 1);
+      }
+    }
+    throw new Error(`Unbalanced braces for ${name}`);
+  };
+
+  const extracted = [
+    extractFn("getCanvasConnectionOwnerKey"),
+    extractFn("resolveSceneWireEndpoint"),
+    extractFn("getCanvasSvgOwnedConnectionKeys"),
+    extractFn("getCanvasSceneConnectionSegments"),
+    extractFn("isLocalCanvasSceneConnection"),
+    extractFn("getVisibleCanvasConnections"),
+  ].join("\n\n");
+
+  const residentNodes = new Map();
+  const makeNode = (id, kind, x, y, width = 300, height = 200) => ({ id: String(id), kind, x, y, width, height });
+  residentNodes.set("gen-1", makeNode("gen-1", "image", 900, 300, 400, 400));
+  for (let i = 1; i <= 6; i++) {
+    residentNodes.set(`mat-${i}`, makeNode(`mat-${i}`, "upload", 100, i * 240, 260, 180));
+  }
+  const offscreenSource = makeNode("mat-far", "upload", -800, 300, 260, 180);
+
+  let currentScale = 0.33;
+  let selectedIds = new Set();
+  let pendingOps = [];
+  let connections = Array.from({ length: 6 }, (_, i) => ({
+    from: `mat-${i + 1}`, to: "gen-1", fromPort: "output", toPort: "input",
+  }));
+
+  const resolveGeom = (node) => {
+    const m = typeof node === "object" ? node : residentNodes.get(String(node));
+    if (!m) return null;
+    const offset = m.kind === "group" ? 0 : 48;
+    return {
+      outerBounds: {
+        left: m.x,
+        top: m.y + offset,
+        right: m.x + m.width,
+        bottom: m.y + offset + m.height,
+      },
+    };
+  };
+
+  const serverScenePage = {
+    mode: "scene",
+    localRepresentation: true,
+    visualNodes: [
+      ...[...residentNodes.values()].map(n => [n.id, n.kind, n.x, n.y, n.width, n.height, 1, ""]),
+      [offscreenSource.id, offscreenSource.kind, offscreenSource.x, offscreenSource.y, offscreenSource.width, offscreenSource.height, 1, ""],
+    ],
+    // Simulate legacy server coordinates (without +48 offset) to verify client realigns them cleanly!
+    visualConnections: [
+      ...Array.from({ length: 6 }, (_, i) => [360, (i + 1) * 240 + 90, 900, 500]).flat(),
+      -540, 390, 900, 500,
+    ],
+    visualConnectionNodes: [
+      ...Array.from({ length: 6 }, (_, i) => [`mat-${i + 1}`, "gen-1", "output", "input"]),
+      ["mat-far", "gen-1", "output", "input"],
+    ],
+  };
+
+  const scope = {
+    Number, String, Boolean, Array, Map, Set, Math, Object, Infinity,
+    document: { querySelector: () => ({ clientWidth: 1600, clientHeight: 1000 }) },
+    window: {
+      CanvasVirtualizationRules: {
+        getViewportCanvasRect: () => ({ left: -2000, top: -2000, right: 4000, bottom: 4000 }),
+        getConnectionBounds: (a, b) => ({
+          left: Math.min(a.x, b.x), top: Math.min(a.y, b.y),
+          right: Math.max(a.x, b.x), bottom: Math.max(a.y, b.y),
+        }),
+        rectsIntersect: () => true,
+      },
+    },
+    CanvasConnectionRules: {
+      connectionKey: (item) => `${item.from}:${item.fromPort || "output"}->${item.to}:${item.toPort || "input"}`,
+    },
+    canvasRepresentation: { enabled: () => true },
+    canvasPagedStore: {
+      scenePage: serverScenePage,
+      getPendingOperations: () => pendingOps,
+    },
+    canvasVirtualStore: {
+      has: (id) => residentNodes.has(String(id)),
+      get: (id) => residentNodes.get(String(id)) || null,
+    },
+    canvasState: {
+      get scale() { return currentScale; },
+      get connections() { return connections; },
+      get selectedIds() { return selectedIds; },
+      selectionDragging: false,
+      selectedSceneItems: new Map(),
+      x: 0, y: 0,
+    },
+    getCachedCanvasViewportSize: () => ({ width: 1600, height: 1000 }),
+    getCanvasNode: () => null,
+    resolveNodeVisualGeometry: resolveGeom,
+    getCanvasConnectionPortPoint: (id, port) => {
+      const b = resolveGeom(id)?.outerBounds;
+      if (!b) return null;
+      return { x: port === "output" ? b.right : b.left, y: (b.top + b.bottom) / 2 };
+    },
+    clampCanvasWireEndpoint: (pt) => pt,
+    getCanvasConnectionCommands: () => [],
+  };
+  vm.createContext(scope);
+  vm.runInContext(extracted, scope);
+
+  // 1. At 33% zoom with cached server scenePage: SVG owns all 6 resident wires; Scene ONLY draws the 1 non-resident wire (ZERO double wires!)
+  currentScale = 0.33;
+  const svgAt33 = scope.getVisibleCanvasConnections();
+  const sceneAt33 = scope.getCanvasSceneConnectionSegments(serverScenePage);
+  assert.equal(svgAt33.length, 6, "SVG should render all 6 resident wires at 33% zoom");
+  assert.equal(sceneAt33.length, 4, "Scene should ONLY emit the 1 non-resident wire (4 coords), zero duplicates of SVG-owned wires");
+  // Verify the non-resident wire's endpoints match Flora +48px port center!
+  assert.equal(sceneAt33[0], -540);
+  assert.equal(sceneAt33[1], 300 + 48 + 90);
+  assert.equal(sceneAt33[2], 900);
+  assert.equal(sceneAt33[3], 300 + 48 + 200);
+
+  // 2. At 15% zoom with 300+ connections and 1 selected node:
+  //    - Unselected edges move strictly to Scene Canvas (ZERO 80/240 dropping!)
+  //    - Selected node's edges stay strictly on SVG (zero duplicates!)
+  currentScale = 0.15;
+  selectedIds = new Set(["mat-1"]);
+  const bulkConnections = [];
+  const bulkEndpoints = [];
+  const bulkSegments = [];
+  for (let i = 1; i <= 320; i++) {
+    const id = `bulk-${i}`;
+    residentNodes.set(id, makeNode(id, "upload", 0, i * 10, 200, 100));
+    bulkConnections.push({ from: id, to: "gen-1", fromPort: "output", toPort: "input" });
+    bulkEndpoints.push([id, "gen-1", "output", "input"]);
+    bulkSegments.push(200, i * 10 + 50, 900, 500);
+  }
+  connections = [
+    { from: "mat-1", to: "gen-1", fromPort: "output", toPort: "input" },
+    ...bulkConnections,
+  ];
+  const bigScenePage = {
+    mode: "scene",
+    localRepresentation: true,
+    visualNodes: [...residentNodes.values()].map(n => [n.id, n.kind, n.x, n.y, n.width, n.height, 1, ""]),
+    visualConnections: [360, 330, 900, 500, ...bulkSegments],
+    visualConnectionNodes: [["mat-1", "gen-1", "output", "input"], ...bulkEndpoints],
+  };
+  const svgAt15 = scope.getVisibleCanvasConnections();
+  const sceneAt15 = scope.getCanvasSceneConnectionSegments(bigScenePage);
+  assert.equal(svgAt15.length, 1, "Only selected node's wire stays on SVG at 15% zoom");
+  assert.equal(sceneAt15.length, 320 * 4, "All 320 unselected wires render in full on Scene Canvas (no 80/240 drop, no duplicate of mat-1)");
+  // Verify Scene wire Y matches Flora +48px midpoint for bulk-1
+  assert.equal(sceneAt15[1], 10 + 48 + 50);
+
+  // 3. Pending delete hides deleted edge immediately; pending upsert & live collaborator edge appear immediately!
+  pendingOps = [
+    { type: "connection.delete", before: { from: "bulk-2", to: "gen-1", fromPort: "output", toPort: "input" } },
+    { type: "connection.upsert", after: { from: "mat-2", to: "gen-1", fromPort: "output", toPort: "input" } },
+  ];
+  connections.push({ from: "mat-3", to: "gen-1", fromPort: "output", toPort: "input" });
+  const sceneWithPending = scope.getCanvasSceneConnectionSegments(bigScenePage);
+  // 320 - 1 (deleted bulk-2) + 1 (pending upsert mat-2) + 1 (live collab mat-3) = 321 edges
+  assert.equal(sceneWithPending.length, 321 * 4);
+
+  // 4. CanvasViewportDataSource.canReuse() invalidates scenePage when crossing 0.30 interactive threshold
+  const store = { boardRevision: 10, scenePage: { mode: "scene" }, lodPage: null };
+  const ds = new CanvasViewportDataSource({
+    fetchImpl: async () => ({ ok: true, json: async () => ({}) }),
+    store,
+    getBoardId: () => "board-1",
+  });
+  ds.lastFulfilled = {
+    boardId: "board-1",
+    rect: { left: -1000, top: -1000, right: 3000, bottom: 3000 },
+    scale: 0.2,
+    boardRevision: 10,
+    mode: "scene",
+  };
+  assert.equal(ds.canReuse("board-1", { left: 0, top: 0, right: 1000, bottom: 800 }, 0.25), true);
+  assert.equal(ds.canReuse("board-1", { left: 0, top: 0, right: 1000, bottom: 800 }, 0.33), false);
+
+  // 5. Backend canvas-db-worker.js writes & backfills Flora +48px connection_geometry (group stays +0px)
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bendo-wire-geom-"));
+  const harness = makeHttpHarness(tmpDir);
+  const dbPath = path.join(tmpDir, "canvas.db");
+  const runtimeDir = path.join(tmpDir, "app");
+  try {
+    await harness.repository.ready();
+    const created = await harness.invoke("POST", "/api/canvas/boards", "user-a", { id: "b-wire", title: "Wire Geom" });
+    assert.equal(created.status, 201);
+    const applied = await harness.invoke("POST", "/api/canvas/boards/b-wire/operations", "user-a", {
+      baseRevision: 0,
+      clientId: "client-a",
+      operations: [
+        { operationId: "op-n1", type: "node.upsert", entityId: "n-img", after: { id: "n-img", kind: "upload", x: 100, y: 200, width: 300, height: 180 } },
+        { operationId: "op-n2", type: "node.upsert", entityId: "n-gen", after: { id: "n-gen", kind: "image", x: 600, y: 200, width: 400, height: 400 } },
+        { operationId: "op-n3", type: "node.upsert", entityId: "n-grp", after: { id: "n-grp", kind: "group", x: 100, y: 800, width: 500, height: 300 } },
+        { operationId: "op-c1", type: "connection.upsert", entityId: "n-img:output->n-gen:input", after: { from: "n-img", to: "n-gen", fromPort: "output", toPort: "input" } },
+        { operationId: "op-c2", type: "connection.upsert", entityId: "n-grp:output->n-gen:input", after: { from: "n-grp", to: "n-gen", fromPort: "output", toPort: "input" } },
+      ],
+    });
+    assert.equal(applied.status, 200);
+    const { DatabaseSync } = require("node:sqlite");
+    const db = new DatabaseSync(dbPath);
+    const rows = db.prepare(`
+      SELECT c.from_id, g.from_x, g.from_y, g.to_x, g.to_y
+        FROM connections c JOIN connection_geometry g ON g.connection_pk = c.pk
+       ORDER BY c.from_id
+    `).all();
+    const imgEdge = rows.find(r => r.from_id === "n-img");
+    const grpEdge = rows.find(r => r.from_id === "n-grp");
+    assert.equal(imgEdge.from_y, 200 + 48 + 90);
+    assert.equal(imgEdge.to_y, 200 + 48 + 200);
+    assert.equal(grpEdge.from_y, 800 + 0 + 150);
+    assert.equal(grpEdge.to_y, 200 + 48 + 200);
+
+    // Corrupt geometry back to legacy pre-4.1.5 values (missing +48) and verify startup backfill heals them!
+    db.prepare("UPDATE connection_geometry SET from_y = from_y - 48, to_y = to_y - 48 WHERE connection_pk IN (SELECT pk FROM connections WHERE from_id = 'n-img')").run();
+    db.close();
+    await harness.repository.close();
+
+    const { createCanvasRepository } = require(path.join(runtimeDir, "canvas-repository.js"));
+    const repo2 = createCanvasRepository({ dbPath, workerPath: path.join(runtimeDir, "canvas-db-worker.js") });
+    try {
+      await repo2.ready();
+      const db2 = new DatabaseSync(dbPath, { readOnly: true });
+      const healed = db2.prepare(`
+        SELECT c.from_id, g.from_y, g.to_y
+          FROM connections c JOIN connection_geometry g ON g.connection_pk = c.pk
+         WHERE c.from_id = 'n-img'
+      `).get();
+      db2.close();
+      assert.equal(healed.from_y, 200 + 48 + 90);
+      assert.equal(healed.to_y, 200 + 48 + 200);
+    } finally {
+      await repo2.close();
+    }
+  } finally {
+    await harness.repository.close().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("image generation errors never misclassify refunded quota as balance exhausted and produce concise <=10 char Chinese messages with hover detail", () => {
+  const { isBalanceExhaustedMessage, isQuotaRejection } = require("../host-sources/app/provider-response-errors.js");
+  const { classifyProviderUsageError } = require("../host-sources/app/provider-telemetry-service.js");
+  const { classifyAgentRouteError } = require("../host-sources/app/canvas-agent-router.js");
+  const modelTestUi = loadCjsFromDesignSources("host-sources/app/model-test-ui.js", { "./provider-test-result": {} });
+
+  const refundBusyMsg = "This model couldn't complete your request right now. Please try again in a few minutes. Any deducted quota has been refunded automatically.";
+
+  // 1. Strict balance check across backend modules
+  assert.equal(isBalanceExhaustedMessage(refundBusyMsg, 503), false);
+  assert.equal(isBalanceExhaustedMessage(refundBusyMsg, 500), false);
+  assert.equal(isBalanceExhaustedMessage("请求失败，已自动退还本次额度，请稍后重试", 500), false);
+  assert.equal(isBalanceExhaustedMessage("Insufficient user quota remaining", 400), true);
+  assert.equal(isBalanceExhaustedMessage("You exceeded your current quota, please check billing", 429), true);
+  assert.equal(isBalanceExhaustedMessage("账户余额不足，请充值", 400), true);
+  assert.equal(isBalanceExhaustedMessage("payment required", 402), true);
+  assert.equal(isQuotaRejection(400, { error: { message: refundBusyMsg } }), false);
+  assert.equal(isQuotaRejection(402, { error: { message: "payment required" } }), true);
+
+  assert.notEqual(classifyProviderUsageError(refundBusyMsg, 503), "balance");
+  assert.equal(classifyProviderUsageError("Insufficient balance on account", 400), "balance");
+  assert.notEqual(classifyAgentRouteError({ message: refundBusyMsg, httpStatus: 503 }), "balance");
+  assert.equal(classifyAgentRouteError({ message: "余额不足", httpStatus: 400 }), "balance");
+  assert.doesNotMatch(modelTestUi.errorGuidance(refundBusyMsg), /余额|额度/);
+  assert.match(modelTestUi.errorGuidance("insufficient quota"), /余额|额度/);
+
+  // 2. Frontend script-before-save-bridge.js concise classification & hover detail
+  const scriptSrc = fs.readFileSync(
+    path.join(__dirname, "design-sources", "script-before-save-bridge.js"),
+    "utf8",
+  );
+  const composerSrc = fs.readFileSync(
+    path.join(__dirname, "design-sources", "flora-generator-composer.js"),
+    "utf8",
+  );
+  const agentUiSrc = fs.readFileSync(
+    path.join(__dirname, "..", "host-sources", "app", "canvas-agent-ui.js"),
+    "utf8",
+  );
+
+  // Confirm no legacy bare quota regex remains in canvas-agent-ui.js
+  assert.doesNotMatch(agentUiSrc, /\/balance\|quota\|credit\|billing/);
+  // Confirm composer forwards native.title to state.status.title
+  assert.match(composerSrc, /state\.status\.title\s*=\s*tooltip/);
+
+  const extractFn = (name) => {
+    const start = scriptSrc.indexOf(`function ${name}(`);
+    assert.ok(start >= 0, `Expected function ${name}`);
+    let parenDepth = 0;
+    let paramsEnd = -1;
+    for (let i = start + `function ${name}`.length; i < scriptSrc.length; i++) {
+      if (scriptSrc[i] === "(") parenDepth++;
+      else if (scriptSrc[i] === ")") {
+        parenDepth--;
+        if (parenDepth === 0) { paramsEnd = i; break; }
+      }
+    }
+    let depth = 0;
+    let bodyStart = -1;
+    for (let i = paramsEnd + 1; i < scriptSrc.length; i++) {
+      if (scriptSrc[i] === "{") { if (bodyStart < 0) bodyStart = i; depth++; }
+      else if (scriptSrc[i] === "}") { depth--; if (bodyStart >= 0 && depth === 0) return scriptSrc.slice(start, i + 1); }
+    }
+    throw new Error(`Unbalanced braces for ${name}`);
+  };
+
+  const blockStart = scriptSrc.indexOf("function sanitizeCanvasImageGenerationErrorDetail(");
+  const blockEnd = scriptSrc.indexOf("\nasync function createNewCanvasBoard(", blockStart);
+  assert.ok(blockStart >= 0 && blockEnd > blockStart);
+  const statusStart = scriptSrc.indexOf("function canvasNodeStatusState(");
+  const statusEnd = scriptSrc.indexOf("\n}\n", statusStart) + 3;
+  assert.ok(statusStart >= 0 && statusEnd > statusStart);
+  const combined = `${scriptSrc.slice(blockStart, blockEnd)}\n\n${scriptSrc.slice(statusStart, statusEnd)}`;
+  const scope = { String, Number, Boolean, Array, Object, RegExp, Date, Map, window: {} };
+  vm.createContext(scope);
+  vm.runInContext(combined, scope);
+
+  const cases = [
+    [{ message: refundBusyMsg, httpStatus: 503, requestId: "req_123" }, "image_api_temporarily_busy", "模型繁忙，请稍后重试"],
+    [{ message: "payment required", httpStatus: 402 }, "image_api_balance_failed", "接口余额不足"],
+    [{ message: "You exceeded your current quota" }, "image_api_balance_failed", "接口余额不足"],
+    [{ message: "content blocked by safety policy" }, "image_api_safety_blocked", "内容触发安全拦截"],
+    [{ message: "Too many requests", httpStatus: 429 }, "image_api_rate_limited", "请求频繁，请稍后重试"],
+    [{ message: "Request timed out", httpStatus: 504 }, "generation_timeout", "生成超时，请稍后重试"],
+    [{ message: "Invalid API key", httpStatus: 401 }, "image_api_auth_failed", "接口密钥或权限异常"],
+    [{ message: "invalid size", code: "IMAGE_SIZE_NOT_SUPPORTED" }, "request_parameters_unsupported", "参数或分辨率不支持"],
+    [{ message: "model_not_found: foo" }, "image_api_upstream_rejected", "所选模型暂不可用"],
+    [{ message: "Failed to fetch" }, "image_service_connection_failed", "网络连接失败"],
+    [{ message: "Internal error", httpStatus: 502 }, "image_api_server_error", "生图服务临时异常"],
+    [{ message: "sync failed", code: "image_sync_failed" }, "image_sync_failed", "下载失败，可点恢复"],
+    [{ message: "empty-image-response" }, "empty_image_response", "未返回图，请重试"],
+    [{ message: "unknown", code: "image_job_result_unknown" }, "generation_timeout", "状态待确认，请核对"],
+    [{ message: "something unexpected" }, "generation_failed", "生成失败，请稍后重试"],
+  ];
+
+  for (const [input, expectedCode, expectedError] of cases) {
+    const result = scope.getSafeCanvasImageGenerationError(input);
+    assert.equal(result.code, expectedCode, `Unexpected code for ${JSON.stringify(input)}`);
+    assert.equal(result.error, expectedError, `Unexpected error for ${JSON.stringify(input)}`);
+    assert.ok(result.error.length <= 10, `Error text exceeds 10 chars: ${result.error}`);
+    assert.equal(scope.canvasNodeStatusState(result.error), "failed", `Expected failed state for ${result.error}`);
+  }
+
+  // Hover detail preserves raw English message & Request ID without polluting node text
+  const busyRes = scope.getSafeCanvasImageGenerationError({ message: refundBusyMsg, httpStatus: 503, requestId: "req_abc99" });
+  const hoverTitle = scope.formatCanvasImageErrorTitle(busyRes);
+  assert.match(hoverTitle, /模型繁忙，请稍后重试/);
+  assert.match(hoverTitle, /Any deducted quota has been refunded automatically/);
+  assert.match(hoverTitle, /Request ID: req_abc99/);
+});
+
+test("diagnostics export ZIP redacts secrets/prompts, client-log persists renderer errors, telemetry prunes old buckets, and node diagnostic copy formats cleanly", async () => {
+  const zlib = require("node:zlib");
+  const { createSystemHttpApi, sanitizeDiagnosticText } = require("../host-sources/app/system-http-api.js");
+  const { createProviderTelemetryService } = require("../host-sources/app/provider-telemetry-service.js");
+  const { createImageJobManager } = require("../host-sources/app/image-job-manager.js");
+
+  // 1. Secret sanitization checks
+  const leaked = "Authorization: Bearer eyJhbGciOi.secret.token api_key=sk-secret-key-1234567890 https://admin:pass123@api.apimart.ai/v1";
+  const cleaned = sanitizeDiagnosticText(leaked);
+  assert.doesNotMatch(cleaned, /eyJhbGciOi|sk-secret-key-1234567890|pass123/);
+
+  // 2. End-to-end client-log + ZIP export with seeded secret & commercial prompt
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bendo-diag-export-"));
+  try {
+    const logDir = path.join(tmpDir, ".logs");
+    fs.mkdirSync(logDir, { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, ".env"), "OPENAI_API_KEY=sk-top-secret-env-99999999\n");
+    fs.writeFileSync(path.join(logDir, "runtime-service.stderr.log"), "2026-12-23 Error calling Bearer sk-top-secret-stderr-88888888 timeout\n");
+    fs.writeFileSync(path.join(logDir, "runtime-service.stdout.log"), "Server ready on 3199\n");
+    fs.writeFileSync(path.join(logDir, "runtime-diagnostics.json"), JSON.stringify({ pid: 1234, activeRuntime: "4.1.4-win-x64", apiKey: "sk-must-not-leak-77777777" }));
+    fs.writeFileSync(path.join(tmpDir, "image-jobs.json"), JSON.stringify({
+      version: 1,
+      jobs: {
+        imgjob_1: {
+          id: "imgjob_1",
+          state: "failed",
+          ownerUserId: "u-admin",
+          model: "gemini-nano-banana-3",
+          prompt: "TOP_SECRET_COMMERCIAL_PROMPT_DO_NOT_EXPORT",
+          remoteTask: { protocol: "apimart", taskId: "task_01abc", providerId: "p1", modelId: "gemini-nano-banana-3", baseUrl: "https://api.apimart.ai/v1" },
+          httpStatus: 503,
+          requestId: "req_99xyz",
+          code: "UPSTREAM_TASK_FAILED",
+          error: "Model overloaded with key sk-must-not-leak-66666666",
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        },
+      },
+    }));
+
+    // Seed provider-runtime-history.json with both recent and expired (>7d) entries across active & stale providers
+    const historyFile = path.join(tmpDir, "provider-runtime-history.json");
+    const telemetry = createProviderTelemetryService({
+      filePath: historyFile,
+      fs,
+      providerStore: { listInternal: () => [] },
+    });
+    const oldDate = new Date(Date.now() - 20 * 24 * 3600 * 1000).toISOString();
+    const recentDate = new Date().toISOString();
+    fs.writeFileSync(historyFile, JSON.stringify({
+      providers: {
+        "stale-provider": [{ providerId: "stale-provider", baseUrl: "https://stale.example/v1", state: "offline", checkedAt: oldDate }],
+        "p1": [{ providerId: "p1", baseUrl: "https://api.apimart.ai/v1", state: "healthy", checkedAt: recentDate }],
+      },
+      usage: {
+        "p1": [
+          { providerId: "p1", kind: "image", model: "gemini-nano-banana-3", success: false, latencyMs: 1200, httpStatus: 503, errorCategory: "server", checkedAt: recentDate },
+          { providerId: "p1", kind: "image", model: "gemini-nano-banana-3", success: true, latencyMs: 800, httpStatus: 200, errorCategory: "", checkedAt: recentDate },
+        ],
+      },
+    }));
+    telemetry.recordUsageEvent({ id: "p1", baseUrl: "https://api.apimart.ai/v1" }, { kind: "image", model: "gemini-nano-banana-3", success: true, latencyMs: 600, httpStatus: 200 });
+    const pruned = JSON.parse(fs.readFileSync(historyFile, "utf8"));
+    assert.equal(pruned.providers["stale-provider"], undefined, "Expired inactive provider bucket must be pruned");
+
+    const api = createSystemHttpApi({
+      dataDir: tmpDir,
+      port: 3199,
+      version: "4.1.5",
+      getLanUrls: () => ["http://192.168.1.8:3199"],
+      getAuthContext: async (req) => ({ user: req.auth?.user || null }),
+      publicUser: (u) => u,
+      getAuthDisabledUser: () => ({ id: "u-admin", role: "superadmin" }),
+      systemDb: { quickCheck: () => ({ ok: true, result: "ok" }) },
+      requireSuperAdmin: async () => ({ user: { id: "u-admin", role: "superadmin" } }),
+      backupService: { listSnapshots: () => [], createSnapshot: () => ({ path: "snap" }) },
+      readJson: async (req) => req.body || {},
+      sendJson: (res, status, body) => { res.statusCode = status; res.body = body; },
+      appendAudit: () => {},
+    });
+
+    // POST /api/system/client-log
+    const logRes = {};
+    await api.handle({
+      method: "POST",
+      url: "/api/system/client-log",
+      headers: { host: "127.0.0.1:3199" },
+      auth: { user: { id: "u-admin", role: "superadmin" } },
+      body: { events: [{ kind: "error", message: "ReferenceError: next is not defined sk-client-secret-55555555", stack: "at script.js:12", boardNodeCount: 512, scale: 0.33, count: 3 }] },
+    }, logRes);
+    assert.equal(logRes.statusCode, 200);
+    assert.equal(logRes.body.written, 1);
+
+    // GET /api/system/diagnostics/export?hours=24
+    const zipRes = { writeHead(s, h) { this.statusCode = s; this.headers = h; }, end(b) { this.buffer = b; } };
+    await api.handle({
+      method: "GET",
+      url: "/api/system/diagnostics/export?hours=24",
+      headers: { host: "127.0.0.1:3199" },
+      auth: { user: { id: "u-admin", role: "superadmin" } },
+    }, zipRes);
+    assert.equal(zipRes.statusCode, 200);
+    assert.equal(zipRes.headers["Content-Type"], "application/zip");
+    assert.ok(Buffer.isBuffer(zipRes.buffer) && zipRes.buffer.length > 200 && zipRes.buffer.length < 500 * 1024);
+
+    // Parse PKZIP local entries & inflate each file to verify contents & zero secret/prompt leakage
+    const extracted = {};
+    let pos = 0;
+    while (pos + 30 <= zipRes.buffer.length && zipRes.buffer.readUInt32LE(pos) === 0x04034b50) {
+      const compSize = zipRes.buffer.readUInt32LE(pos + 18);
+      const nameLen = zipRes.buffer.readUInt16LE(pos + 26);
+      const extraLen = zipRes.buffer.readUInt16LE(pos + 28);
+      const name = zipRes.buffer.subarray(pos + 30, pos + 30 + nameLen).toString("utf8");
+      const dataStart = pos + 30 + nameLen + extraLen;
+      const inflated = zlib.inflateRawSync(zipRes.buffer.subarray(dataStart, dataStart + compSize)).toString("utf8");
+      extracted[name] = inflated;
+      pos = dataStart + compSize;
+    }
+
+    for (const requiredFile of [
+      "summary.json",
+      "service-stderr-tail.log",
+      "service-stdout-tail.log",
+      "runtime-diagnostics.json",
+      "renderer-errors.jsonl",
+      "recent-failed-jobs.json",
+      "provider-health-24h.json",
+    ]) {
+      assert.ok(Object.hasOwn(extracted, requiredFile), `Missing ${requiredFile} in diagnostic ZIP`);
+    }
+    const allText = Object.values(extracted).join("\n");
+    assert.doesNotMatch(allText, /sk-top-secret|sk-must-not-leak|sk-client-secret|TOP_SECRET_COMMERCIAL_PROMPT/);
+    const failedJobs = JSON.parse(extracted["recent-failed-jobs.json"]).jobs;
+    assert.equal(failedJobs.length, 1);
+    assert.equal(failedJobs[0].upstreamTaskId, "task_01abc");
+    assert.equal(failedJobs[0].providerHost, "api.apimart.ai");
+    assert.equal(failedJobs[0].requestId, "req_99xyz");
+
+    // 3. Verify image-job-manager persists upstreamTaskId + providerHost + httpStatus on failure
+    const jobFile = path.join(tmpDir, "jobs-test.json");
+    const manager = createImageJobManager({
+      filePath: jobFile,
+      execute: async (_payload, ctx) => {
+        ctx.report("running", { remoteTask: { protocol: "apimart", taskId: "task_999", providerId: "p1", modelId: "gemini-nano-banana-3", baseUrl: "https://api.apimart.ai/v1" } });
+        throw Object.assign(new Error("Model overloaded"), { code: "UPSTREAM_TASK_FAILED", httpStatus: 503, requestId: "req_test1", upstreamTaskId: "task_999" });
+      },
+    });
+    const createdJob = manager.create({ model: "gemini-nano-banana-3" }, { boardId: "b1", nodeId: "n1", ownerUserId: "u1" });
+    await new Promise(resolve => setTimeout(resolve, 40));
+    const finished = manager.get(createdJob.id);
+    assert.equal(finished.state, "failed");
+    assert.equal(finished.httpStatus, 503);
+    assert.equal(finished.requestId, "req_test1");
+    assert.equal(finished.upstreamTaskId, "task_999");
+    assert.equal(finished.providerHost, "api.apimart.ai");
+
+    // 4. Verify frontend formatCanvasDiagnosticCopyText template
+    const scriptSrc = fs.readFileSync(path.join(__dirname, "design-sources", "script-before-save-bridge.js"), "utf8");
+    const blockStart = scriptSrc.indexOf("function sanitizeCanvasImageGenerationErrorDetail(");
+    const blockEnd = scriptSrc.indexOf("\nasync function createNewCanvasBoard(", blockStart);
+    const scope = { String, Number, Boolean, Array, Object, RegExp, Date, Map, window: { __BENDO_VERSION__: "4.1.5-win-x64", addEventListener() {}, setTimeout() {} } };
+    vm.createContext(scope);
+    vm.runInContext(scriptSrc.slice(blockStart, blockEnd), scope);
+    const safeErr = scope.getSafeCanvasImageGenerationError(
+      { message: "This model couldn't complete your request right now. key sk-secret-12345678", httpStatus: 503, requestId: "req_99xyz", upstreamTaskId: "task_01abc", providerHost: "api.apimart.ai" },
+      "generation_failed",
+      { model: "gemini-nano-banana-3", jobId: "imgjob_123" },
+    );
+    const copiedText = scope.formatCanvasDiagnosticCopyText(safeErr.diagnostic);
+    assert.match(copiedText, /\[BenDo 诊断信息\]/);
+    assert.match(copiedText, /版本: 4\.1\.5-win-x64/);
+    assert.match(copiedText, /模型: gemini-nano-banana-3 \(api\.apimart\.ai\)/);
+    assert.match(copiedText, /任务ID: imgjob_123/);
+    assert.match(copiedText, /上游ID: task_01abc \/ req_99xyz/);
+    assert.match(copiedText, /状态码: 503 \(image_api_temporarily_busy\)/);
+    assert.match(copiedText, /摘要: 模型繁忙，请稍后重试/);
+    assert.doesNotMatch(copiedText, /sk-secret-12345678/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("custom image model resolutions validate strictly, propagate resolutionsExplicit, unlock separate resolution picker, and render dynamic 0.5K/1K/2K/4K/8K tiers on canvas", () => {
+  const { createImageModelRules } = require("../host-sources/app/image-model-rules.js");
+  const imageResolutionRules = require("../host-sources/app/image-resolution-rules.js");
+  const { catalogImagePresentation } = require("../host-sources/app/provider-catalog-service.js");
+  const rules = createImageModelRules();
+
+  // 1. Platform recognition & canonical normalization (rejects 0 / 0K / 1024x1024)
+  assert.equal(rules.inferImagePlatform("zhenzhen-image-nb-3-lowprice"), "google");
+  assert.deepEqual(
+    rules.catalogImageResolutions({ id: "custom-openai-img", resolutions: ["8K", "0", "0K", "0.5K", "2K", "1", "4k", "abc"] }),
+    ["512", "1", "2", "4", "8"],
+  );
+
+  // 2. Catalog presentation exposes resolutionsExplicit + full custom resolutions
+  const presentation = catalogImagePresentation(
+    {
+      id: "custom:p1:test",
+      modelId: "my-custom-openai-img",
+      providerProtocol: "openai",
+      providerHost: "api.example.com",
+      modelProtocol: "openai",
+      resolutions: ["1", "2", "4", "8"],
+      resolutionsExplicit: true,
+    },
+    {
+      catalogImageResolutions: rules.catalogImageResolutions,
+      catalogImagePlatform: (m) => rules.inferImagePlatform(m.modelId || m.id),
+      normalizeJimengImageFamily: rules.normalizeJimengImageFamily,
+      normalizeImageModelFamily: rules.normalizeImageModelFamily,
+    },
+  );
+  assert.equal(presentation.resolutionsExplicit, true);
+  assert.deepEqual(presentation.resolutions, ["1", "2", "4", "8"]);
+
+  // 3. Compatibility accepts auto + 2K/8K on OpenAI model when resolutionsExplicit is true
+  const compatAuto2k = imageResolutionRules.getCompatibility({
+    platform: "openai",
+    providerProtocol: "openai",
+    providerHost: "api.seedance.nz",
+    ratio: "auto",
+    resolution: "2",
+    configuredResolutions: ["1", "2", "4", "8"],
+    resolutionsExplicit: true,
+  });
+  assert.equal(compatAuto2k.supported, true);
+  assert.equal(compatAuto2k.level, "2");
+
+  const compatAuto8k = imageResolutionRules.getCompatibility({
+    platform: "openai",
+    providerProtocol: "openai",
+    providerHost: "api.seedance.nz",
+    ratio: "auto",
+    resolution: "8",
+    configuredResolutions: ["1", "2", "4", "8"],
+    resolutionsExplicit: true,
+  });
+  assert.equal(compatAuto8k.supported, true);
+  assert.equal(compatAuto8k.level, "8");
+
+  const compatUnconfigured = imageResolutionRules.getCompatibility({
+    platform: "openai",
+    providerProtocol: "openai",
+    providerHost: "api.seedance.nz",
+    ratio: "auto",
+    resolution: "512",
+    configuredResolutions: ["1", "2", "4", "8"],
+    resolutionsExplicit: true,
+  });
+  assert.equal(compatUnconfigured.supported, false);
+
+  // 4. Canvas script supportsSeparateImageResolution + dynamic tiers & flora-generator-parameters does NOT strip 8K/512
+  const scriptSrc = fs.readFileSync(path.join(__dirname, "design-sources", "script-before-save-bridge.js"), "utf8");
+  const paramsSrc = fs.readFileSync(path.join(__dirname, "design-sources", "flora-generator-parameters.js"), "utf8");
+  assert.doesNotMatch(paramsSrc, /\["1",\s*"2",\s*"4"\]\.includes\(option\.value\)/);
+
+  const extractFn = (name) => {
+    const start = scriptSrc.indexOf(`function ${name}(`);
+    assert.ok(start >= 0, `Expected ${name}`);
+    let paren = 0, pEnd = -1;
+    for (let i = start + `function ${name}`.length; i < scriptSrc.length; i++) {
+      if (scriptSrc[i] === "(") paren++;
+      else if (scriptSrc[i] === ")") { paren--; if (paren === 0) { pEnd = i; break; } }
+    }
+    let depth = 0, bStart = -1;
+    for (let i = pEnd + 1; i < scriptSrc.length; i++) {
+      if (scriptSrc[i] === "{") { if (bStart < 0) bStart = i; depth++; }
+      else if (scriptSrc[i] === "}") { depth--; if (bStart >= 0 && depth === 0) return scriptSrc.slice(start, i + 1); }
+    }
+    throw new Error(`Unbalanced ${name}`);
+  };
+
+  const combined = [
+    extractFn("supportsSeparateImageResolution"),
+    extractFn("usesCanvasImageResolutionTiers"),
+    extractFn("fillCanvasNodeResolutionSelect"),
+    extractFn("normalizeImageResolutionValue"),
+    extractFn("sortImageResolutionValues"),
+    extractFn("formatImageResolutionLabel"),
+  ].join("\n\n");
+
+  const fakeCatalog = {
+    "my-custom-openai-img": {
+      id: "my-custom-openai-img",
+      platform: "openai",
+      resolutions: ["512", "1", "2", "4", "8"],
+      resolutionsExplicit: true,
+    },
+  };
+  const fakeOptions = [];
+  const fakeSelect = {
+    dataset: {},
+    value: "",
+    closest: () => ({ classList: { contains: (c) => c === "canvas-node-api" }, dataset: { canvasModel: "my-custom-openai-img" } }),
+    replaceChildren(...items) { fakeOptions.length = 0; fakeOptions.push(...items); },
+    add(item) { fakeOptions.push(item); },
+  };
+  const scope = {
+    Array, Set, String, Number, Boolean,
+    Option: function (text, value) { return { text, value }; },
+    ImageResolutionRules: imageResolutionRules,
+    imageModelInput: { value: "my-custom-openai-img" },
+    getCanvasImageCatalogModel: (m) => fakeCatalog[m] || {},
+    getImageModelPlatform: (m) => fakeCatalog[m]?.platform || "openai",
+    isApimartImageTransportModel: () => false,
+    isGptImage2LikeModel: () => false,
+    rememberConcreteImageResolution: () => {},
+  };
+  vm.createContext(scope);
+  vm.runInContext(combined, scope);
+
+  assert.equal(scope.supportsSeparateImageResolution("my-custom-openai-img"), true);
+  scope.fillCanvasNodeResolutionSelect(fakeSelect, "8", "my-custom-openai-img", "auto", "auto");
+  assert.deepEqual(fakeOptions.map(o => o.value), ["512", "1", "2", "4", "8"]);
+  assert.equal(fakeSelect.value, "8");
+});

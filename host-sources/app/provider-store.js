@@ -308,6 +308,7 @@ function createProviderStore({ db, vault, registry } = {}) {
           providerSortOrder: provider.sortOrder,
           modelSortOrder: model.sortOrder,
           resolutions: Array.isArray(model.metadata?.resolutions) ? [...model.metadata.resolutions] : [],
+          resolutionsExplicit: Boolean(model.metadata?.resolutionsExplicit || (Array.isArray(model.metadata?.resolutions) && model.metadata.resolutions.length > 0)),
           imageParameters: isObject(model.metadata?.imageParameters) ? model.metadata.imageParameters : undefined,
           platform: String(model.metadata?.platform || ""),
           family: String(model.metadata?.family || ""),

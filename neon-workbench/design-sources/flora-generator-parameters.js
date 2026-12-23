@@ -84,7 +84,7 @@
     section.hidden = !available;
     if (!available) return;
     const options = Array.from(select.options)
-      .filter(option => !option.hidden && (select.dataset.standardImageTiers !== "true" || ["1", "2", "4"].includes(option.value)))
+      .filter(option => !option.hidden)
       .map(option => ({ value: option.value, label: labelFor(option), disabled: option.disabled, reason: option.dataset.reason }));
     renderChoiceOptions(state, section, kind, options, select.value, value => {
       const option = Array.from(select.options).find(option => option.value === value);

@@ -5961,11 +5961,54 @@ body > .canvas-angle-dialog.is-over-canvas-workbench {
 }
 
 #neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   flex: 1;
   min-width: 0;
   margin: 0;
   color: var(--canvas-neon-muted);
   font: 400 12px/20px var(--neon-font-sans, Inter, "Microsoft YaHei", sans-serif);
+}
+
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-status[hidden] {
+  display: none;
+}
+
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-status-text {
+  min-width: 0;
+}
+
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-status-copy {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: currentColor;
+  opacity: 0.72;
+  cursor: pointer;
+  flex: 0 0 auto;
+  transition: opacity 120ms ease, background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-status-copy[hidden] {
+  display: none;
+}
+
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-status-copy:hover {
+  opacity: 1;
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
+#neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-status-copy[data-copied="true"] {
+  opacity: 1;
+  color: var(--canvas-neon-primary, #00ff41);
 }
 
 #neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-status:is([data-state="error"], [data-state="failed"]) {

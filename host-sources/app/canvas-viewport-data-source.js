@@ -101,6 +101,8 @@
       if (!fulfilled || fulfilled.boardId !== boardId) return false;
       if (!containsRect(fulfilled.rect, rect)) return false;
       if (!compatibleScale(fulfilled.scale, scale)) return false;
+      // Do not keep a low-zoom scene page after crossing into the >= 30% interactive zoom band.
+      if (fulfilled.mode === "scene" && fulfilled.scale < 0.3 && scale >= 0.3) return false;
       if (Number(this.store.boardRevision) !== Number(fulfilled.boardRevision)) return false;
       const residentMode = this.store.scenePage
         ? "scene"
@@ -125,7 +127,7 @@
       if (this.active && this.active.boardId !== boardId) this.cancel();
       const active = this.active;
       if (active && active.boardRevision === this.store.boardRevision && containsRect(active.rect, rect)
-        && compatibleScale(active.scale, scale)) {
+        && compatibleScale(active.scale, scale) && !(active.scale < 0.3 && scale >= 0.3)) {
         this.metrics.reused += 1;
         active.superseded = false;
         this.pending?.resolve(active.promise);

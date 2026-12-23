@@ -30,6 +30,7 @@ function catalogImagePresentation(model, imageCatalog) {
     modelProtocol: model.modelProtocol,
     modelProtocolRuntime: model.modelProtocolRuntime || model.modelProtocol,
     resolutions: imageParameters?.resolutions || imageCatalog.catalogImageResolutions(model, jimeng),
+    resolutionsExplicit: Boolean(model.resolutionsExplicit || (Array.isArray(model.resolutions) && model.resolutions.length > 0)),
     ...(imageParameters ? { imageParameters } : {}),
     maxReferenceImages: maxReferenceImagesForModel(model.modelId || model.id, { ...model, imageParameters }),
     platform: jimeng ? "jimeng" : imageCatalog.catalogImagePlatform(model),

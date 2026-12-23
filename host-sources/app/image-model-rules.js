@@ -70,7 +70,7 @@ function createImageModelRules({ midjourneyImageModelAlias = "midjourney" } = {}
   function inferImagePlatform(modelId = "") {
     if (isMidjourneyModelId(modelId)) return "midjourney";
     const value = String(modelId || "").toLowerCase();
-    return value.includes("nano-banana") || value.includes("gemini") ? "google" : "openai";
+    return value.includes("nano-banana") || value.includes("gemini") || value.includes("zhenzhen-image-nb") ? "google" : "openai";
   }
 
   function normalizeImagePlatform(value, modelId = "") {

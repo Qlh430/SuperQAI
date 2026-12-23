@@ -156,8 +156,21 @@ async function startServer(paths = runtimePaths) {
   const usesElectronAsNode = executable === process.execPath;
   const logDirectory = path.join(paths.dataDir, ".logs");
   fs.mkdirSync(logDirectory, { recursive: true });
-  const stdoutLog = fs.openSync(path.join(logDirectory, "runtime-service.stdout.log"), "a");
-  const stderrLog = fs.openSync(path.join(logDirectory, "runtime-service.stderr.log"), "a");
+  const rotateLogIfLarge = (filePath, maxBytes = 5 * 1024 * 1024) => {
+    try {
+      if (fs.existsSync(filePath) && fs.statSync(filePath).size >= maxBytes) {
+        const backup = `${filePath}.1`;
+        try { if (fs.existsSync(backup)) fs.unlinkSync(backup); } catch {}
+        fs.renameSync(filePath, backup);
+      }
+    } catch {}
+  };
+  const stdoutLogPath = path.join(logDirectory, "runtime-service.stdout.log");
+  const stderrLogPath = path.join(logDirectory, "runtime-service.stderr.log");
+  rotateLogIfLarge(stdoutLogPath);
+  rotateLogIfLarge(stderrLogPath);
+  const stdoutLog = fs.openSync(stdoutLogPath, "a");
+  const stderrLog = fs.openSync(stderrLogPath, "a");
   let child;
   try {
     // Windows can reject anonymous pipe and IPC handles for the bundled node.exe

@@ -112,14 +112,14 @@ function createImageJobManager({ filePath, timeoutMs, execute, mediaBridge, reco
         }
       } else {
         if (job.remoteTask && !isTerminalTaskFailure(body)) {
-          markTaskPending(job, getErrorMessage(body, "任务已提交，暂时无法取得结果。"), true, imageFailureDetails(body));
+          markTaskPending(job, getErrorMessage(body, "任务已提交，暂时无法取得结果。"), true, imageFailureDetails({ ...body, httpStatus: body.httpStatus || status }, job));
           return publicJob(job);
         }
         transition(job, "failed", {
           result: null,
           code: String(body.code || "image_job_failed"),
           error: getErrorMessage(body, `图片生成失败 (${status})`),
-          ...imageFailureDetails(body),
+          ...imageFailureDetails({ ...body, httpStatus: body.httpStatus || status }, job),
         });
       }
       return publicJob(job);
@@ -133,13 +133,13 @@ function createImageJobManager({ filePath, timeoutMs, execute, mediaBridge, reco
         return publicJob(job);
       }
       if (job.remoteTask && !isTerminalTaskFailure(error)) {
-        markTaskPending(job, error?.message, true, imageFailureDetails(error));
+        markTaskPending(job, error?.message, true, imageFailureDetails(error, job));
         return publicJob(job);
       }
       const ambiguous = isAmbiguousSubmissionError(error);
       transition(job, ambiguous ? "unknown" : "failed", {
         result: null,
-        ...imageFailureDetails(error),
+        ...imageFailureDetails(error, job),
         code: ambiguous
           ? "image_job_result_unknown"
           : isTerminalTaskFailure(error)
@@ -313,7 +313,7 @@ function publicJob(job) {
     result: sanitizePublicResult(job.result),
     error: String(job.error || ""),
     code: String(job.code || ""),
-    ...imageFailureDetails(job),
+    ...imageFailureDetails(job, job),
     canResume: taskRecovery,
   };
 }
@@ -373,13 +373,28 @@ function getErrorMessage(body, fallback) {
   return String(body?.error?.message || body?.error || body?.message || fallback);
 }
 
-function imageFailureDetails(error = {}) {
-  const id = String(error.requestId || "").trim();
+function extractDiagnosticHost(value) {
+  const raw = String(value || "").trim();
+  if (!raw) return "";
+  try {
+    const parsed = new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`);
+    return String(parsed.hostname || "").slice(0, 120);
+  } catch {
+    return "";
+  }
+}
+
+function imageFailureDetails(error = {}, job = null) {
+  const id = String(error.requestId || error.request_id || "").trim();
   const stage = String(error.stage || "").trim();
+  const taskId = String(error.upstreamTaskId || error.taskId || error.task_id || job?.remoteTask?.taskId || "").trim();
+  const providerHost = extractDiagnosticHost(error.providerHost || error.baseUrl || job?.remoteTask?.baseUrl || "");
   return {
     httpStatus: Number(error.httpStatus || error.upstreamStatus || error.status || 0),
-    requestId: /^[A-Za-z0-9_-]{1,160}$/.test(id) ? id : "",
+    requestId: /^[A-Za-z0-9_.:-]{1,160}$/.test(id) ? id : "",
     stage: /^[A-Za-z0-9_-]{1,40}$/.test(stage) ? stage : "",
+    upstreamTaskId: /^[A-Za-z0-9_.:-]{1,160}$/.test(taskId) ? taskId : "",
+    providerHost,
   };
 }
 

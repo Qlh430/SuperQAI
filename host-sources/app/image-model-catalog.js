@@ -106,6 +106,7 @@ function createImageModelCatalog({
       providerProtocol: String(catalogModel?.providerProtocol || ""),
       providerHost: String(catalogModel?.providerHost || ""),
       imageParameters: catalogModel?.imageParameters,
+      resolutionsExplicit: Boolean(catalogModel?.resolutionsExplicit),
       ratio: String(size || "auto").trim().toLowerCase(),
       resolution: String(resolution || (catalogModel?.imageParameters ? "" : "auto")).trim().toLowerCase(),
       configuredResolutions,

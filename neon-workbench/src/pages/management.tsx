@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react"
-import { Download, HardDrive, KeyRound, LogOut, Plus, RefreshCw, RotateCcw, Server, ShieldCheck, Trash2, Users } from "lucide-react"
+import { Check, ChevronDown, Copy, Download, HardDrive, KeyRound, LogOut, Plus, RefreshCw, RotateCcw, Server, ShieldCheck, Trash2, Users } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
@@ -67,7 +67,7 @@ export function SettingsPage({ user, notify }: Props) {
       <div className="flex items-center justify-between gap-4 border-b border-border pb-5"><div><h2 className="text-sm font-medium">界面主题</h2><p className="mt-1 text-xs text-muted-foreground">近黑表面、绿色主行动、低干扰信息层级</p></div><Badge>Neon</Badge></div>
       <label className="flex items-center justify-between gap-4"><span className="text-sm">界面缩放</span><NativeSelect aria-label="界面缩放" className="w-32" value={preferences?.appearance.scale || 1} disabled={saving} onChange={e => void updateAppearance({ scale: Number(e.target.value) })}>{[0.75, 1, 1.25, 1.5, 1.75].map(v => <option key={v} value={v}>{v * 100}%</option>)}</NativeSelect></label>
       <div className="flex items-center justify-between gap-4"><div><h2 className="text-sm">减少动效</h2><p className="mt-1 text-xs text-muted-foreground">减少非必要的过渡与动画</p></div><Switch aria-label="减少动效" disabled={saving} checked={preferences?.appearance.animations === "reduced"} onCheckedChange={value => void updateAppearance({ animations: value ? "reduced" : "full" })} /></div>
-    </CardContent></Card> : tab === "providers" ? <><div className="mb-4 flex justify-end"><Button onClick={() => edit()}><Plus className="size-4" />添加服务</Button></div>{providers.length ? <div className="grid gap-4 lg:grid-cols-2">{providers.map(provider => <Card key={provider.id}><CardHeader><div className="flex items-center justify-between gap-3"><CardTitle className="truncate text-base">{provider.name}</CardTitle><Switch aria-label={`启用 ${provider.name}`} checked={provider.enabled !== false} disabled={saving} onCheckedChange={async value => { setSaving(true); try { await request(`/api/providers/${encodeURIComponent(provider.id)}/enabled`, "POST", { enabled: value }); refreshModels(); await load() } catch (e) { notify((e as Error).message) } finally { setSaving(false) } }} /></div><CardDescription className="break-all">{provider.baseUrl || "本地服务"}，{provider.models?.length || 0} 个模型</CardDescription></CardHeader><CardContent><Button variant="outline" onClick={() => edit(provider)}>管理连接与模型</Button></CardContent></Card>)}</div> : <Empty icon={<Server />} title="尚未配置模型服务" description="添加兼容接口和模型后，可以开始生图与对话。" action={<Button onClick={() => edit()}>添加服务</Button>} />}</> : tab === "protocols" ? <ProtocolCenterSettings notify={notify} /> : tab === "models" ? <LocalModelsSettings notify={notify} /> : tab === "agent" ? <AgentSettings notify={notify} /> : tab === "skills" ? <SkillsSettings notify={notify} admin={admin} /> : tab === "workflow" ? <WorkflowSettings notify={notify} /> : tab === "backup" ? <BackupSettings notify={notify} /> : <SystemPage /> }
+    </CardContent></Card> : tab === "providers" ? <><div className="mb-4 flex justify-end"><Button onClick={() => edit()}><Plus className="size-4" />添加服务</Button></div>{providers.length ? <div className="grid gap-4 lg:grid-cols-2">{providers.map(provider => <Card key={provider.id}><CardHeader><div className="flex items-center justify-between gap-3"><CardTitle className="truncate text-base">{provider.name}</CardTitle><Switch aria-label={`启用 ${provider.name}`} checked={provider.enabled !== false} disabled={saving} onCheckedChange={async value => { setSaving(true); try { await request(`/api/providers/${encodeURIComponent(provider.id)}/enabled`, "POST", { enabled: value }); refreshModels(); await load() } catch (e) { notify((e as Error).message) } finally { setSaving(false) } }} /></div><CardDescription className="break-all">{provider.baseUrl || "本地服务"}，{provider.models?.length || 0} 个模型</CardDescription></CardHeader><CardContent><Button variant="outline" onClick={() => edit(provider)}>管理连接与模型</Button></CardContent></Card>)}</div> : <Empty icon={<Server />} title="尚未配置模型服务" description="添加兼容接口和模型后，可以开始生图与对话。" action={<Button onClick={() => edit()}>添加服务</Button>} />}</> : tab === "protocols" ? <ProtocolCenterSettings notify={notify} /> : tab === "models" ? <LocalModelsSettings notify={notify} /> : tab === "agent" ? <AgentSettings notify={notify} /> : tab === "skills" ? <SkillsSettings notify={notify} admin={admin} /> : tab === "workflow" ? <WorkflowSettings notify={notify} /> : tab === "backup" ? <BackupSettings notify={notify} /> : <SystemPage notify={notify} /> }
     {editor && <ProviderEditor key={editor.id || "new"} provider={editor} protocols={protocols} modelProtocols={modelProtocols} onClose={() => setEditor(null)} onSaved={load} notify={notify} />}</>
 }
 
@@ -130,7 +130,49 @@ function getHostBridge(): HostBridge | null {
     return hostWindow.aiOsHost || null
   } catch { return null /* Browser-only or cross-origin embedding has no desktop bridge. */ }
 }
-function SystemPage() {
+function lanUrlPriority(rawUrl: string): number {
+  try {
+    const host = new URL(rawUrl).hostname
+    const parts = host.split(".").map(Number)
+    if (parts.length === 4 && parts.every(n => Number.isInteger(n) && n >= 0 && n <= 255)) {
+      const [a, b, , d] = parts
+      if ((a === 198 && (b === 18 || b === 19)) || (a === 169 && b === 254)) return 3
+      const isPrivate = a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)
+      if (isPrivate) return d === 1 ? 1 : 0
+      if (a === 100 && b >= 64 && b <= 127) return 1
+      return 2
+    }
+  } catch { /* fallback below */ }
+  return 4
+}
+function rankLanUrls(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  const unique = [...new Set(raw.map(item => String(item || "").trim()).filter(Boolean))]
+  return unique.sort((left, right) => lanUrlPriority(left) - lanUrlPriority(right))
+}
+async function copyText(text: string): Promise<boolean> {
+  if (navigator.clipboard?.writeText) {
+    try { await navigator.clipboard.writeText(text); return true } catch { /* fallback below */ }
+  }
+  try {
+    const area = document.createElement("textarea")
+    area.value = text
+    area.setAttribute("readonly", "")
+    area.style.position = "fixed"
+    area.style.opacity = "0"
+    document.body.appendChild(area)
+    area.focus()
+    area.select()
+    const ok = document.execCommand("copy")
+    area.remove()
+    return ok
+  } catch {
+    return false
+  }
+}
+function SystemPage({ notify }: { notify: (text: string) => void }) {
+  const [copiedUrl, setCopiedUrl] = useState("")
+  const [showOtherUrls, setShowOtherUrls] = useState(false)
   const [data, setData] = useState<Record<string, unknown> | null>(null)
   const [autostart, setAutostart] = useState(false)
   const [update, setUpdate] = useState<UpdateState | null>(null)
@@ -194,12 +236,89 @@ function SystemPage() {
   const showFallbackNotice = Boolean(update?.fallbackToFull) && ["downloading", "downloaded", "preparing", "ready"].includes(status)
   const hasReclaimable = Boolean(storage && ((storage.totalReclaimableBytes || 0) > 0 || (storage.cacheCount || 0) > 0 || (storage.reclaimableRollbackCount || 0) > 0 || (storage.reclaimableRuntimeCount || 0) > 0 || (storage.failedRollbackCount || 0) > 0))
   const plannedBytes = storage ? (storage.safeReclaimableBytes || 0) + (includeFailed ? (storage.failedReclaimableBytes || 0) : 0) : 0
+  const lanUrls = rankLanUrls(data?.lanUrls)
+  const fallbackLocalUrl = data?.port ? `http://127.0.0.1:${String(data.port)}` : (typeof window !== "undefined" ? window.location.origin : "")
+  const primaryAccessUrl = lanUrls[0] || fallbackLocalUrl
+  const extraAccessUrls = lanUrls.slice(1)
+  const handleCopyUrl = async (url: string) => {
+    if (!url) return
+    const ok = await copyText(url)
+    if (!ok) { setError("复制访问地址失败，请手动选中地址复制。"); return }
+    setCopiedUrl(url)
+    notify("工作台访问地址已复制。")
+    window.setTimeout(() => setCopiedUrl(current => current === url ? "" : current), 2000)
+  }
+  const exportDiagnostics = async () => {
+    if (action) return
+    setAction("diagnostics"); setError("")
+    try {
+      const response = await fetch("/api/system/diagnostics/export?hours=24", { method: "GET", credentials: "same-origin" })
+      if (!response.ok) {
+        let message = "导出诊断日志失败，请稍后重试。"
+        try { const body = await response.json(); if (body?.error) message = String(body.error) } catch {}
+        throw new Error(message)
+      }
+      const blob = await response.blob()
+      const disposition = response.headers.get("content-disposition") || ""
+      const match = disposition.match(/filename="?([^";\r\n]+)"?/i)
+      const fileName = match?.[1] || `BenDo-diagnostics-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.zip`
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement("a")
+      link.href = url
+      link.download = fileName
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      window.setTimeout(() => URL.revokeObjectURL(url), 10_000)
+      notify("脱敏诊断日志已导出。")
+    } catch (e) {
+      setError(hostError(e))
+    } finally {
+      setAction("")
+    }
+  }
   return error && !data ? <ErrorPanel message={error} onRetry={() => void load()} /> : !data ? <Busy /> : <div className="grid gap-6 lg:grid-cols-2">
-    <Card><CardHeader><CardTitle>运行状态</CardTitle><CardDescription>来自当前本机服务的状态信息</CardDescription></CardHeader><CardContent><dl className="space-y-3">{Object.entries(data).filter(([, v]) => typeof v !== "object").map(([key, value]) => <div key={key} className="flex justify-between gap-4 border-b border-border pb-3 text-sm"><dt className="text-muted-foreground">{{ status: "服务状态", version: "版本", uptime: "运行时长", ok: "服务可用", platform: "系统平台", port: "服务端口" }[key] || "运行信息"}</dt><dd className="break-all">{typeof value === "boolean" ? value ? "正常" : "异常" : String(value)}</dd></div>)}</dl><Button className="mt-5" variant="outline" onClick={() => void load()}><RefreshCw className="size-4" />刷新状态</Button></CardContent></Card>
+    <Card><CardHeader><CardTitle>运行状态</CardTitle><CardDescription>来自当前本机服务的状态信息</CardDescription></CardHeader><CardContent><dl className="space-y-3">{Object.entries(data).filter(([, v]) => typeof v !== "object").map(([key, value]) => <div key={key} className="flex justify-between gap-4 border-b border-border pb-3 text-sm"><dt className="text-muted-foreground">{{ status: "服务状态", version: "版本", uptime: "运行时长", ok: "服务可用", platform: "系统平台", port: "服务端口" }[key] || "运行信息"}</dt><dd className="break-all">{typeof value === "boolean" ? value ? "正常" : "异常" : String(value)}</dd></div>)}</dl>
+      {primaryAccessUrl && <div className="mt-4 space-y-2.5 border-b border-border pb-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-medium">工作台访问地址</h3>
+            <p className="mt-0.5 text-xs text-muted-foreground">{lanUrls.length ? "将此地址复制给同局域网成员，即可在浏览器访问当前工作台。" : "未检测到局域网 IP，当前仅限本机访问。"}</p>
+          </div>
+          {lanUrls.length > 0 && <Badge variant="secondary">局域网</Badge>}
+        </div>
+        <div className="flex min-w-0 flex-wrap items-center gap-2 sm:flex-nowrap">
+          <Input readOnly aria-label="工作台访问地址" value={primaryAccessUrl} className="min-w-0 flex-1 font-mono text-xs" onFocus={e => e.currentTarget.select()} />
+          <Button type="button" variant="outline" className="shrink-0" onClick={() => void handleCopyUrl(primaryAccessUrl)}>
+            {copiedUrl === primaryAccessUrl ? <Check className="size-4 text-primary" /> : <Copy className="size-4" />}
+            {copiedUrl === primaryAccessUrl ? "已复制" : "复制地址"}
+          </Button>
+        </div>
+        {extraAccessUrls.length > 0 && <div className="pt-1">
+          <Button type="button" variant="ghost" size="sm" className="h-8 px-2 text-xs text-muted-foreground" aria-expanded={showOtherUrls} onClick={() => setShowOtherUrls(value => !value)}>
+            <ChevronDown className={`size-3.5 transition-transform ${showOtherUrls ? "rotate-180" : ""}`} />
+            其他网卡地址（{extraAccessUrls.length}）
+          </Button>
+          {showOtherUrls && <div className="mt-2 space-y-2">{extraAccessUrls.map(url => <div key={url} className="flex min-w-0 flex-wrap items-center gap-2 sm:flex-nowrap">
+            <Input readOnly aria-label={`备用访问地址 ${url}`} value={url} className="min-w-0 flex-1 font-mono text-xs text-muted-foreground" onFocus={e => e.currentTarget.select()} />
+            <Button type="button" variant="outline" size="sm" className="shrink-0" onClick={() => void handleCopyUrl(url)}>
+              {copiedUrl === url ? <Check className="size-3.5 text-primary" /> : <Copy className="size-3.5" />}
+              {copiedUrl === url ? "已复制" : "复制"}
+            </Button>
+          </div>)}</div>}
+        </div>}
+      </div>}
+      <Button className="mt-5" variant="outline" onClick={() => void load()}><RefreshCw className="size-4" />刷新状态</Button></CardContent></Card>
     <Card><CardHeader><CardTitle>主机管理</CardTitle><CardDescription>仅影响运行 BenDo 的这台 Windows 主机。</CardDescription></CardHeader><CardContent className="space-y-5">
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
       <div className="flex items-center justify-between gap-4"><div><h3 className="text-sm font-medium">开机自动启动</h3><p className="mt-1 text-xs leading-5 text-muted-foreground">登录 Windows 后自动运行主机服务，关闭不会停止当前服务。</p></div><Switch aria-label="开机自动启动" checked={autostart} disabled={!bridge?.setAutostart || action === "autostart"} onCheckedChange={async enabled => { if (!bridge?.setAutostart) return; setAction("autostart"); try { const next = await bridge.setAutostart(enabled); setAutostart(Boolean(next.enabled)); } catch (e) { setError(hostError(e)) } finally { setAction("") } }} /></div>
       <div className="border-t border-border pt-5"><div className="flex items-start justify-between gap-4"><div><h3 className="text-sm font-medium">在线更新</h3><p className="mt-1 text-xs leading-5 text-muted-foreground">{bridge ? "下载完成后可在空闲时重启应用完成更新。" : "当前运行环境不提供桌面更新桥接。"}</p></div><span className="rounded-full bg-secondary px-2 py-1 text-xs text-muted-foreground">{updateLabels[status] || "状态待确认"}</span></div>{update && <div className="mt-4 grid gap-2 text-xs text-muted-foreground"><div className="flex justify-between gap-4"><span>当前版本</span><strong className="text-foreground">{update.currentVersion || "—"}</strong></div>{update.availableVersion && <div className="flex justify-between gap-4"><span>可用版本</span><strong className="text-primary">{update.availableVersion}</strong></div>}{["available", "downloading", "downloaded", "preparing", "ready"].includes(status) && updateSize(update.size) && <div className="flex justify-between gap-4"><span>{downloadLabel}</span><strong className="text-foreground">{updateSize(update.size)}{isComponentMode && update.componentUpdate?.changedCount && update.componentUpdate.totalCount ? ` · ${update.componentUpdate.changedCount}/${update.componentUpdate.totalCount} 个组件` : ""}</strong></div>}{showFallbackNotice && <p className="rounded-md bg-secondary/60 px-2.5 py-2 text-xs leading-5 text-muted-foreground">已自动切换为完整官方安装包（约 {updateSize(update.fullSize || update.size) || "完整运行环境"}），仍执行完整 SHA-256 与兼容性校验。</p>}{["downloading", "downloaded", "preparing", "ready"].includes(status) && <div className="space-y-2"><div className="flex justify-between gap-4 text-xs text-muted-foreground"><span>{status === "downloading" ? "下载更新" : status === "preparing" ? "准备安装" : "更新进度"}</span><strong className="text-foreground">{progress}%</strong></div><progress className="h-2 w-full accent-primary" max="100" value={progress} aria-label="更新进度" aria-valuenow={progress} aria-valuetext={`${progress}%`}>{progress}%</progress></div>}{update.error && <p className="text-destructive" role="alert">{hostError(update.error)}</p>}{update.notes && <p className="whitespace-pre-line">{update.notes}</p>}</div>}<div className="mt-4 flex flex-wrap gap-3">{bridge?.checkForUpdates && !["checking", "downloading", "preparing", "restarting"].includes(status) && <Button variant="outline" disabled={Boolean(action)} onClick={() => void runHostAction("check", bridge.checkForUpdates)}><RefreshCw className="size-4" />检查更新</Button>}{bridge?.downloadUpdate && status === "available" && <Button disabled={Boolean(action)} onClick={() => void runHostAction("download", bridge.downloadUpdate)}><Download className="size-4" />下载并准备更新</Button>}{bridge?.restartToUpdate && ["downloaded", "ready"].includes(status) && <Button disabled={Boolean(action)} onClick={() => void runHostAction("restart", bridge.restartToUpdate)}><RotateCcw className="size-4" />重启并完成更新</Button>}</div></div>
+      <div className="border-t border-border pt-5">
+        <div className="flex items-start justify-between gap-4"><div><h3 className="text-sm font-medium">诊断日志</h3><p className="mt-1 text-xs leading-5 text-muted-foreground">导出近 24 小时脱敏运行日志、前端报错与失败任务摘要（不含 API 密钥、提示词与原图），方便排查问题。</p></div><Badge variant="secondary">已脱敏</Badge></div>
+        <div className="mt-4 flex flex-wrap gap-3">
+          <Button type="button" variant="outline" size="sm" disabled={Boolean(action)} onClick={() => void exportDiagnostics()}><Download className="size-3.5" />{action === "diagnostics" ? "正在打包导出…" : "导出诊断日志"}</Button>
+        </div>
+      </div>
       {bridge?.getUpdateStorageSummary && storage && <div className="border-t border-border pt-5">
         <div className="flex items-start justify-between gap-4"><div><h3 className="flex items-center gap-1.5 text-sm font-medium"><HardDrive className="size-4 text-muted-foreground" />更新存储与旧版本</h3><p className="mt-1 text-xs leading-5 text-muted-foreground">保留当前版本与上一可用回退版本，绝不触碰项目、画布与媒体数据。</p></div><span className="rounded-full bg-secondary px-2 py-1 text-xs text-muted-foreground">{hasReclaimable ? `可释放 ${updateSize(storage.totalReclaimableBytes) || "少量空间"}` : "空间整洁"}</span></div>
         <div className="mt-4 grid gap-2 text-xs text-muted-foreground">

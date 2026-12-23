@@ -318,6 +318,8 @@ function refreshConnectionSpatial(boardPk, connectionRow) {
 }
 
 function writeConnectionGeometry(connectionPk, from, to) {
+  const fromHeaderOffset = String(from?.kind || "") === "group" ? 0 : 48;
+  const toHeaderOffset = String(to?.kind || "") === "group" ? 0 : 48;
   prepare(`
     INSERT INTO connection_geometry(connection_pk, from_x, from_y, to_x, to_y)
     VALUES (?, ?, ?, ?, ?)
@@ -329,9 +331,9 @@ function writeConnectionGeometry(connectionPk, from, to) {
   `).run(
     connectionPk,
     Number(from.x) + Number(from.width),
-    Number(from.y) + Number(from.height) * 0.5,
+    Number(from.y) + fromHeaderOffset + Number(from.height) * 0.5,
     Number(to.x),
-    Number(to.y) + Number(to.height) * 0.5,
+    Number(to.y) + toHeaderOffset + Number(to.height) * 0.5,
   );
 }
 
@@ -342,14 +344,19 @@ function backfillConnectionGeometry(batchSize = 500) {
     const rows = prepare(`
       SELECT c.pk,
              source.x + source.width AS from_x,
-             source.y + source.height * 0.5 AS from_y,
+             source.y + (CASE WHEN source.kind = 'group' THEN 0 ELSE 48 END) + source.height * 0.5 AS from_y,
              target.x AS to_x,
-             target.y + target.height * 0.5 AS to_y
+             target.y + (CASE WHEN target.kind = 'group' THEN 0 ELSE 48 END) + target.height * 0.5 AS to_y
         FROM connections c
         JOIN nodes source ON source.board_pk = c.board_pk AND source.external_id = c.from_id
         JOIN nodes target ON target.board_pk = c.board_pk AND target.external_id = c.to_id
         LEFT JOIN connection_geometry geometry ON geometry.connection_pk = c.pk
-       WHERE c.pk > ? AND geometry.connection_pk IS NULL
+       WHERE c.pk > ?
+         AND (
+           geometry.connection_pk IS NULL
+           OR ABS(geometry.from_y - (source.y + (CASE WHEN source.kind = 'group' THEN 0 ELSE 48 END) + source.height * 0.5)) > 0.5
+           OR ABS(geometry.to_y - (target.y + (CASE WHEN target.kind = 'group' THEN 0 ELSE 48 END) + target.height * 0.5)) > 0.5
+         )
        ORDER BY c.pk
        LIMIT ?
     `).all(lastPk, Math.max(1, Math.trunc(Number(batchSize) || 500)));
@@ -359,6 +366,11 @@ function backfillConnectionGeometry(batchSize = 500) {
       const insert = prepare(`
         INSERT INTO connection_geometry(connection_pk, from_x, from_y, to_x, to_y)
         VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(connection_pk) DO UPDATE SET
+          from_x = excluded.from_x,
+          from_y = excluded.from_y,
+          to_x = excluded.to_x,
+          to_y = excluded.to_y
       `);
       rows.forEach((row) => insert.run(
         row.pk,

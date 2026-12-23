@@ -1696,7 +1696,7 @@
     const native = state.node.querySelector(":scope > .canvas-node-footer > .canvas-node-status")
       || state.nativeStatus || state.node.querySelector(".canvas-node-bar-status, .canvas-node-status, .canvas-h3-status, .canvas-audio-generator-status");
     const nativeText = native?.textContent?.trim() || "";
-    const tone = native?.dataset.state || (/失败|错误|不可用|不支持|不符合|无法|不能|最多(?:支持|提交)|请减少/.test(nativeText) ? "failed" : "idle");
+    const tone = native?.dataset.state || (/失败|错误|不可用|不支持|不符合|无法|不能|不足|拦截|繁忙|频繁|超时|异常|未返回|待确认|最多(?:支持|提交)|请减少|请稍后重试|请重试/.test(nativeText) ? "failed" : "idle");
     // The composer keeps no permanent status row: the run button already carries
     // the busy state, and progress or completion copy only pushed the panel
     // down. Guidance and failures keep their words so nothing is lost.
@@ -1717,7 +1717,18 @@
         resolvedTone = "warning";
       }
     }
-    if (state.status.textContent !== text) state.status.textContent = text;
+    const statusTextNode = state.statusText || state.status;
+    if (statusTextNode.textContent !== text) statusTextNode.textContent = text;
+    if (state.statusCopyButton) {
+      const diagRaw = (resolvedTone === "failed" || resolvedTone === "error") && text === nativeText
+        ? String(native?.dataset?.diagnostic || "")
+        : "";
+      state.statusCopyButton.dataset.diagnostic = diagRaw;
+      state.statusCopyButton.hidden = !diagRaw;
+    }
+    const tooltip = text && text === nativeText ? (native?.title || text) : text;
+    if (tooltip) { if (state.status.title !== tooltip) state.status.title = tooltip; }
+    else if (state.status.hasAttribute("title")) state.status.removeAttribute("title");
     if (state.status.hidden !== !text) state.status.hidden = !text;
     if (state.status.dataset.state !== resolvedTone) state.status.dataset.state = resolvedTone;
     const run = state.actions.querySelector(".canvas-node-run");
@@ -2582,6 +2593,60 @@
     status.setAttribute("role", "status");
     status.setAttribute("aria-live", "polite");
     status.hidden = true;
+    const statusText = document.createElement("span");
+    statusText.className = "flora-generator-status-text";
+    const statusCopyButton = document.createElement("button");
+    statusCopyButton.type = "button";
+    statusCopyButton.className = "flora-generator-status-copy";
+    statusCopyButton.setAttribute("aria-label", "复制报错详情");
+    statusCopyButton.title = "复制报错详情";
+    statusCopyButton.hidden = true;
+    const copyIconSvg = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>';
+    const checkIconSvg = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>';
+    statusCopyButton.innerHTML = copyIconSvg;
+    statusCopyButton.addEventListener("pointerdown", (event) => event.stopPropagation());
+    statusCopyButton.addEventListener("click", async (event) => {
+      event.stopPropagation();
+      const raw = statusCopyButton.dataset.diagnostic || "";
+      if (!raw) return;
+      let copyPayload = raw;
+      try {
+        const parsed = JSON.parse(raw);
+        if (typeof root.formatCanvasDiagnosticCopyText === "function") {
+          copyPayload = root.formatCanvasDiagnosticCopyText(parsed);
+        }
+      } catch {}
+      let copied = false;
+      if (navigator.clipboard?.writeText) {
+        try { await navigator.clipboard.writeText(copyPayload); copied = true; } catch {}
+      }
+      if (!copied) {
+        try {
+          const area = document.createElement("textarea");
+          area.value = copyPayload;
+          area.setAttribute("readonly", "");
+          area.style.position = "fixed";
+          area.style.opacity = "0";
+          document.body.appendChild(area);
+          area.focus();
+          area.select();
+          copied = document.execCommand("copy");
+          area.remove();
+        } catch {}
+      }
+      if (copied) {
+        statusCopyButton.innerHTML = checkIconSvg;
+        statusCopyButton.dataset.copied = "true";
+        statusCopyButton.title = "已复制诊断信息";
+        root.setCanvasStatus?.("已复制诊断信息");
+        window.setTimeout(() => {
+          statusCopyButton.innerHTML = copyIconSvg;
+          delete statusCopyButton.dataset.copied;
+          statusCopyButton.title = "复制报错详情";
+        }, 1800);
+      }
+    });
+    status.append(statusText, statusCopyButton);
     panel.append(referenceArea, promptArea, footer, status);
     state.shell.append(panel);
     Object.assign(state, {
@@ -2591,6 +2656,8 @@
       settings,
       actions,
       status,
+      statusText,
+      statusCopyButton,
       price,
       visualPresetHost: visualPresets,
       visualPresetCleanup: null,

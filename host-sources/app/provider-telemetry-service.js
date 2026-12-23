@@ -1,11 +1,13 @@
 "use strict";
 
 const { summarizeProviderCatalogHealth } = require("./provider-catalog-health");
+const { isBalanceExhaustedMessage } = require("./provider-response-errors");
 
-const DEFAULT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+const DEFAULT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const DEFAULT_CACHE_TTL_MS = 2_000;
-const DEFAULT_MAX_SAMPLES = 9_000;
-const DEFAULT_MAX_USAGE_EVENTS = 12_000;
+const DEFAULT_MAX_SAMPLES = 2_000;
+const DEFAULT_MAX_USAGE_EVENTS = 5_000;
+const DEFAULT_COMPACT_FILE_BYTES = 4 * 1024 * 1024;
 
 function normalizeRecord(value) {
   return value && typeof value === "object" && !Array.isArray(value) ? { ...value } : {};
@@ -24,7 +26,7 @@ function classifyProviderUsageError(message, httpStatus = 0, code = "") {
   const value = `${code} ${message || ""}`.toLowerCase();
   if (httpStatus === 499 || /request_aborted|abort_err|cancelled|canceled|用户.*取消|用户.*停止/.test(value)) return "cancelled";
   if (/timeout|timed out|\u8d85\u65f6/.test(value)) return "timeout";
-  if (/insufficient|balance|quota|credit|billing|\u4f59\u989d|\u989d\u5ea6|\u6b20\u8d39/.test(value)) return "balance";
+  if (isBalanceExhaustedMessage(value, httpStatus)) return "balance";
   if (httpStatus === 401 || httpStatus === 403 || /upstream_auth|authentication|authorization|unauthorized|forbidden|invalid.*key|\u9274\u6743/.test(value)) return "auth";
   if (httpStatus === 429 || /rate.?limit|too many requests/.test(value)) return "rate-limit";
   if (httpStatus >= 500) return "server";
@@ -94,8 +96,32 @@ function createProviderTelemetryService({
     }
   }
 
+  function pruneHistory(history, cutoff) {
+    const normalized = normalizeHistory(history);
+    const sampleLimit = Math.max(1, Number(maxSamples) || DEFAULT_MAX_SAMPLES);
+    const usageLimit = Math.max(1, Number(maxUsageEvents) || DEFAULT_MAX_USAGE_EVENTS);
+    const keepRecent = (items, limit) => (Array.isArray(items) ? items : [])
+      .filter((entry) => {
+        const time = Date.parse(entry?.checkedAt || "");
+        return Number.isFinite(time) && time >= cutoff;
+      })
+      .slice(-limit);
+    const providers = {};
+    for (const [id, list] of Object.entries(normalized.providers)) {
+      const kept = keepRecent(list, sampleLimit);
+      if (kept.length) providers[id] = kept;
+    }
+    const usage = {};
+    for (const [id, list] of Object.entries(normalized.usage)) {
+      const kept = keepRecent(list, usageLimit);
+      if (kept.length) usage[id] = kept;
+    }
+    return { ...normalized, providers, usage };
+  }
+
   function writeHistory(value) {
-    fs.writeFileSync(filePath, JSON.stringify(normalizeHistory(value), null, 2));
+    const cutoff = now() - Math.max(0, Number(retentionMs) || DEFAULT_RETENTION_MS);
+    fs.writeFileSync(filePath, JSON.stringify(pruneHistory(value, cutoff), null, 2));
     invalidateHealthCache();
   }
 
@@ -191,7 +217,12 @@ function createProviderTelemetryService({
   }
 
   function start() {
-    readHistory();
+    const history = readHistory();
+    try {
+      if (typeof fs.statSync === "function" && fs.existsSync(filePath) && fs.statSync(filePath).size > DEFAULT_COMPACT_FILE_BYTES) {
+        writeHistory(history);
+      }
+    } catch {}
   }
 
   return Object.freeze({

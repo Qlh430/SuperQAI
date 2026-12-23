@@ -620,7 +620,7 @@
     const choice = parseResolutionChoice(input.resolution || "1");
     const configured = normalizeConfiguredResolutions(input.configuredResolutions);
     if (!choice.value) return unsupportedResult("", "无法识别当前分辨率");
-    if (["openai", "google", "apimart"].includes(platform) && usesRatioResolutionTransport(input)) {
+    if (["openai", "google", "apimart"].includes(platform) && (usesRatioResolutionTransport(input) || input.resolutionsExplicit)) {
       return getRatioResolutionCompatibility(input, choice, configured);
     }
     if (platform === "openai") return getOpenAiCompatibility(input, choice, configured);

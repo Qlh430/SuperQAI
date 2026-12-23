@@ -11,8 +11,22 @@
   function modesForModel(model) {
     return MODES.filter(mode => model?.capabilities?.includes(mode.capability));
   }
+  function isBalanceExhausted(message) {
+    if (typeof globalThis.isBalanceExhaustedMessage === "function") {
+      return globalThis.isBalanceExhaustedMessage(message);
+    }
+    const text = String(message || "").toLowerCase().replace(/[_-]+/g, " ");
+    const withoutRefund = text
+      .replace(/[^.!?\n。！？]*\b(?:refund|refunded|returned|restored)\b[^.!?\n。！？]*/gi, " ")
+      .replace(/[^。！？\n]*(?:已退还|已退款|已返还|自动退回)[^。！？\n]*/g, " ");
+    return /\binsufficient\s+(?:user\s+)?(?:balance|quota|credits?|funds)\b/.test(withoutRefund)
+      || /\b(?:balance|quota|credits?|funds)\b.{0,40}\b(?:insufficient|exhausted|depleted|exceeded|not enough|too low)\b/.test(withoutRefund)
+      || /\b(?:exceeded|exhausted|out of|no)\b.{0,25}\b(?:quota|credits?|balance)\b/.test(withoutRefund)
+      || /\bbilling\s+hard\s+limit\s+reached\b/.test(withoutRefund)
+      || /(?:余额|额度|配额|积分|点数).{0,12}(?:不足|耗尽|用尽|超限|已用完)|(?:超出|超过).{0,12}(?:额度|配额)|欠费/.test(withoutRefund);
+  }
   function errorGuidance(message) {
-    if (/余额|quota|credit|balance|billing|insufficient/i.test(message)) return "请检查这个平台的余额或额度。测试不会自动切换到其他平台。";
+    if (isBalanceExhausted(message)) return "请检查这个平台的余额或额度。测试不会自动切换到其他平台。";
     if (/401|403|key|鉴权|权限|认证|授权/i.test(message)) return "请检查 API Key 和这个模型的访问权限。";
     if (/404|not found|不存在/i.test(message)) return "请检查模型 ID、Base URL 和模型协议；模型目录不可用不代表模型一定不可用。";
     if (/timeout|超时|network|fetch|连接|网络/i.test(message)) return "请求结果暂不确定，图片可能仍在生成。请先查看平台任务记录，避免重复提交产生费用。";

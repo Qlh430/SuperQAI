@@ -358,7 +358,21 @@ async function waitForTask({ read, wait, signal, maxPolls = 150 }) {
     }
     const state = taskState(data);
     if (isComplete(state) || (!state && uniqueMediaData(data).length)) return data;
-    if (isFailed(state)) throw Object.assign(new Error(String(data?.data?.error?.message || data?.data?.error || data?.error?.message || data?.message || "Media task failed.")), { code: "UPSTREAM_TASK_FAILED", retryable: false });
+    if (isFailed(state)) {
+      const upstreamTaskId = String(data?.data?.task_id || data?.data?.id || data?.task_id || data?.id || "");
+      const requestId = String(data?.request_id || data?.data?.request_id || data?.error?.request_id || "");
+      const status = Number(data?.data?.error?.code || data?.code || 0);
+      throw Object.assign(
+        new Error(String(data?.data?.error?.message || data?.data?.error || data?.error?.message || data?.message || "Media task failed.")),
+        {
+          code: "UPSTREAM_TASK_FAILED",
+          retryable: false,
+          ...(status >= 400 && status <= 599 ? { httpStatus: status } : {}),
+          ...(upstreamTaskId ? { upstreamTaskId } : {}),
+          ...(requestId ? { requestId } : {}),
+        },
+      );
+    }
   }
   throw Object.assign(new Error("Media task timed out."), { code: "UPSTREAM_TIMEOUT", retryable: true });
 }
@@ -943,6 +957,9 @@ function createMediaProtocolAdapters({ wait = defaultWait, maxPolls = 150, execu
           if (response.failed.map(value => value.toLowerCase()).includes(state)) {
             throw Object.assign(new Error("模型异步任务执行失败。"), {
               code: "UPSTREAM_TASK_FAILED", retryable: false, submissionState: "submitted",
+              upstreamTaskId: String(taskId || ""),
+              baseUrl: providerBaseUrl(provider),
+              requestId: String(result?.request_id || result?.data?.request_id || ""),
             });
           }
           if (response.completed.map(value => value.toLowerCase()).includes(state)) { completed = result; break; }
@@ -1227,6 +1244,9 @@ function createMediaProtocolAdapters({ wait = defaultWait, maxPolls = 150, execu
         if (isFailed(state)) {
           throw Object.assign(new Error(extractTaskErrorMessage(statusData, "APIMart 视频生成失败。")), {
             code: "UPSTREAM_TASK_FAILED", retryable: false, terminalFailure: true,
+            upstreamTaskId: String(resume.taskId || ""),
+            baseUrl,
+            requestId: String(statusData?.request_id || statusData?.data?.request_id || ""),
           });
         }
         const urls = collectVideoUrls(statusData);
@@ -1383,6 +1403,9 @@ function createMediaProtocolAdapters({ wait = defaultWait, maxPolls = 150, execu
         if (isFailed(state)) {
           throw Object.assign(new Error(extractTaskErrorMessage(statusData, "视频生成失败。")), {
             code: "UPSTREAM_TASK_FAILED", retryable: false, terminalFailure: true,
+            upstreamTaskId: String(resume.taskId || ""),
+            baseUrl,
+            requestId: String(statusData?.request_id || statusData?.data?.request_id || ""),
           });
         }
         const urls = collectVideoUrls(statusData);

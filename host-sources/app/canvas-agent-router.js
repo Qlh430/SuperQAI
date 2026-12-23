@@ -1,4 +1,5 @@
 const crypto = require("node:crypto");
+const { isBalanceExhaustedMessage } = require("./provider-response-errors");
 
 const DEFAULT_POLICY = Object.freeze({
   connectTimeoutMs: 4000,
@@ -285,7 +286,7 @@ function classifyAgentRouteError(error = {}) {
   const status = Math.max(0, Number(error.httpStatus || error.status || 0));
   const message = String(error.message || error || "").toLowerCase();
   if (status === 401 || status === 403 || /unauthori[sz]ed|forbidden|invalid[^\n]*key|鉴权|无权限/.test(message)) return "auth";
-  if (/insufficient|balance|quota|credit|billing|余额|欠费/.test(message)) return "balance";
+  if (isBalanceExhaustedMessage(message, status)) return "balance";
   if (status === 429 || /rate.?limit|too many requests|限流/.test(message)) return "rate-limit";
   if (status >= 500) return "server";
   if (/timeout|timed out|超时/.test(message)) return "timeout";

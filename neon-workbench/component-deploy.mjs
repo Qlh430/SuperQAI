@@ -409,6 +409,7 @@ modules["release-host-sync"] = [
   "static-http-api.js", "system-http-api.js",
   "backup-service.js", "canvas-image-info.js", "desktop/main.js", "desktop/icon.ico", "desktop/autostart.js", "desktop/migration.html",
   "assets/branding/bendo-logo.svg", "provider-catalog-health.js", "provider-telemetry-service.js",
+  "provider-response-errors.js", "canvas-agent-router.js", "model-test-ui.js",
   "bundled-skills/commercial-product-photography-10/SKILL.md",
   "bundled-skills/commercial-product-photography-10/assets/cover.png",
   "bundled-skills/fashion-ecommerce-ai-model-video/assets/cover.mp4",

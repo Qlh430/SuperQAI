@@ -3830,6 +3830,7 @@ function isCanvasAgentImageCandidateCompatible(candidate, { size = null, resolut
     family: candidate.family || getImageModelFamily(candidate.id),
     ratio: String(size || "auto").trim().toLowerCase(),
     resolution: String(resolution || "auto").trim().toLowerCase(),
+    resolutionsExplicit: Boolean(candidate?.resolutionsExplicit),
     configuredResolutions: Array.isArray(candidate.resolutions)
       ? candidate.resolutions
       : getAllowedImageResolutionLevels(candidate.id),
@@ -8794,8 +8795,8 @@ async function runCanvasMidjourneyNode(node, options = {}) {
     return commitCanvasImageJobResult(node, completed, request.prompt, null, guard);
   } catch (error) {
     if (["scope_expired", "scope_mismatch"].includes(String(error?.code || ""))) throw error;
-    const safeError = getSafeCanvasImageGenerationError(error);
-    setCanvasNodeStatus(node, `失败：${safeError.error}`);
+    const safeError = getSafeCanvasImageGenerationError(error, "generation_failed", { node });
+    setCanvasNodeStatus(node, safeError.error, { state: "failed", title: formatCanvasImageErrorTitle(safeError), diagnostic: safeError.diagnostic });
     return safeError;
   } finally {
     if (CANVAS_IMAGE_JOB_ACTIVE_STATES.has(node?.dataset?.imageJobState)) {
@@ -11060,31 +11061,115 @@ function renderCanvasGalleryContainerNode(node, value = {}, { preservedMemberIma
   throw new Error("Canvas gallery node renderer is unavailable.");
 }
 
-function getCanvasSceneConnectionSegments(page) {
-  const segments = [...(page.visualConnections || [])];
-  if (page.localRepresentation && !canvasPagedStore.scenePage) {
-    return getVisibleCanvasConnections({includeScene:true})
-      .filter(({item})=>isLocalCanvasSceneConnection(item))
-      .map(({item,from,to})=>({fromX:from.x,fromY:from.y,toX:to.x,toY:to.y,commands:getCanvasConnectionCommands(from,to,item)}));
+function getCanvasConnectionOwnerKey(from, to, fromPort = "output", toPort = "input") {
+  const fromId = String(from || "");
+  const toId = String(to || "");
+  const srcPort = String(fromPort || "output") || "output";
+  const dstPort = String(toPort || "input") || "input";
+  return `${fromId}:${srcPort}->${toId}:${dstPort}`;
+}
+
+function resolveSceneWireEndpoint(nodeId, port, sceneNodesMap) {
+  const id = String(nodeId || "");
+  if (!id) return null;
+  const stored = canvasVirtualStore.get?.(id) || sceneNodesMap?.get?.(id) || null;
+  const moving = canvasState.selectionDragging ? canvasState.selectedSceneItems?.get?.(id) : null;
+  const model = moving && stored ? { ...stored, ...moving } : stored;
+  if (!model || model.kind === "note") return null;
+  const bounds = resolveNodeVisualGeometry(model)?.outerBounds;
+  if (!bounds) return null;
+  const height = bounds.bottom - bounds.top;
+  if (port === "output") return { x: bounds.right, y: bounds.top + height * 0.5 };
+  if (port === "prompt" && model.kind !== "text") return { x: bounds.left, y: bounds.top + height * 0.72 };
+  if (port === "input" || port === "prompt") return { x: bounds.left, y: bounds.top + height * 0.5 };
+  return null;
+}
+
+function getCanvasSvgOwnedConnectionKeys() {
+  const keys = new Set();
+  for (const { item } of getVisibleCanvasConnections()) {
+    keys.add(getCanvasConnectionOwnerKey(item.from, item.to, item.fromPort, item.toPort));
   }
-  if (!page.visualConnectionNodes?.length) return segments;
+  return keys;
+}
+
+function getCanvasSceneConnectionSegments(page) {
+  if (page.localRepresentation && !canvasPagedStore.scenePage) {
+    return getVisibleCanvasConnections({ includeScene: true })
+      .filter(({ item }) => isLocalCanvasSceneConnection(item))
+      .map(({ item, from, to }) => ({
+        fromX: from.x, fromY: from.y, toX: to.x, toY: to.y,
+        commands: getCanvasConnectionCommands(from, to, item),
+      }));
+  }
+  const svgOwnedKeys = getCanvasSvgOwnedConnectionKeys();
+  const deletedEdgeKeys = new Set();
+  const pendingUpserts = [];
+  const pendingOps = typeof canvasPagedStore.getPendingOperations === "function"
+    ? canvasPagedStore.getPendingOperations()
+    : [];
+  for (const op of pendingOps) {
+    if (op?.type === "connection.delete" && op.before) {
+      deletedEdgeKeys.add(getCanvasConnectionOwnerKey(
+        op.before.from, op.before.to, op.before.fromPort, op.before.toPort,
+      ));
+    } else if (op?.type === "connection.upsert" && op.after) {
+      pendingUpserts.push(op.after);
+    }
+  }
+
   const nodes = new Map((page.visualNodes || []).map(item => {
-    const node = Array.isArray(item) ? { id: String(item[0]), kind: item[1], x: item[2], y: item[3], width: item[4], height: item[5], previewSource: item[7] } : item;
+    const node = Array.isArray(item)
+      ? { id: String(item[0]), kind: item[1], x: item[2], y: item[3], width: item[4], height: item[5], previewSource: item[7] }
+      : item;
     return [String(node.id), node];
   }));
-  page.visualConnectionNodes.forEach(([from, to, fromPort, toPort], index) => {
-    [from, to].forEach((id, side) => {
-      const port = (side ? toPort : fromPort) || (side ? "input" : "output");
-      if (!["input", "output", "prompt"].includes(port)) return;
-      const model = canvasVirtualStore.get?.(String(id)) || nodes.get(String(id));
-      if (!model || !["image", "upload"].includes(model.kind)) return;
-      const rect = getCanvasImageContentRect(model);
-      const offset = index * 4 + side * 2;
-      segments[offset] = port === "output" ? rect.right : rect.left;
-      segments[offset + 1] = (rect.top + rect.bottom) / 2;
-    });
-  });
-  return segments;
+
+  const rawSegments = page.visualConnections || [];
+  const endpoints = page.visualConnectionNodes || [];
+  if (!endpoints.length && rawSegments.length && !svgOwnedKeys.size) {
+    return [...rawSegments];
+  }
+
+  const result = [];
+  const emittedKeys = new Set();
+
+  for (let index = 0; index < endpoints.length; index += 1) {
+    const [fromId, toId, fromPort = "output", toPort = "input"] = endpoints[index];
+    const ownerKey = getCanvasConnectionOwnerKey(fromId, toId, fromPort, toPort);
+    // Single-owner contract: never draw on Scene Canvas what SVG already owns or pending ops deleted.
+    if (emittedKeys.has(ownerKey) || svgOwnedKeys.has(ownerKey) || deletedEdgeKeys.has(ownerKey)) continue;
+    emittedKeys.add(ownerKey);
+
+    const offset = index * 4;
+    let fromX = Number(rawSegments[offset]);
+    let fromY = Number(rawSegments[offset + 1]);
+    let toX = Number(rawSegments[offset + 2]);
+    let toY = Number(rawSegments[offset + 3]);
+
+    const fromPt = resolveSceneWireEndpoint(fromId, fromPort || "output", nodes);
+    const toPt = resolveSceneWireEndpoint(toId, toPort || "input", nodes);
+    if (fromPt) { fromX = fromPt.x; fromY = fromPt.y; }
+    if (toPt) { toX = toPt.x; toY = toPt.y; }
+    if (!Number.isFinite(fromX) || !Number.isFinite(fromY) || !Number.isFinite(toX) || !Number.isFinite(toY)) continue;
+    result.push(fromX, fromY, toX, toY);
+  }
+
+  // Merge newly created local/collaborator edges not yet present in cached scenePage
+  // and not already rendered by SVG.
+  const extraEdges = [...(canvasState.connections || []), ...pendingUpserts];
+  for (const edge of extraEdges) {
+    if (!edge) continue;
+    const ownerKey = getCanvasConnectionOwnerKey(edge.from, edge.to, edge.fromPort, edge.toPort);
+    if (emittedKeys.has(ownerKey) || svgOwnedKeys.has(ownerKey) || deletedEdgeKeys.has(ownerKey)) continue;
+    const fromPt = resolveSceneWireEndpoint(edge.from, edge.fromPort || "output", nodes);
+    const toPt = resolveSceneWireEndpoint(edge.to, edge.toPort || "input", nodes);
+    if (!fromPt || !toPt) continue;
+    emittedKeys.add(ownerKey);
+    result.push(fromPt.x, fromPt.y, toPt.x, toPt.y);
+  }
+
+  return result;
 }
 
 function renderCanvasNodeIcons(node) {
@@ -15104,10 +15189,12 @@ function getCachedCanvasViewportSize(viewport) {
 }
 
 function isLocalCanvasSceneConnection(item) {
-  // Reuse the existing low-zoom Scene wire renderer. Interactive, selected,
-  // custom/member ports and the original server scene keep their SVG path.
-  return canvasRepresentation?.enabled() && !canvasPagedStore.scenePage
-    && canvasState.scale < .3
+  // When a Scene Canvas layer is active and zoom is below the 30% interactive
+  // hit-test threshold, ordinary unselected standard-port wires belong strictly
+  // to Scene Canvas (whether backed by localScene or server scenePage).
+  const sceneActive = Boolean(canvasRepresentation?.enabled() || canvasPagedStore.scenePage);
+  return sceneActive
+    && canvasState.scale < 0.3
     && !getCanvasNode(item.from) && !getCanvasNode(item.to)
     && !canvasState.selectedIds.has(String(item.from)) && !canvasState.selectedIds.has(String(item.to))
     && ['output','input','prompt'].includes(item.fromPort||'output')
@@ -15141,13 +15228,16 @@ function getVisibleCanvasConnections({includeScene=false}={}) {
   });
   if(includeScene)return visible;
   visible=visible.filter(({item})=>!isLocalCanvasSceneConnection(item));
-  const maximum = canvasState.scale < 0.15
-    ? 80
-    : canvasState.scale < 0.3
-      ? 240
-      : canvasState.scale < 0.65
-        ? 1200
-        : Number.POSITIVE_INFINITY;
+  const sceneActive = Boolean(canvasRepresentation?.enabled() || canvasPagedStore.scenePage);
+  const maximum = sceneActive
+    ? Number.POSITIVE_INFINITY
+    : canvasState.scale < 0.15
+      ? 80
+      : canvasState.scale < 0.3
+        ? 240
+        : canvasState.scale < 0.65
+          ? 1200
+          : Number.POSITIVE_INFINITY;
   if (visible.length <= maximum) return visible;
   return Array.from({ length: maximum }, (_, index) => (
     visible[Math.min(visible.length - 1, Math.floor(index * visible.length / maximum))]
@@ -15245,6 +15335,7 @@ function getCanvasConnectionRenderSignature() {
   bump(`${viewport?.clientWidth || 0}x${viewport?.clientHeight || 0}`);
   bump(canvasConnectionMountGeneration);
   bump(canvasRepresentation?.enabled()?'local-representation':'legacy');
+  bump(canvasPagedStore.scenePage ? "server-scene" : "no-server-scene");
   bump(canvasState.selectedIds ? [...canvasState.selectedIds].map(String).sort().join(",") : "");
   if (canvasState.selectionDragging) {
     canvasState.selectedSceneItems.forEach((item, id) => {
@@ -16337,6 +16428,7 @@ function getImageResolutionChoiceContext(model, size = "auto") {
     providerProtocol: apimartTransport ? "apimart" : String(catalogModel?.providerProtocol || ""),
     providerHost,
     imageParameters: catalogModel?.imageParameters,
+    resolutionsExplicit: Boolean(catalogModel?.resolutionsExplicit),
     ratio: String(size || "auto").trim().toLowerCase(),
     configuredResolutions: getAllowedImageResolutionLevels(model),
   };
@@ -16401,13 +16493,21 @@ function fillCanvasNodeResolutionSelect(select, preferred, model = imageModelInp
   }
   if (usesCanvasImageResolutionTiers(select.closest(".canvas-node-api"), model)) {
     const choice = ImageResolutionRules.parseResolutionChoice(preferred);
-    const tiers = ["1", "2", "4"];
+    const catalog = getCanvasImageCatalogModel(model);
+    const declaredTiers = Array.isArray(catalog?.resolutions) && catalog.resolutions.length
+      ? sortImageResolutionValues(catalog.resolutions.map(normalizeImageResolutionValue).filter(Boolean))
+      : [];
+    const tiers = declaredTiers.length ? declaredTiers : ["1", "2", "4"];
     const sameRatio = !select.dataset.standardImageRatio || select.dataset.standardImageRatio === size;
-    const legacy = choice.type === "exact" && sameRatio || choice.value === "512" || choice.value === "auto" && size === "auto";
-    const value = legacy ? choice.value : tiers.includes(choice.level) ? choice.level
-      : tiers.includes(select.dataset.previousConcreteResolution) ? select.dataset.previousConcreteResolution : "1";
-    select.replaceChildren(...tiers.map(tier => new Option(`${tier}K`, tier)));
-    if (legacy) select.add(new Option(choice.exactSize || formatImageResolutionLabel(choice.value), choice.value));
+    const legacy = (choice.type === "exact" && sameRatio)
+      || (choice.value === "512" && !tiers.includes("512"))
+      || (choice.value === "auto" && size === "auto");
+    const value = legacy ? choice.value : tiers.includes(choice.value) ? choice.value
+      : tiers.includes(choice.level) ? choice.level
+      : tiers.includes(select.dataset.previousConcreteResolution) ? select.dataset.previousConcreteResolution
+      : tiers[0] || "1";
+    select.replaceChildren(...tiers.map(tier => new Option(formatImageResolutionLabel(tier), tier)));
+    if (legacy && !tiers.includes(choice.value)) select.add(new Option(choice.exactSize || formatImageResolutionLabel(choice.value), choice.value));
     select.value = value;
     select.dataset.standardImageTiers = "true";
     select.dataset.standardImageRatio = size;
@@ -18897,10 +18997,12 @@ function syncCanvasImageJobProgress(node, job) {
         httpStatus: job.httpStatus,
         stage: job.stage,
         requestId: job.requestId,
-      });
-      setCanvasNodeStatus(node, `失败：${safeError.error}`);
+        upstreamTaskId: job.upstreamTaskId,
+        providerHost: job.providerHost,
+      }, "generation_failed", { node, jobId: job.id, model: job.model });
+      setCanvasNodeStatus(node, safeError.error, { state: "failed", title: formatCanvasImageErrorTitle(safeError), diagnostic: safeError.diagnostic });
     } else if (job.state === "unknown") {
-      setCanvasNodeStatus(node, "结果待确认；为避免重复扣费，系统不会自动重新提交。");
+      setCanvasNodeStatus(node, "状态待确认，请核对", { state: "failed", title: "结果待确认；为避免重复扣费，系统不会自动重新提交。" });
     }
   }
   if (previousJobId !== node.dataset.imageJobId || previousState !== node.dataset.imageJobState) {
@@ -19187,7 +19289,7 @@ async function resumeCanvasImageNodeJob(node) {
     if (String(error?.code || "") === "scope_mismatch") return null;
     const safeError = retainCanvasImageJobForRecovery(node, jobId, error) || getSafeCanvasImageGenerationError(error);
     if (["image_sync_failed", "image_task_pending"].includes(safeError.code)) return safeError;
-    setCanvasNodeStatus(node, `失败：${safeError.error}`);
+    setCanvasNodeStatus(node, safeError.error, { state: "failed", title: formatCanvasImageErrorTitle(safeError), diagnostic: safeError.diagnostic });
     return safeError;
   } finally {
     if (node.dataset.imageJobId === jobId && !CANVAS_IMAGE_JOB_ACTIVE_STATES.has(node.dataset.imageJobState)) {
@@ -19254,8 +19356,9 @@ async function runCanvasImageEdit(node, options) {
       return await runCanvasImageEditRequest(node, options);
     } catch (error) {
       if (options?.guard) throw error;
-      if (error.code !== "scope_mismatch") setCanvasNodeStatus(node, `失败：${getSafeCanvasImageGenerationError(error).error}`);
-      return getSafeCanvasImageGenerationError(error);
+      const safeError = getSafeCanvasImageGenerationError(error, "generation_failed", { node });
+      if (error.code !== "scope_mismatch") setCanvasNodeStatus(node, safeError.error, { state: "failed", title: formatCanvasImageErrorTitle(safeError), diagnostic: safeError.diagnostic });
+      return safeError;
     } finally {
       canvasImageSubmissions.delete(node);
     }
@@ -19279,8 +19382,8 @@ async function runCanvasImageEdit(node, options) {
     return await runCanvasImageEditRequest(node, options);
   } catch (error) {
     if (options?.guard) throw error;
-    const safeError = getSafeCanvasImageGenerationError(error);
-    setCanvasNodeStatus(node, `失败：${safeError.error}`);
+    const safeError = getSafeCanvasImageGenerationError(error, "generation_failed", { node });
+    setCanvasNodeStatus(node, safeError.error, { state: "failed", title: formatCanvasImageErrorTitle(safeError), diagnostic: safeError.diagnostic });
     return safeError;
   } finally {
     delete node.dataset.photoSubmissionInFlight;
@@ -19524,9 +19627,11 @@ async function runCanvasImageEditRequest(node, options) {
             setCanvasNodeStatus(node, "当前接口无法受理，已自动切换备用接口继续生成...");
             continue;
           }
-          safeError.error = `${safeError.error}；系统已自动检查同模型备用接口，但没有可继续的可用接口。`;
+          if (safeError.detail) safeError.detail = `${safeError.detail}\n系统已自动检查同模型备用接口，但没有可继续的可用接口。`;
+          else safeError.detail = "系统已自动检查同模型备用接口，但没有可继续的可用接口。";
+          console.warn("[canvas-image-failover] no backup candidate available:", safeError.code, safeError.detail);
         }
-        setCanvasNodeStatus(node, `失败：${safeError.error}`);
+        setCanvasNodeStatus(node, safeError.error, { state: "failed", title: formatCanvasImageErrorTitle(safeError), diagnostic: safeError.diagnostic });
         return safeError;
       }
     }
@@ -21684,7 +21789,7 @@ function createCanvasResultDownload(node) {
   return button;
 }
 
-function setCanvasNodeStatus(node, message, { state = "" } = {}) {
+function setCanvasNodeStatus(node, message, { state = "", title = "", diagnostic = null } = {}) {
   // Status always lands in the node's own status band. It must never fall back
   // to a title-band span: that used to overwrite the node name with progress
   // text on every node kind that had no dedicated status element.
@@ -21692,10 +21797,16 @@ function setCanvasNodeStatus(node, message, { state = "" } = {}) {
   if (!target) return;
   const text = String(message ?? "");
   const resolvedState = state || canvasNodeStatusState(text);
+  const tooltip = String(title || text || "");
   target.textContent = text;
   target.dataset.state = resolvedState;
-  if (text) target.title = text;
+  if (tooltip) target.title = tooltip;
   else target.removeAttribute("title");
+  if (diagnostic && typeof diagnostic === "object" && (resolvedState === "failed" || resolvedState === "error")) {
+    try { target.dataset.diagnostic = JSON.stringify(diagnostic); } catch { delete target.dataset.diagnostic; }
+  } else {
+    delete target.dataset.diagnostic;
+  }
   syncCanvasNodeFooterVisibility(node);
   // 壳体的状态行是从节点状态镜像过来的，而它只监听节点的直接子节点变化，只改文字不会同步；
   // 这里直接写状态行，不调整节点同步 —— 同步流程里还会回写节点状态，会形成循环刷新。
@@ -21703,6 +21814,8 @@ function setCanvasNodeStatus(node, message, { state = "" } = {}) {
   if (shellStatus) {
     if (shellStatus.textContent !== text) shellStatus.textContent = text;
     if (shellStatus.dataset.state !== resolvedState) shellStatus.dataset.state = resolvedState;
+    if (tooltip) { if (shellStatus.title !== tooltip) shellStatus.title = tooltip; }
+    else if (shellStatus.hasAttribute("title")) shellStatus.removeAttribute("title");
   }
   window.FloraGeneratorComposer?.syncStatus?.(node);
 }
@@ -24488,85 +24601,234 @@ function sanitizeCanvasImageGenerationErrorDetail(value) {
     .slice(0, 320);
 }
 
-function getSafeCanvasImageGenerationError(error, fallbackCode = "generation_failed") {
+function isBalanceExhaustedMessage(rawText, httpStatus = 0) {
+  if (Number(httpStatus) === 402) return true;
+  const text = String(rawText || "").toLowerCase().replace(/[_-]+/g, " ");
+  const withoutRefund = text
+    .replace(/[^.!?\n。！？]*\b(?:refund|refunded|returned|restored)\b[^.!?\n。！？]*/gi, " ")
+    .replace(/[^。！？\n]*(?:已退还|已退款|已返还|自动退回)[^。！？\n]*/g, " ");
+  return /\binsufficient\s+(?:user\s+)?(?:balance|quota|credits?|funds)\b/.test(withoutRefund)
+    || /\b(?:balance|quota|credits?|funds)\b.{0,40}\b(?:insufficient|exhausted|depleted|exceeded|not enough|too low)\b/.test(withoutRefund)
+    || /\b(?:exceeded|exhausted|out of|no)\b.{0,25}\b(?:quota|credits?|balance)\b/.test(withoutRefund)
+    || /\bbilling\s+hard\s+limit\s+reached\b/.test(withoutRefund)
+    || /(?:余额|额度|配额|积分|点数).{0,12}(?:不足|耗尽|用尽|超限|已用完)|(?:超出|超过).{0,12}(?:额度|配额)|欠费/.test(withoutRefund);
+}
+if (typeof window !== "undefined") window.isBalanceExhaustedMessage = isBalanceExhaustedMessage;
+
+function formatCanvasDiagnosticTimestamp(date = new Date()) {
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+function formatCanvasDiagnosticCopyText(diag = {}) {
+  if (!diag || typeof diag !== "object") return "";
+  const modelLine = diag.model
+    ? (diag.providerHost ? `${diag.model} (${diag.providerHost})` : diag.model)
+    : (diag.providerHost || "");
+  const upstreamParts = [diag.upstreamTaskId, diag.requestId].filter(Boolean);
+  const statusLine = [
+    Number(diag.httpStatus) > 0 ? String(diag.httpStatus) : "",
+    diag.code ? `(${diag.code})` : "",
+  ].filter(Boolean).join(" ");
+  const lines = [
+    "[BenDo 诊断信息]",
+    ...(diag.version ? [`版本: ${diag.version}`] : []),
+    `时间: ${diag.timestamp || formatCanvasDiagnosticTimestamp()}`,
+    ...(modelLine ? [`模型: ${modelLine}`] : []),
+    ...(diag.jobId ? [`任务ID: ${diag.jobId}`] : []),
+    ...(upstreamParts.length ? [`上游ID: ${upstreamParts.join(" / ")}`] : []),
+    ...(statusLine ? [`状态码: ${statusLine}`] : []),
+    `摘要: ${diag.summary || diag.error || "生成失败"}`,
+    ...(diag.rawDetail ? [`原始错误: ${diag.rawDetail}`] : []),
+  ];
+  return lines.join("\n");
+}
+if (typeof window !== "undefined") window.formatCanvasDiagnosticCopyText = formatCanvasDiagnosticCopyText;
+
+(function installCanvasClientErrorReporter() {
+  if (typeof window === "undefined" || typeof window.addEventListener !== "function" || window.__bendoCanvasErrorReporterInstalled) return;
+  window.__bendoCanvasErrorReporterInstalled = true;
+  const seen = new Map();
+  let flushTimer = 0;
+  const flush = () => {
+    flushTimer = 0;
+    if (!seen.size) return;
+    const events = [...seen.values()].map((item) => item.event);
+    seen.clear();
+    const body = JSON.stringify({ events });
+    try {
+      if (typeof navigator !== "undefined" && typeof navigator.sendBeacon === "function") {
+        const ok = navigator.sendBeacon("/api/system/client-log", new Blob([body], { type: "application/json" }));
+        if (ok) return;
+      }
+      if (typeof fetch === "function") {
+        void fetch("/api/system/client-log", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body,
+          keepalive: true,
+          credentials: "same-origin",
+        }).catch(() => {});
+      }
+    } catch {}
+  };
+  const enqueue = (kind, message, stack = "", source = "", lineno = 0, colno = 0) => {
+    const cleanMsg = String(message || "").trim().slice(0, 500);
+    if (!cleanMsg) return;
+    const key = `${kind}|${cleanMsg}|${source}|${lineno}`;
+    const now = Date.now();
+    const existing = seen.get(key);
+    if (existing && existing.expiresAt > now) {
+      existing.event.count = Number(existing.event.count || 1) + 1;
+      existing.event.at = new Date(now).toISOString();
+    } else {
+      let nodeCount = null;
+      let scale = null;
+      try {
+        if (typeof canvasVirtualStore !== "undefined" && canvasVirtualStore?.size != null) nodeCount = Number(canvasVirtualStore.size);
+        if (typeof canvasState !== "undefined" && Number.isFinite(Number(canvasState?.scale))) scale = Number(canvasState.scale);
+      } catch {}
+      seen.set(key, {
+        expiresAt: now + 10_000,
+        event: {
+          at: new Date(now).toISOString(),
+          kind,
+          message: cleanMsg,
+          stack: String(stack || "").slice(0, 1200),
+          source: String(source || "").slice(0, 200),
+          lineno,
+          colno,
+          route: String(location?.hash || location?.pathname || "/canvas"),
+          boardNodeCount: nodeCount,
+          scale,
+          count: 1,
+        },
+      });
+    }
+    if (!flushTimer) flushTimer = window.setTimeout(flush, 1500);
+  };
+  window.addEventListener("error", (event) => {
+    enqueue("error", event.message || String(event.error || "Unknown error"), event.error?.stack || "", event.filename || "", event.lineno || 0, event.colno || 0);
+  });
+  window.addEventListener("unhandledrejection", (event) => {
+    const reason = event.reason;
+    enqueue("unhandledrejection", reason?.message || String(reason || "Unhandled rejection"), reason?.stack || "");
+  });
+})();
+
+function formatCanvasImageErrorTitle(safeError) {
+  if (!safeError) return "";
+  const message = String(safeError.error || "");
+  const detail = String(safeError.detail || "").trim();
+  return detail && detail !== message ? `${message}\n${detail}` : message;
+}
+
+function getSafeCanvasImageGenerationError(error, fallbackCode = "generation_failed", context = {}) {
   const text = String(error?.message || error || "").toLowerCase();
   const errorCode = String(error?.code || "");
   const httpStatus = Number(error?.httpStatus || error?.status || 0);
   const detail = sanitizeCanvasImageGenerationErrorDetail(error?.message || error);
-  const requestId = /^[A-Za-z0-9_-]{1,160}$/.test(error?.requestId || "") ? error.requestId : "";
+  const requestId = /^[A-Za-z0-9_.:-]{1,160}$/.test(error?.requestId || "") ? error.requestId : "";
+  const upstreamTaskId = /^[A-Za-z0-9_.:-]{1,160}$/.test(error?.upstreamTaskId || error?.taskId || "")
+    ? String(error.upstreamTaskId || error.taskId)
+    : "";
+  const rawHost = String(error?.providerHost || context?.providerHost || "").trim();
+  const providerHost = rawHost ? rawHost.replace(/^https?:\/\//i, "").split("/")[0].replace(/^[^@]*@/, "").slice(0, 120) : "";
+  const node = context?.node || null;
+  const model = String(
+    context?.model
+    || error?.model
+    || node?.querySelector?.(".canvas-node-model")?.value
+    || node?.dataset?.canvasModel
+    || "",
+  ).trim().slice(0, 120);
+  const jobId = String(context?.jobId || error?.jobId || node?.dataset?.imageJobId || "").trim().slice(0, 120);
+  const appVersion = String(
+    (typeof window !== "undefined" && (window.__BENDO_VERSION__ || window.AI_OS_VERSION))
+    || "",
+  ).trim();
   const diagnostic = [detail, requestId && !detail.includes(requestId) ? `Request ID: ${requestId}` : ""].filter(Boolean).join(" · ");
-  const withDetail = (message) => diagnostic ? `${message}（${diagnostic}）` : message;
+  const make = (code, message, extra = {}) => ({
+    ok: false,
+    code,
+    error: message,
+    ...(diagnostic ? { detail: diagnostic } : {}),
+    diagnostic: {
+      ...(appVersion ? { version: appVersion } : {}),
+      timestamp: formatCanvasDiagnosticTimestamp(),
+      ...(model ? { model } : {}),
+      ...(providerHost ? { providerHost } : {}),
+      ...(jobId ? { jobId } : {}),
+      ...(upstreamTaskId ? { upstreamTaskId } : {}),
+      ...(requestId ? { requestId } : {}),
+      httpStatus,
+      code,
+      summary: message,
+      rawDetail: detail,
+    },
+    ...extra,
+  });
   if (["upstream_image_pending", "upstream_image_changed"].includes(errorCode)) {
-    return { ok: false, code: errorCode, error: sanitizeCanvasImageGenerationErrorDetail(error.message),
-      ...(error.pending_reference_node_ids ? { pending_reference_node_ids: error.pending_reference_node_ids } : {}) };
+    return make(errorCode, sanitizeCanvasImageGenerationErrorDetail(error.message),
+      error.pending_reference_node_ids ? { pending_reference_node_ids: error.pending_reference_node_ids } : {});
   }
   if (errorCode === "UPSTREAM_PROTOCOL" && error?.parameterValidation === true && /^Midjourney「/.test(String(error?.message || ""))) {
-    return { ok: false, code: "invalid_midjourney_parameter", error: sanitizeCanvasImageGenerationErrorDetail(error.message) };
+    return make("invalid_midjourney_parameter", sanitizeCanvasImageGenerationErrorDetail(error.message));
   }
   if (["image_task_pending", "image_job_not_submitted"].includes(errorCode)) {
-    return { ok: false, code: errorCode, error: sanitizeCanvasImageGenerationErrorDetail(error.message) };
+    return make(errorCode, sanitizeCanvasImageGenerationErrorDetail(error.message));
   }
   if (["image_job_timeout_unknown", "image_job_result_unknown", "image_job_interrupted_unknown"].includes(errorCode)) {
-    return {
-      ok: false,
-      code: "generation_timeout",
-      error: sanitizeCanvasImageGenerationErrorDetail(error?.message
-        || "图片任务结果暂时无法确认；任务记录已保留，为避免重复扣费，系统不会自动重新提交。"),
-    };
+    return make("generation_timeout", "状态待确认，请核对");
   }
   if (errorCode === "image_sync_failed") {
-    return {
-      ok: false,
-      code: "image_sync_failed",
-      error: "图片已生成，但下载原图未完成。可点击“恢复原图”继续下载，无需重新生成。",
-    };
+    return make("image_sync_failed", "下载失败，可点恢复");
   }
   if (["image_job_not_found", "image_job_status_failed"].includes(errorCode)) {
-    return { ok: false, code: errorCode, error: withDetail("图片任务状态查询失败，可继续查询原任务") };
+    return make(errorCode, "状态查询失败，请重试");
+  }
+  if (isBalanceExhaustedMessage(text, httpStatus)) {
+    return make("image_api_balance_failed", "接口余额不足");
+  }
+  if (/\bsafety\b|content.?policy|moderation|content.?filter|\bprohibited\b|policy.?violation|violat(?:es?|ed)\s+(?:our\s+)?(?:usage\s+)?polic|\bnsfw\b|\bblocked\b|敏感|违规|安全拦截|内容审核/i.test(text)) {
+    return make("image_api_safety_blocked", "内容触发安全拦截");
+  }
+  if (
+    httpStatus === 503
+    || /couldn'?t\s+complete\s+(?:your\s+)?request\s+right\s+now|try\s+again\s+(?:in\s+a\s+few|later)|overloaded|temporarily\s+unavailable|service\s+unavailable|model\s+(?:is\s+)?busy|too\s+busy|capacity|繁忙|暂不可用|拥挤/i.test(text)
+  ) {
+    return make("image_api_temporarily_busy", "模型繁忙，请稍后重试");
+  }
+  if (httpStatus === 429 || /\b429\b|rate.?limit|too many requests|请求过于频繁|限流/i.test(text)) {
+    return make("image_api_rate_limited", "请求频繁，请稍后重试");
+  }
+  if ([408, 504].includes(httpStatus) || /timeout|timed out|aborted|超时/i.test(text)) {
+    return make("generation_timeout", "生成超时，请稍后重试");
+  }
+  if ([401, 403].includes(httpStatus) || /\b(?:401|403)\b|unauthori[sz]ed|forbidden|invalid.{0,12}api.?key|api.?key|鉴权|权限/i.test(text)) {
+    return make("image_api_auth_failed", "接口密钥或权限异常");
   }
   if (
     ["IMAGE_SIZE_NOT_SUPPORTED", "INVALID_IMAGE_SIZE", "invalid_size", "unsupported_resolution"].includes(errorCode)
     || httpStatus === 400 && /size|ratio|resolution|parameter|参数|比例|尺寸/.test(text)
   ) {
-    return {
-      ok: false,
-      code: "request_parameters_unsupported",
-      error: withDetail("请求参数不受支持"),
-    };
-  }
-  if ([408, 504].includes(httpStatus) || /timeout|timed out|aborted/.test(text)) {
-    return { ok: false, code: "generation_timeout", error: withDetail("图片服务响应超时；为避免重复扣费，本次不会自动重试。") };
-  }
-  if (/balance|quota|credit|余额|额度/.test(text)) {
-    return { ok: false, code: "image_api_balance_failed", error: withDetail("生图服务额度不足，请检查当前接口额度。") };
-  }
-  if (httpStatus === 429 || /\b429\b|rate.?limit|too many requests|请求过于频繁/.test(text)) {
-    return { ok: false, code: "image_api_rate_limited", error: withDetail("服务请求频率受限，请稍后重试。") };
-  }
-  if (httpStatus >= 500) return { ok: false, code: fallbackCode, error: withDetail(`图片服务返回 HTTP ${httpStatus}`) };
-  if ([401, 403].includes(httpStatus) || /401|403|unauthorized|forbidden|auth|api.?key/.test(text)) {
-    return { ok: false, code: "image_api_auth_failed", error: withDetail("生图接口认证失败，请检查 API 密钥及权限。") };
-  }
-  if (/failed to fetch|networkerror|econnrefused|econnreset|enotfound|连接失败|网络错误/.test(text)) {
-    return { ok: false, code: "image_service_connection_failed", error: withDetail("图片服务连接失败，请检查服务地址和网络。") };
+    return make("request_parameters_unsupported", "参数或分辨率不支持");
   }
   if (
     /unsupported\s+(?:\d+k\s+)?image\s+model|unsupported\s+model|model(?:\s+is)?\s+not\s+(?:supported|available|found)|unknown\s+model|model_not_found|invalid\s+model|no\s+such\s+model|模型(?:不可用|不存在|不支持)/i.test(text)
   ) {
-    return {
-      ok: false,
-      code: "image_api_upstream_rejected",
-      error: withDetail("当前模型不可用或接口不支持该模型，请检查模型设置。"),
-    };
+    return make("image_api_upstream_rejected", "所选模型暂不可用");
+  }
+  if (/failed to fetch|networkerror|econnrefused|econnreset|enotfound|连接失败|网络错误/.test(text)) {
+    return make("image_service_connection_failed", "网络连接失败");
+  }
+  if (httpStatus >= 500) {
+    return make("image_api_server_error", "生图服务临时异常");
   }
   if (/empty-image-response/.test(text)) {
-    return { ok: false, code: "empty_image_response", error: withDetail("图片服务没有返回可用图片，请检查接口响应。") };
+    return make("empty_image_response", "未返回图，请重试");
   }
-  return {
-    ok: false,
-    code: fallbackCode,
-    error: withDetail("图片生成请求失败，请检查图片模型和服务设置。"),
-  };
+  return make(fallbackCode, "生成失败，请稍后重试");
 }
 
 async function createNewCanvasBoard(title = `画布 ${canvasState.boards.length + 1}`) {
@@ -27621,7 +27883,7 @@ function resolveCanvasNodeKind(node) {
 
 function canvasNodeStatusState(text) {
   const value = String(text || "");
-  if (/失败|错误|不可用|不支持|不符合|无法|不能|最多(?:支持|提交)|请减少|请先|请重新|请输入|请选择|请连接|请上传|请检查|请调整|已断开|已失效|已移除/.test(value)) {
+  if (/失败|错误|不可用|不支持|不符合|无法|不能|不足|拦截|繁忙|频繁|超时|异常|未返回|待确认|最多(?:支持|提交)|请减少|请先|请重新|请输入|请选择|请连接|请上传|请检查|请调整|请稍后重试|请重试|已断开|已失效|已移除/.test(value)) {
     return "failed";
   }
   if (/部分内容|未完成|输出上限|提前中断/.test(value)) return "warning";
@@ -38264,8 +38526,10 @@ function isGptImage2LikeModel(model) {
   return value.includes("gpt-image-2") || label.includes("gpt-image-2") || family.includes("gpt-image-2");
 }
 function supportsSeparateImageResolution(model) {
-  const profile = getCanvasImageCatalogModel(model).imageParameters;
+  const catalog = getCanvasImageCatalogModel(model);
+  const profile = catalog.imageParameters;
   if (profile) return profile.mode === "ratio-resolution";
+  if (catalog.resolutionsExplicit && Array.isArray(catalog.resolutions) && catalog.resolutions.length) return true;
   const platform = getImageModelPlatform(model);
   return platform === "google" || platform === "jimeng" || isApimartImageTransportModel(model) || isGptImage2LikeModel(model);
 }
