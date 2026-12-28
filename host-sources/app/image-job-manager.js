@@ -412,7 +412,7 @@ function isTerminalTaskFailure(error) {
 // The CLI transports report their own protocol id, so the resume whitelist has
 // to name every transport that can hand back a task id instead of only the two
 // HTTP relays. A task id that is dropped here can never be queried again.
-const RESUMABLE_PROTOCOLS = ["apimart", "image-relay", "cli:jimeng"];
+const RESUMABLE_PROTOCOLS = ["apimart", "image-relay", "cli:jimeng", "openai-async-image"];
 
 function sanitizeRemoteTask(value) {
   if (!value || (!RESUMABLE_PROTOCOLS.includes(value.protocol) && !/^apimart:[a-f0-9]{20}$/.test(value.protocol))

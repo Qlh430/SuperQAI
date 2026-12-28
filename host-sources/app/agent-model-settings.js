@@ -2,6 +2,11 @@
 
 const AGENT_MODEL_SETTINGS_KEY = "agent_model_settings";
 const AGENT_REQUIRED_CAPABILITIES = Object.freeze(["llm.chat", "llm.chat.vision", "llm.tools"]);
+const AGENT_CAPABILITY_LABELS = Object.freeze({
+  "llm.chat": "对话",
+  "llm.chat.vision": "识图",
+  "llm.tools": "工具调用",
+});
 
 function codedError(code, message, statusCode = 400) {
   return Object.assign(new Error(message), { code, safeMessage: message, statusCode });
@@ -59,16 +64,64 @@ function createAgentModelSettingsService({ db, store } = {}) {
     return output;
   }
 
+  function diagnoseUnavailable(item, providersById) {
+    const provider = providersById.get(item.providerId);
+    if (!provider) {
+      return {
+        ...item,
+        providerName: "",
+        modelName: item.modelId,
+        reasonCode: "provider_missing",
+        reason: "所属模型服务已删除",
+      };
+    }
+    const model = (Array.isArray(provider.models) ? provider.models : []).find(entry => entry.id === item.modelId);
+    const providerName = String(provider.name || provider.id || "");
+    const modelName = String(model?.displayName || item.modelId || "");
+    if (!provider.enabled) {
+      return {
+        ...item,
+        providerName,
+        modelName,
+        reasonCode: "provider_disabled",
+        reason: `所属模型服务「${providerName}」已停用`,
+      };
+    }
+    if (!model) {
+      return {
+        ...item,
+        providerName,
+        modelName,
+        reasonCode: "model_missing",
+        reason: `模型已从服务「${providerName}」中移除`,
+      };
+    }
+    const capabilities = new Set(Array.isArray(model.capabilities) ? model.capabilities : []);
+    const missing = AGENT_REQUIRED_CAPABILITIES.filter(capability => !capabilities.has(capability));
+    const missingText = missing.map(capability => AGENT_CAPABILITY_LABELS[capability] || capability).join("、");
+    return {
+      ...item,
+      providerName,
+      modelName,
+      reasonCode: "missing_capabilities",
+      missingCapabilities: missing,
+      reason: missingText ? `缺少必需能力：${missingText}` : "未同时支持对话、识图和工具调用",
+    };
+  }
+
   function snapshot() {
     const settings = normalizeStoredSettings(db.getSetting(AGENT_MODEL_SETTINGS_KEY) || {});
+    const providersById = new Map(store.listInternal().map(provider => [provider.id, provider]));
     const models = listModels();
     const available = new Set(models.map(selectionKey));
     const unavailable = [];
     if (settings.primary && !available.has(selectionKey(settings.primary))) {
-      unavailable.push({ ...settings.primary, role: "primary" });
+      unavailable.push({ ...diagnoseUnavailable(settings.primary, providersById), role: "primary" });
     }
     settings.candidates.forEach(item => {
-      if (!available.has(selectionKey(item))) unavailable.push({ ...item, role: "candidate" });
+      if (!available.has(selectionKey(item))) {
+        unavailable.push({ ...diagnoseUnavailable(item, providersById), role: "candidate" });
+      }
     });
     return {
       configured: Boolean(settings.primary),
@@ -81,10 +134,13 @@ function createAgentModelSettingsService({ db, store } = {}) {
   function save(value = {}) {
     const next = normalizeStoredSettings(value);
     if (!next.primary) throw codedError("invalid_agent_model", "请选择 Agent 主模型。");
+    const providersById = new Map(store.listInternal().map(provider => [provider.id, provider]));
     const available = new Set(listModels().map(selectionKey));
     const invalid = [next.primary, ...next.candidates].find(item => !available.has(selectionKey(item)));
     if (invalid) {
-      throw codedError("invalid_agent_model", "所选模型不可用，或未同时支持对话、识图和工具调用。");
+      const detail = diagnoseUnavailable(invalid, providersById);
+      const target = detail.modelName || invalid.modelId;
+      throw codedError("invalid_agent_model", `模型「${target}」不可用：${detail.reason}。`);
     }
     db.setSetting(AGENT_MODEL_SETTINGS_KEY, next);
     return snapshot();

@@ -61,6 +61,7 @@ function createProviderCatalogHttpApi({
         family: model.family,
         parameterOverrides: model.parameterOverrides || {},
         resolutions: model.resolutions,
+        resolutionsExplicit: Boolean(model.resolutionsExplicit),
       }));
       const identity = readCatalogIdentity();
       sendJson(res, 200, {

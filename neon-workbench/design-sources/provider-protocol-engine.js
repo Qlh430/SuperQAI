@@ -881,13 +881,27 @@ function createProtocolEngine({ registry = createProtocolRegistry(), fetchImpl, 
     } catch {
       knownVideoRoute = "";
     }
+    let knownAsyncImageRoute = false;
+    try {
+      const customProfile = registry.getCustom?.(modelProtocol);
+      knownAsyncImageRoute = !customProfile
+        && String(intent).startsWith("image.")
+        && (providerHasHost(provider, "seedance.nz")
+          || providerHasHost(provider, "zzai.app")
+          || providerHasHost(provider, "openzhenzhen.com"))
+        && ["openai", "openai-images"].includes(normalizedModelProtocol)
+        && !/midjourney|^mj(?:[-_]|$)/i.test(modelIdOf(model));
+    } catch {
+      knownAsyncImageRoute = false;
+    }
     const providerAdapterProtocol = providerDefinition && registry.getAdapter(providerDefinition.runtimeProtocol || providerDefinition.id)
       && (normalizedModelProtocol === "openai-images" || normalizedModelProtocol === "apimart" || normalizedModelProtocol === "midjourney")
       ? providerDefinition.id
       : "";
     const protocolId = String(
       knownApimartRoute ? "apimart"
-        : knownVideoRoute || providerAdapterProtocol || normalizedModelProtocol || normalizedProviderProtocol || "openai",
+        : knownAsyncImageRoute ? "openai-async-image"
+          : knownVideoRoute || providerAdapterProtocol || normalizedModelProtocol || normalizedProviderProtocol || "openai",
     ).toLowerCase();
     const definition = registry.get(protocolId);
     if (!definition) {

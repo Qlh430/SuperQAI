@@ -411,6 +411,7 @@
         presentation.primaryText = "请重新选择模型";
         presentation.secondaryText = "原模型已移除或能力不匹配";
       }
+      const previousText = triggerTitle.textContent;
       triggerTitle.textContent = presentation.primaryText;
       triggerMeta.textContent = isAutomatic()
         ? `${model?.providerName || ""}${model ? " · 当前推荐" : ""}`
@@ -419,6 +420,10 @@
       trigger.title = `${triggerTitle.textContent}${model?.providerName && !isAutomatic() ? `（${model.providerName}）` : triggerMeta.textContent ? ` · ${triggerMeta.textContent}` : ""}`;
       trigger.setAttribute("aria-label", `选择${modelLabel}，当前：${triggerTitle.textContent}`);
       floraHeader.textContent = `选择模型：${triggerTitle.textContent}`;
+      if (previousText !== triggerTitle.textContent) {
+        const EventConstructor = document.defaultView?.Event || globalThis.Event;
+        if (EventConstructor) select.dispatchEvent(new EventConstructor("flora-model-trigger-updated"));
+      }
     }
 
     function choose(selectionId, variant) {
@@ -432,9 +437,9 @@
         recordRecent(storage, scope(), selectionId, models);
       }
       if (variant) options.onVariantSelect?.(models.find(model => model.id === selectionId), variant);
+      renderTrigger();
       const EventConstructor = document.defaultView?.Event || globalThis.Event;
       select.dispatchEvent(new EventConstructor("change", { bubbles: true }));
-      renderTrigger();
       closePopover();
       if (flora) trigger.focus();
       options.onSelect?.({ mode: isAutomatic() ? "auto" : "exact", model: selectedModel() });

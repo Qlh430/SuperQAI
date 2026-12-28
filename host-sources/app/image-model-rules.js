@@ -127,7 +127,7 @@ function createImageModelRules({ midjourneyImageModelAlias = "midjourney" } = {}
     if (raw.includes("gpt-image-2")) return "gpt-image-2";
     if (raw.includes("3.1-flash-lite") || raw.includes("flash-lite-image")) return "gemini-3.1-flash-lite-image";
     if (raw.includes("3.1") || raw.includes("nano-banana-2")) return "gemini-3.1-flash-image";
-    if (raw.includes("3-pro") || raw.includes("3 pro") || raw.includes("nano-banana-pro")) return "gemini-3-pro-image";
+    if (raw.includes("3-pro") || raw.includes("3 pro") || raw.includes("nano-banana-pro") || /(?:nano-banana-3|image-nb-3)(?!\.\d)/.test(raw)) return "gemini-3-pro-image";
     if (raw.includes("2.5") || raw === "nano-banana") return "gemini-2.5-flash-image";
     return inferImagePlatform(modelId) === "google" ? "gemini-3.1-flash-image" : "openai-image";
   }
@@ -160,6 +160,7 @@ function createImageModelRules({ midjourneyImageModelAlias = "midjourney" } = {}
     if (jimeng) return jimengImageResolutionLevels(modelId);
     const declared = sortImageResolutions(Array.isArray(model?.resolutions) ? model.resolutions : []);
     if (declared.length) return declared;
+    if (model?.resolutionsExplicit === true) return [];
     const protocol = String(model?.modelProtocol || "").trim().toLowerCase();
     const platform = String(model?.platform || "").trim().toLowerCase();
     if (protocol === "midjourney" || platform === "midjourney") return [];

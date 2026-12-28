@@ -14,7 +14,8 @@ import { compareSkills } from "@/lib/skill-showcase"
 type Props = { notify: (s: string) => void }
 type Selection = { providerId: string; modelId: string }
 type AgentModel = Selection & { providerName: string; modelName: string }
-type AgentData = { settings: { primary: Selection | null; candidates: Selection[] }; models: AgentModel[]; unavailable: Selection[] }
+type UnavailableSelection = Selection & { role?: "primary" | "candidate"; providerName?: string; modelName?: string; reasonCode?: string; reason?: string }
+type AgentData = { settings: { primary: Selection | null; candidates: Selection[] }; models: AgentModel[]; unavailable: UnavailableSelection[] }
 const selectionId = (item?: Selection | null) => item ? `${item.providerId}::${item.modelId}` : ""
 export function AgentSettings({ notify }: Props) {
   const [data, setData] = useState<AgentData | null>(null)
@@ -23,12 +24,86 @@ export function AgentSettings({ notify }: Props) {
   const [fallback, setFallback] = useState(false)
   const load = useCallback(async () => { setError(""); try { const [agent, fallbackData] = await Promise.all([request<AgentData>("/api/providers/agent-settings"), request<{ enabled: boolean }>("/api/providers/auto-fallback")]); setData(agent); setFallback(fallbackData.enabled) } catch (e) { setError((e as Error).message) } }, [])
   useEffect(() => { void load(); const refresh = () => { void load() }; window.addEventListener("neon:models-changed", refresh); return () => window.removeEventListener("neon:models-changed", refresh) }, [load])
-  return error ? <ErrorPanel message={error} onRetry={() => void load()} /> : !data ? <Busy /> : <div className="space-y-6"><Card><CardHeader><CardTitle>智能助手模型</CardTitle><CardDescription>主模型优先使用，候选模型在失败时依次接替。</CardDescription></CardHeader><CardContent className="space-y-5">
+  if (error) return <ErrorPanel message={error} onRetry={() => void load()} />
+  if (!data) return <Busy />
+  const availableIds = new Set((data.models || []).map(selectionId))
+  const unavailableById = new Map((data.unavailable || []).map(item => [selectionId(item), item]))
+  const describeUnavailable = (item: Selection, role: "primary" | "candidate"): UnavailableSelection => {
+    const found = unavailableById.get(selectionId(item))
+    return {
+      ...item,
+      role,
+      providerName: found?.providerName || "",
+      modelName: found?.modelName || item.modelId,
+      reasonCode: found?.reasonCode || "",
+      reason: found?.reason || "所属模型服务已停用、已删除或缺少必需能力",
+    }
+  }
+  const primaryUnavailable = data.settings.primary && !availableIds.has(selectionId(data.settings.primary))
+    ? describeUnavailable(data.settings.primary, "primary")
+    : null
+  const unavailableCandidates = data.settings.candidates
+    .filter(item => !availableIds.has(selectionId(item)))
+    .map(item => describeUnavailable(item, "candidate"))
+  const activeUnavailable = [...(primaryUnavailable ? [primaryUnavailable] : []), ...unavailableCandidates]
+  const clearUnavailable = () => {
+    setData({
+      ...data,
+      settings: {
+        primary: primaryUnavailable ? null : data.settings.primary,
+        candidates: data.settings.candidates.filter(item => availableIds.has(selectionId(item))),
+      },
+    })
+    notify(primaryUnavailable ? "已清理失效项，请重新选择主模型并保存。" : "已清理失效候选模型，请点击「保存模型策略」生效。")
+  }
+  const removeCandidate = (target: Selection) => {
+    setData({
+      ...data,
+      settings: {
+        ...data.settings,
+        candidates: data.settings.candidates.filter(item => selectionId(item) !== selectionId(target)),
+      },
+    })
+  }
+  return <div className="space-y-6"><Card><CardHeader><CardTitle>智能助手模型</CardTitle><CardDescription>主模型优先使用，候选模型在失败时依次接替。</CardDescription></CardHeader><CardContent className="space-y-5">
     {!data.models?.length ? <Empty icon={<Bot />} title="没有符合要求的模型" description="请先添加同时支持对话、识图与工具调用的模型。" /> : <>
-      {data.unavailable?.length > 0 && <p className="text-sm text-destructive" role="alert">有已选模型不可用，请重新选择并保存。</p>}
-      <label className="block text-sm">主模型<NativeSelect className="mt-2 w-full" aria-label="智能助手主模型" value={selectionId(data.settings.primary)} onChange={e => { const model = data.models.find(item => selectionId(item) === e.target.value); setData({ ...data, settings: { primary: model ? { providerId: model.providerId, modelId: model.modelId } : null, candidates: data.settings.candidates.filter(item => selectionId(item) !== e.target.value) } }) }}><option value="">请选择主模型</option>{data.models.map(item => <option key={selectionId(item)} value={selectionId(item)}>{item.modelName || item.modelId}，{item.providerName}</option>)}</NativeSelect></label>
-      <fieldset className="space-y-3"><legend className="mb-3 text-sm">候选模型</legend>{data.models.filter(item => selectionId(item) !== selectionId(data.settings.primary)).map(model => <label key={selectionId(model)} className="flex items-center gap-3 text-sm"><input type="checkbox" checked={data.settings.candidates.some(item => selectionId(item) === selectionId(model))} onChange={e => setData({ ...data, settings: { ...data.settings, candidates: e.target.checked ? [...data.settings.candidates, { providerId: model.providerId, modelId: model.modelId }] : data.settings.candidates.filter(item => selectionId(item) !== selectionId(model)) } })} /><span>{model.modelName || model.modelId}<span className="ml-2 text-muted-foreground">{model.providerName}</span></span></label>)}</fieldset>
-      <Button disabled={saving || !data.settings.primary} onClick={async () => { setSaving(true); try { setData(await request("/api/providers/agent-settings", "POST", data.settings)); notify("智能助手模型已保存。") } catch (e) { notify((e as Error).message) } finally { setSaving(false) } }}>{saving ? "保存中…" : "保存模型策略"}</Button>
+      {activeUnavailable.length > 0 && <div role="alert" className="space-y-2 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="font-medium text-destructive">以下已选模型当前不可用（保存时将自动移除失效候选）：</p>
+          <Button type="button" size="sm" variant="outline" disabled={saving} onClick={clearUnavailable}>一键清理失效项</Button>
+        </div>
+        <ul className="space-y-1 text-xs leading-5 text-foreground">
+          {activeUnavailable.map(item => <li key={`${item.role}:${selectionId(item)}`}>
+            <span className="font-medium">{item.role === "primary" ? "主模型" : "候选模型"}</span>：{item.modelName || item.modelId}{item.providerName ? `（${item.providerName}）` : ""} — {item.reason}
+          </li>)}
+        </ul>
+      </div>}
+      <label className="block text-sm">主模型<NativeSelect className="mt-2 w-full" aria-label="智能助手主模型" value={selectionId(data.settings.primary)} onChange={e => { const model = data.models.find(item => selectionId(item) === e.target.value); setData({ ...data, settings: { primary: model ? { providerId: model.providerId, modelId: model.modelId } : null, candidates: data.settings.candidates.filter(item => selectionId(item) !== e.target.value) } }) }}><option value="">请选择主模型</option>{primaryUnavailable && <option value={selectionId(primaryUnavailable)} disabled>不可用：{primaryUnavailable.modelName || primaryUnavailable.modelId}（{primaryUnavailable.reason}）</option>}{data.models.map(item => <option key={selectionId(item)} value={selectionId(item)}>{item.modelName || item.modelId}，{item.providerName}</option>)}</NativeSelect></label>
+      <fieldset className="space-y-3"><legend className="mb-3 text-sm">候选模型</legend>
+        {unavailableCandidates.map(item => <div key={`unavailable:${selectionId(item)}`} className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm">
+          <label className="flex min-w-0 flex-1 items-center gap-3">
+            <input type="checkbox" checked onChange={() => removeCandidate(item)} />
+            <span className="min-w-0 break-words">
+              <span className="font-medium">{item.modelName || item.modelId}</span>
+              {item.providerName && <span className="ml-2 text-muted-foreground">{item.providerName}</span>}
+              <Badge variant="destructive" className="ml-2">不可用</Badge>
+              <span className="mt-0.5 block text-xs text-destructive">{item.reason}</span>
+            </span>
+          </label>
+          <Button type="button" size="sm" variant="ghost" className="text-destructive" onClick={() => removeCandidate(item)}>移除</Button>
+        </div>)}
+        {data.models.filter(item => selectionId(item) !== selectionId(data.settings.primary)).map(model => <label key={selectionId(model)} className="flex items-center gap-3 text-sm"><input type="checkbox" checked={data.settings.candidates.some(item => selectionId(item) === selectionId(model))} onChange={e => setData({ ...data, settings: { ...data.settings, candidates: e.target.checked ? [...data.settings.candidates, { providerId: model.providerId, modelId: model.modelId }] : data.settings.candidates.filter(item => selectionId(item) !== selectionId(model)) } })} /><span>{model.modelName || model.modelId}<span className="ml-2 text-muted-foreground">{model.providerName}</span></span></label>)}
+      </fieldset>
+      <Button disabled={saving || !data.settings.primary || Boolean(primaryUnavailable)} onClick={async () => {
+        setSaving(true)
+        try {
+          const primaryKey = selectionId(data.settings.primary)
+          const cleanCandidates = data.settings.candidates.filter(item => availableIds.has(selectionId(item)) && selectionId(item) !== primaryKey)
+          const removedCount = data.settings.candidates.length - cleanCandidates.length
+          setData(await request("/api/providers/agent-settings", "POST", { primary: data.settings.primary, candidates: cleanCandidates }))
+          notify(removedCount > 0 ? `已清理 ${removedCount} 个失效候选并保存智能助手模型。` : "智能助手模型已保存。")
+        } catch (e) { notify((e as Error).message) } finally { setSaving(false) }
+      }}>{saving ? "保存中…" : "保存模型策略"}</Button>
     </>}
   </CardContent></Card><Card><CardContent className="flex items-center justify-between gap-5 pt-6"><div><h2 className="text-sm font-medium">模型服务自动切换</h2><p className="mt-1 text-xs leading-5 text-muted-foreground">当前连接失败时，允许使用其他可用服务。</p></div><Switch aria-label="模型服务自动切换" checked={fallback} disabled={saving} onCheckedChange={async enabled => { setSaving(true); try { await request("/api/providers/auto-fallback", "POST", { enabled }); setFallback(enabled); notify("自动切换设置已保存。") } catch (e) { notify((e as Error).message) } finally { setSaving(false) } }} /></CardContent></Card></div>
 }

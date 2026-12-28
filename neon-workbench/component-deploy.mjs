@@ -404,6 +404,7 @@ modules["release-host-sync"] = [
   "image-generation-service.js", "image-sync-service.js", "image-sync-http-api.js",
   "api-video-http-service.js", "api-video-task-service.js", "media-task-service.js", "background-removal-http-api.js", "runninghub-outpaint-service.js",
   "provider-catalog-service.js", "provider-catalog-http-api.js", "media-provider-bridge.js", "protocol-contracts.js",
+  "image-model-rules.js", "image-job-manager.js", "agent-model-settings.js",
   "image-resolution-rules.js", "canvas-video-api-node-renderer.js",
   "server-image-thumbnails.js", "thumbnail-http-api.js",
   "static-http-api.js", "system-http-api.js",

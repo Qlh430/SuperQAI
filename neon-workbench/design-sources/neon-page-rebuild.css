@@ -1987,13 +1987,13 @@ body.canvas-surface-open #aiOsLaunchpad {
 
 /* Two-column series + provider-grouped model picker for Image & Video Flora nodes */
 #neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-settings .image-model-picker {
-  flex: 0 1 var(--flora-model-picker-width, 196px) !important;
-  width: var(--flora-model-picker-width, auto) !important;
+  flex: 0 1 auto !important;
+  width: auto !important;
   min-width: 108px !important;
   max-width: min(340px, 100%) !important;
 }
 #neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-settings .canvas-api-video-model-field .image-model-picker {
-  width: var(--flora-model-picker-width, 100%) !important;
+  width: auto !important;
   max-width: min(340px, 100%) !important;
 }
 #neonEngineSurface #canvasEditorScreen #canvasPlane .flora-generator-settings .image-model-trigger-copy strong {

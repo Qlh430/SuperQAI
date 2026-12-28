@@ -82,6 +82,7 @@ function inferModelConfiguration(model = {}, provider = {}) {
     if (type === "image") {
       if (apimartTransport && /midjourney|^mj(?:[-_]|$)/i.test(id)) protocol = "midjourney";
       else if (apimartTransport && type === "image") protocol = "apimart";
+      else if (isOpenAiVideosHost(host) && !/midjourney|^mj(?:[-_]|$)/i.test(id)) protocol = "openai-async-image";
       else if (host === "generativelanguage.googleapis.com" || siteProtocol === "gemini") protocol = "gemini";
       else if (["image-relay", "comfyui", "runninghub"].includes(siteProtocol)) protocol = siteProtocol;
       else if (apimartTransport) protocol = "openai-images";
@@ -104,7 +105,7 @@ function inferModelConfiguration(model = {}, provider = {}) {
     protocol = /claude/i.test(id) ? "anthropic" : /gemini/i.test(id) ? "gemini" : "openai";
   }
   const inferredCapabilities = type === "image"
-    ? ["image.generate", ...(/gpt-image|gemini|nano[-_.]?banana|seedream|flux.*(?:kontext|klein)/i.test(id) ? ["image.edit"] : [])]
+    ? ["image.generate", ...(/gpt-image|gemini|nano[-_.]?banana|seedream|zhenzhen-image-(?:nb|g)|qwen-image|flux.*(?:kontext|klein)|-i2i$|-edit$/i.test(id) ? ["image.edit"] : [])]
     : type === "video" ? ["video.generate"]
       : type === "audio" ? ["audio.generate"] : type === "other" ? [] : ["llm.chat", "llm.chat.vision", "llm.tools"];
   // An empty capability array is how older saved catalogs represented an

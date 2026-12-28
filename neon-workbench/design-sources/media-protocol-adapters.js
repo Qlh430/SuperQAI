@@ -14,7 +14,7 @@ function mappedImageProtocolKey(mapping) {
 function providerBaseUrl(provider) {
   return String(provider?.baseUrl || "").trim()
     .replace(/\/+$/, "")
-    .replace(/\/v1\/(?:images\/(?:generations|edits)|videos(?:\/generations|\/[^/]+)?|midjourney\/generations(?:\/(?:edits|blend))?|tasks(?:\/.*)?|api\/(?:generate|result))$/i, "");
+    .replace(/\/v1\/(?:images?\/(?:generations(?:\/[^/]+)?|edits)|videos(?:\/generations|\/[^/]+)?|midjourney\/generations(?:\/(?:edits|blend))?|tasks(?:\/.*)?|api\/(?:generate|result))$/i, "");
 }
 
 function providerApiKey(provider) {
@@ -302,9 +302,9 @@ function collectMediaUrls(value, output = []) {
   }
   if (typeof value !== "object") return output;
   for (const [key, item] of Object.entries(value)) {
-    if (["url", "image_url", "imageUrl", "imageURL", "fileUrl", "fileURL", "outputUrl"].includes(key)) {
+    if (["url", "result_url", "resultUrl", "image_url", "imageUrl", "imageURL", "image_urls", "imageUrls", "fileUrl", "fileURL", "outputUrl"].includes(key)) {
       collectMediaUrls(item, output);
-    } else if (["data", "images", "result", "results", "output", "outputs"].includes(key)) {
+    } else if (["data", "images", "result", "results", "output", "outputs", "content"].includes(key)) {
       collectMediaUrls(item, output);
     }
   }
@@ -363,7 +363,7 @@ async function waitForTask({ read, wait, signal, maxPolls = 150 }) {
       const requestId = String(data?.request_id || data?.data?.request_id || data?.error?.request_id || "");
       const status = Number(data?.data?.error?.code || data?.code || 0);
       throw Object.assign(
-        new Error(String(data?.data?.error?.message || data?.data?.error || data?.error?.message || data?.message || "Media task failed.")),
+        new Error(extractTaskErrorMessage(data, "Media task failed.")),
         {
           code: "UPSTREAM_TASK_FAILED",
           retryable: false,
@@ -1558,6 +1558,138 @@ function createMediaProtocolAdapters({ wait = defaultWait, maxPolls = 150, execu
     },
   };
 
+  function extractAsyncImageData(payload) {
+    const primary = uniqueMediaData(payload);
+    const seen = new Set(primary.map(item => item?.url || item?.b64_json).filter(Boolean));
+    const merged = [...primary];
+    for (const url of collectMediaUrls(payload)) {
+      if (!url || seen.has(url)) continue;
+      seen.add(url);
+      merged.push({ url });
+    }
+    return merged;
+  }
+
+  function normalizeAsyncImageAspectRatio(params = {}) {
+    const raw = String(params.aspect_ratio || params.aspectRatio || params.size || "").trim().toLowerCase();
+    if (!raw) return "";
+    if (raw === "auto" || raw === "adaptive") return "auto";
+    if (/^\d+:\d+$/.test(raw)) return raw;
+    const sizeMatch = raw.match(/^(\d+)x(\d+)$/);
+    if (!sizeMatch) return "";
+    const width = Number(sizeMatch[1]);
+    const height = Number(sizeMatch[2]);
+    if (!width || !height) return "";
+    const known = {
+      "1024x1024": "1:1",
+      "1536x1024": "3:2",
+      "1024x1536": "2:3",
+      "1792x1024": "16:9",
+      "1024x1792": "9:16",
+      "2048x2048": "1:1",
+      "2048x1152": "16:9",
+      "1152x2048": "9:16",
+    };
+    if (known[raw]) return known[raw];
+    const gcd = (a, b) => (b === 0 ? a : gcd(b, a % b));
+    const divisor = gcd(width, height);
+    return `${Math.round(width / divisor)}:${Math.round(height / divisor)}`;
+  }
+
+  function normalizeAsyncImageResolution(raw, size, { uppercase = true } = {}) {
+    const token = String(raw || "").trim().toLowerCase().replace(/px$/, "");
+    let formatted = "";
+    if (token === "512" || token === "0.5" || token === "0.5k") formatted = "0.5K";
+    else if (token === "1.5" || token === "1.5k") formatted = "1.5K";
+    else if (/^(?:1|2|4|8)k?$/.test(token)) formatted = `${token.replace(/k$/, "")}K`;
+    else if (token === "auto") formatted = "auto";
+    else {
+      const derived = imageResolution(raw, size);
+      if (derived) formatted = derived.toUpperCase();
+    }
+    if (!formatted) return "";
+    if (formatted === "auto") return "auto";
+    return uppercase ? formatted.toUpperCase() : formatted.toLowerCase();
+  }
+
+  const openAiAsyncImage = {
+    async execute({ provider, model, intent, input = {}, params = {}, options = {}, fetch }) {
+      if (intent !== "image.generate" && intent !== "image.edit") {
+        throw new Error(`Async image protocol does not support ${intent}.`);
+      }
+      const baseUrl = providerBaseUrl(provider);
+      const upstreamModel = upstreamModelId(model);
+      const rawImages = Array.isArray(input.inputImages) && input.inputImages.length
+        ? input.inputImages
+        : (Array.isArray(input.images) ? input.images : []);
+      if (intent === "image.edit" && !rawImages.length && !options.resumeTask) {
+        throw Object.assign(new Error("Image edit requires at least one prepared reference image."), { code: "UPSTREAM_PROTOCOL", retryable: false });
+      }
+      const uploadCache = new Map();
+      const imageUrls = [];
+      if (!options.resumeTask) {
+        for (const item of rawImages) {
+          imageUrls.push(await uploadMediaToOpenAiFiles(fetch, baseUrl, provider, item, "image", options, uploadCache));
+        }
+      }
+
+      const isNanoBananaTopLevel = /(?:zhenzhen-image-nb|nano[-_.]?banana)/i.test(upstreamModel)
+        && !/layer[-_]?decomposition/i.test(upstreamModel);
+      const aspectRatio = normalizeAsyncImageAspectRatio(params);
+      const resUpper = normalizeAsyncImageResolution(params.resolution || params.imageSize || params.image_size, params.size, { uppercase: true });
+      const resLower = normalizeAsyncImageResolution(params.resolution || params.imageSize || params.image_size, params.size, { uppercase: false });
+
+      let body;
+      if (isNanoBananaTopLevel) {
+        body = {
+          model: upstreamModel,
+          prompt: String(input.prompt || ""),
+          ...(imageUrls.length ? { images: imageUrls } : {}),
+          ...(aspectRatio ? { aspect_ratio: aspectRatio } : {}),
+          ...(resUpper ? { resolution: resUpper } : {}),
+          ...(params.background ? { background: String(params.background).trim() } : {}),
+        };
+      } else {
+        const metadata = {
+          ...(params.metadata && typeof params.metadata === "object" && !Array.isArray(params.metadata) ? params.metadata : {}),
+        };
+        if (resLower && metadata.resolution === undefined) metadata.resolution = resLower;
+        if (aspectRatio && aspectRatio !== "auto" && metadata.aspect_ratio === undefined) metadata.aspect_ratio = aspectRatio;
+        if (params.output_format && metadata.output_format === undefined) metadata.output_format = String(params.output_format).trim().toLowerCase();
+        if (params.background && metadata.background === undefined) metadata.background = String(params.background).trim();
+        body = {
+          model: upstreamModel,
+          ...(String(input.prompt || "") ? { prompt: String(input.prompt || "") } : {}),
+          ...(imageUrls.length ? { images: imageUrls } : {}),
+          ...(Object.keys(metadata).length ? { metadata } : {}),
+        };
+      }
+
+      const submitted = await submittedTask(
+        provider,
+        model,
+        "openai-async-image",
+        options,
+        () => postJson(fetch, joinProtocolUrl(baseUrl, "/v1/image/generations"), provider, body, options),
+        taskIdFrom,
+        intent,
+      );
+      const taskId = taskIdFrom(submitted);
+      const direct = extractAsyncImageData(submitted);
+      if (direct.length) return { data: direct, ...(taskId ? { task_id: taskId } : {}) };
+      if (!taskId) throw Object.assign(new Error("异步生图接口未返回任务编号。"), { code: "UPSTREAM_PROTOCOL", retryable: false });
+      const completed = await waitForSubmittedTask({
+        wait,
+        maxPolls,
+        signal: options.signal,
+        read: () => getJson(fetch, joinProtocolUrl(baseUrl, `/v1/image/generations/${encodeURIComponent(taskId)}`), provider, options),
+      });
+      const data = extractAsyncImageData(completed);
+      if (!data.length) throw Object.assign(new Error("异步生图任务已完成，但未返回图片结果。"), { code: "UPSTREAM_PROTOCOL", retryable: false });
+      return { data, task_id: taskId };
+    },
+  };
+
   const smartVideoAdapter = {
     async execute(request) {
       const runtime = ImageResolutionRules.detectVideoProtocolRuntime({
@@ -1572,6 +1704,7 @@ function createMediaProtocolAdapters({ wait = defaultWait, maxPolls = 150, execu
 
   return Object.freeze({
     apimart,
+    "openai-async-image": openAiAsyncImage,
     "apimart-video": apimartVideo,
     "openai-videos": openAiVideos,
     "image-relay": imageRelay,

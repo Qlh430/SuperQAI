@@ -2010,3 +2010,287 @@ test("custom image model resolutions validate strictly, propagate resolutionsExp
   assert.deepEqual(fakeOptions.map(o => o.value), ["512", "1", "2", "4", "8"]);
   assert.equal(fakeSelect.value, "8");
 });
+
+test("V4.1.6: nb-3 family defaults without 0.5K, resolutionsExplicit prevents resurrection, and candidates expose resolutionsExplicit", () => {
+  const { createImageModelRules } = require(path.join(root, "host-sources/app/image-model-rules.js"));
+  const { createProviderCatalogHttpApi } = require(path.join(root, "host-sources/app/provider-catalog-http-api.js"));
+  const rules = createImageModelRules();
+
+  assert.equal(rules.normalizeImageModelFamily("", "zhenzhen-image-nb-3-lowprice"), "gemini-3-pro-image");
+  assert.equal(rules.normalizeImageModelFamily("", "zhenzhen-image-nb-3"), "gemini-3-pro-image");
+  assert.equal(rules.normalizeImageModelFamily("", "gemini-nano-banana-3"), "gemini-3-pro-image");
+  assert.deepEqual(rules.defaultImageResolutionsForModel("zhenzhen-image-nb-3-lowprice"), ["1", "2", "4"]);
+  assert.deepEqual(rules.defaultImageResolutionsForModel("gemini-3.1-flash-image"), ["512", "1", "2", "4"]);
+
+  assert.deepEqual(
+    rules.catalogImageResolutions({ modelId: "gemini-3.1-flash-image", resolutions: [], resolutionsExplicit: true }),
+    [],
+    "Explicit empty resolutions must not resurrect 0.5K/1K/2K/4K defaults",
+  );
+  assert.deepEqual(
+    rules.catalogImageResolutions({ modelId: "gemini-3.1-flash-image", resolutions: ["1", "2", "4"], resolutionsExplicit: true }),
+    ["1", "2", "4"],
+  );
+
+  let sentPayload = null;
+  const api = createProviderCatalogHttpApi({
+    getPublicProviderModelCatalog: () => ({
+      models: [{
+        id: "p1::zhenzhen-image-nb-3-lowprice",
+        providerId: "p1",
+        providerName: "Seedance",
+        providerProtocol: "openai",
+        providerHost: "api.seedance.nz",
+        modelProtocol: "openai-async-image",
+        modelProtocolRuntime: "openai-async-image",
+        modelId: "zhenzhen-image-nb-3-lowprice",
+        displayName: "zhenzhen-image-nb-3-lowprice",
+        capabilities: ["image.generate", "image.edit"],
+        state: "ready",
+        platform: "google",
+        family: "gemini-3-pro-image",
+        resolutions: ["1", "2", "4"],
+        resolutionsExplicit: true,
+      }],
+    }),
+    providerExecutionHttpStatus: () => 500,
+    readCatalogIdentity: () => ({ instanceId: "inst-1", revision: 7 }),
+    sendJson: (_res, _status, payload) => { sentPayload = payload; },
+  });
+  api.sendProviderModelCatalog({}, "image.generate", { image: true });
+  assert.equal(sentPayload?.candidates?.[0]?.resolutionsExplicit, true);
+  assert.deepEqual(sentPayload?.candidates?.[0]?.resolutions, ["1", "2", "4"]);
+
+  const settingsTsx = fs.readFileSync(path.join(root, "neon-workbench/src/components/provider-model-settings.tsx"), "utf8");
+  assert.match(settingsTsx, /const effectiveSelected = explicitResolutions \|\| selected\.length > 0 \? selected : defaultSelected/);
+  assert.match(settingsTsx, /恢复默认/);
+});
+
+test("V4.1.6: Seedance openai-async-image routes /v1/image/generations, handles uploads/polling/failures, and custom execution works on non-APIMart OpenAI hosts", async () => {
+  const os = require("node:os");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bendo-async-image-test-"));
+  try {
+    const hostApp = path.join(root, "host-sources", "app");
+    const designSrc = path.join(root, "neon-workbench", "design-sources");
+    for (const file of ["image-resolution-rules.js", "protocol-contracts.js", "model-capabilities.js", "media-image-contract.js", "provider-response-errors.js", "outbound-fetch.js", "outbound-route-policy.js"]) {
+      if (fs.existsSync(path.join(hostApp, file))) fs.copyFileSync(path.join(hostApp, file), path.join(tmpDir, file));
+    }
+    for (const file of ["midjourney-parameter-rules.js", "provider-model-rules.js", "provider-protocol-registry.js", "media-protocol-adapters.js", "provider-protocol-engine.js"]) {
+      fs.copyFileSync(path.join(designSrc, file), path.join(tmpDir, file));
+    }
+    const { inferModelConfiguration } = require(path.join(tmpDir, "provider-model-rules.js"));
+    const { createProtocolRegistry } = require(path.join(tmpDir, "provider-protocol-registry.js"));
+    const { createMediaProtocolAdapters } = require(path.join(tmpDir, "media-protocol-adapters.js"));
+    const { createProtocolEngine } = require(path.join(tmpDir, "provider-protocol-engine.js"));
+
+    const seedanceProvider = { id: "p-seedance", name: "Seedance", protocol: "openai", baseUrl: "https://api.seedance.nz/v1", apiKey: "sk-test" };
+
+    // 1. Model inference for api.seedance.nz image models
+    const inferred = inferModelConfiguration({ id: "zhenzhen-image-nb-3-lowprice" }, seedanceProvider);
+    assert.equal(inferred.protocol, "openai-async-image");
+    assert.deepEqual(inferred.capabilities, ["image.generate", "image.edit"]);
+
+    // 2. Custom declarative execution protocol allowed on non-APIMart OpenAI hosts
+    const customProtocols = [{
+      id: "custom-async-image",
+      scope: "model",
+      runtimeProtocol: "apimart",
+      capabilities: ["image.generate"],
+      execution: {
+        version: 1,
+        operations: {
+          "image.generate": {
+            method: "POST",
+            path: "/v1/image/generations",
+            request: [{ from: "model.id", to: "model" }, { from: "input.prompt", to: "prompt" }],
+            response: {
+              taskId: "$.task_id",
+              poll: { path: "/v1/image/generations/{taskId}" },
+              status: "$.data.status",
+              completed: ["SUCCESS"],
+              failed: ["FAILURE"],
+              result: "$.data.result_url",
+            },
+          },
+        },
+      },
+    }];
+    const adapters = createMediaProtocolAdapters({ wait: async () => {}, maxPolls: 5 });
+    const registry = createProtocolRegistry({ adapters, getCustomProtocols: () => customProtocols });
+    assert.equal(registry.isCompatible("openai", "openai-async-image", seedanceProvider), true);
+    assert.equal(registry.isCompatible("openai", "custom-async-image", seedanceProvider), true);
+
+    // 3. Engine auto-routes legacy saved openai/openai-images model on seedance.nz to openai-async-image
+    const engine = createProtocolEngine({ registry });
+    const resolved = engine.describeExecution(seedanceProvider, { id: "zhenzhen-image-nb-3-lowprice", protocol: "openai" }, "image.generate");
+    assert.equal(resolved.runtimeProtocol, "openai-async-image");
+    assert.equal(resolved.runnable, true);
+    assert.equal(resolved.operation?.path, "/v1/image/generations");
+
+    // 4. Full adapter roundtrip for Nano Banana 3 with local reference upload + polling
+    const calls = [];
+    let pollCount = 0;
+    const fakeFetch = async (url, init = {}) => {
+      calls.push({ url, method: init.method || "GET", body: typeof init.body === "string" ? JSON.parse(init.body) : "[FormData]" });
+      if (url.endsWith("/v1/files/upload")) {
+        return new Response(JSON.stringify({ url: "https://cdn.seedance.nz/uploaded-ref.png" }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (url.endsWith("/v1/image/generations") && init.method === "POST") {
+        return new Response(JSON.stringify({ id: "task_nb3_001", task_id: "task_nb3_001", status: "queued" }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (url.endsWith("/v1/image/generations/task_nb3_001")) {
+        pollCount += 1;
+        if (pollCount === 1) {
+          return new Response(JSON.stringify({ code: "success", data: { task_id: "task_nb3_001", status: "IN_PROGRESS", progress: "40%" } }), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        return new Response(JSON.stringify({
+          code: "success",
+          data: {
+            task_id: "task_nb3_001",
+            status: "SUCCESS",
+            progress: "100%",
+            result_url: "https://cdn.seedance.nz/out-1.jpg",
+            data: { status: "succeeded", content: { image_url: "https://cdn.seedance.nz/out-1.jpg", image_urls: ["https://cdn.seedance.nz/out-1.jpg"] } },
+          },
+        }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    };
+    let submittedMeta = null;
+    const result = await adapters["openai-async-image"].execute({
+      provider: seedanceProvider,
+      model: { id: "zhenzhen-image-nb-3-lowprice", protocol: "openai-async-image" },
+      intent: "image.edit",
+      input: { prompt: "把背景换成海边", inputImages: [{ dataUrl: "data:image/png;base64,iVBORw0KGgo=", filename: "ref.png" }] },
+      params: { size: "3:2", resolution: "2", output_format: "png" },
+      options: { onTaskSubmitted: (meta) => { submittedMeta = meta; } },
+      fetch: fakeFetch,
+    });
+    assert.equal(submittedMeta?.protocol, "openai-async-image");
+    assert.equal(submittedMeta?.taskId, "task_nb3_001");
+    assert.equal(calls[0].url, "https://api.seedance.nz/v1/files/upload");
+    assert.equal(calls[1].url, "https://api.seedance.nz/v1/image/generations");
+    assert.deepEqual(calls[1].body, {
+      model: "zhenzhen-image-nb-3-lowprice",
+      prompt: "把背景换成海边",
+      images: ["https://cdn.seedance.nz/uploaded-ref.png"],
+      aspect_ratio: "3:2",
+      resolution: "2K",
+    });
+    assert.deepEqual(result.data.map(item => item.url), ["https://cdn.seedance.nz/out-1.jpg"]);
+    assert.equal(result.task_id, "task_nb3_001");
+
+    // 5. Seedream uses metadata.resolution lowercase, and FAILURE preserves fail_reason
+    const seedreamBodies = [];
+    await assert.rejects(
+      adapters["openai-async-image"].execute({
+        provider: seedanceProvider,
+        model: { id: "seedream-v5-pro-t2i", protocol: "openai-async-image" },
+        intent: "image.generate",
+        input: { prompt: "玻璃瓶海报" },
+        params: { resolution: "2", size: "1:1" },
+        options: {},
+        fetch: async (url, init = {}) => {
+          if (init.method === "POST") {
+            seedreamBodies.push(JSON.parse(init.body));
+            return new Response(JSON.stringify({ task_id: "task_fail_1", status: "queued" }), { status: 200, headers: { "content-type": "application/json" } });
+          }
+          return new Response(JSON.stringify({ code: "success", data: { task_id: "task_fail_1", status: "FAILURE", fail_reason: "图片触发安全审核" } }), { status: 200, headers: { "content-type": "application/json" } });
+        },
+      }),
+      (error) => error.code === "UPSTREAM_TASK_FAILED" && /图片触发安全审核/.test(error.message),
+    );
+    assert.deepEqual(seedreamBodies[0], {
+      model: "seedream-v5-pro-t2i",
+      prompt: "玻璃瓶海报",
+      metadata: { resolution: "2k", aspect_ratio: "1:1" },
+    });
+
+    // 6. image-job-manager allows resuming openai-async-image tasks
+    const jobManagerSrc = fs.readFileSync(path.join(root, "host-sources/app/image-job-manager.js"), "utf8");
+    assert.match(jobManagerSrc, /RESUMABLE_PROTOCOLS\s*=\s*\[[^\]]*"openai-async-image"/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("V4.1.6: agent-model-settings diagnoses unavailable selections with exact reasons and advanced-settings prevents save deadlock", () => {
+  const { createAgentModelSettingsService } = require(path.join(root, "host-sources/app/agent-model-settings.js"));
+  let stored = {
+    primary: { providerId: "p-ok", modelId: "gpt-5" },
+    candidates: [
+      { providerId: "p-disabled", modelId: "claude-sonnet" },
+      { providerId: "p-deleted", modelId: "old-model" },
+      { providerId: "p-ok", modelId: "no-vision" },
+      { providerId: "p-ok", modelId: "removed-model" },
+    ],
+  };
+  const db = {
+    getSetting: () => stored,
+    setSetting: (_key, value) => { stored = value; },
+  };
+  const store = {
+    listInternal: () => [
+      {
+        id: "p-ok",
+        name: "主中转站",
+        enabled: true,
+        models: [
+          { id: "gpt-5", displayName: "GPT-5", capabilities: ["llm.chat", "llm.chat.vision", "llm.tools"] },
+          { id: "no-vision", displayName: "纯文本模型", capabilities: ["llm.chat"] },
+        ],
+      },
+      {
+        id: "p-disabled",
+        name: "已停用服务",
+        enabled: false,
+        models: [{ id: "claude-sonnet", displayName: "Claude Sonnet", capabilities: ["llm.chat", "llm.chat.vision", "llm.tools"] }],
+      },
+    ],
+  };
+  const service = createAgentModelSettingsService({ db, store });
+  const snap = service.get();
+  assert.equal(snap.unavailable.length, 4);
+  assert.equal(snap.unavailable[0].reasonCode, "provider_disabled");
+  assert.match(snap.unavailable[0].reason, /已停用服务.*已停用/);
+  assert.equal(snap.unavailable[1].reasonCode, "provider_missing");
+  assert.match(snap.unavailable[1].reason, /已删除/);
+  assert.equal(snap.unavailable[2].reasonCode, "missing_capabilities");
+  assert.match(snap.unavailable[2].reason, /识图.*工具调用/);
+  assert.equal(snap.unavailable[3].reasonCode, "model_missing");
+  assert.match(snap.unavailable[3].reason, /移除/);
+
+  assert.throws(
+    () => service.save(stored),
+    (error) => error.code === "invalid_agent_model" && /Claude Sonnet/.test(error.message) && /已停用/.test(error.message),
+  );
+
+  // Saving with cleaned candidates succeeds
+  const saved = service.save({ primary: stored.primary, candidates: [] });
+  assert.equal(saved.unavailable.length, 0);
+
+  const settingsTsx = fs.readFileSync(path.join(root, "neon-workbench/src/pages/advanced-settings.tsx"), "utf8");
+  assert.match(settingsTsx, /一键清理失效项/);
+  assert.match(settingsTsx, /unavailableCandidates\.map/);
+  assert.match(settingsTsx, /cleanCandidates/);
+});
+
+test("V4.1.6: canvas model picker updates trigger text before change event and avoids fixed stale CSS width", () => {
+  const pickerSrc = fs.readFileSync(path.join(root, "neon-workbench/design-sources/image-model-picker.js"), "utf8");
+  const cssSrc = fs.readFileSync(path.join(root, "neon-workbench/design-sources/neon-page-rebuild.css"), "utf8");
+  const composerSrc = fs.readFileSync(path.join(root, "neon-workbench/design-sources/flora-generator-composer.js"), "utf8");
+
+  const chooseStart = pickerSrc.indexOf("function choose(selectionId, variant)");
+  const chooseBody = pickerSrc.slice(chooseStart, pickerSrc.indexOf("function createModelRow(", chooseStart));
+  assert.ok(chooseBody.indexOf("renderTrigger()") > 0, "choose() must call renderTrigger()");
+  assert.ok(chooseBody.indexOf("renderTrigger()") < chooseBody.indexOf('dispatchEvent(new EventConstructor("change"'), "renderTrigger() must run BEFORE dispatching change so composer measures the new label");
+  assert.match(pickerSrc, /flora-model-trigger-updated/);
+
+  const pickerCssSlice = cssSrc.slice(cssSrc.indexOf("/* Two-column series + provider-grouped model picker"), cssSrc.indexOf(".flora-generator-model-popover.is-series-layout"));
+  assert.match(pickerCssSlice, /flex:\s*0 1 auto !important;/);
+  assert.match(pickerCssSlice, /width:\s*auto !important;/);
+  assert.doesNotMatch(pickerCssSlice, /width:\s*var\(--flora-model-picker-width/);
+
+  assert.match(composerSrc, /measureModelPickerLabelPx/);
+  assert.match(composerSrc, /addEventListener\("flora-model-trigger-updated"/);
+});

@@ -114,12 +114,12 @@ function normalizeModelExecution(value, base) {
 // discovery. Model profiles own only the API request and response shape. The
 // runtime IDs below are retained so existing saved configurations keep working.
 const COMPATIBLE_MODEL_PROTOCOLS = Object.freeze({
-  openai: ["openai", "openai-responses", "openai-images", "apimart-video", "openai-videos", "video-adapter", "audio-adapter", "audio-speech"],
+  openai: ["openai", "openai-responses", "openai-images", "openai-async-image", "apimart-video", "openai-videos", "video-adapter", "audio-adapter", "audio-speech"],
   anthropic: ["anthropic"],
   gemini: ["gemini"],
   // `apimart` remains listed for old saved model profiles. New Midjourney
   // models use the dedicated profile below, which fixes their task endpoint.
-  apimart: ["midjourney", "apimart", "apimart-video", "openai-videos", "video-adapter", "openai", "openai-responses", "openai-images", "anthropic", "gemini"],
+  apimart: ["midjourney", "apimart", "openai-async-image", "apimart-video", "openai-videos", "video-adapter", "openai", "openai-responses", "openai-images", "anthropic", "gemini"],
   runninghub: ["runninghub"],
   "image-relay": ["image-relay"],
   comfyui: ["comfyui"],
@@ -216,6 +216,23 @@ const DEFINITIONS = Object.freeze({
     operations: {
       "image.generate": { method: "POST", path: "/v1/images/generations", body: "openai-image", parse: "openai-image" },
       "image.edit": { method: "POST", path: "/v1/images/edits", body: "openai-image-edit", parse: "openai-image" },
+    },
+  },
+  "openai-async-image": {
+    id: "openai-async-image",
+    label: "异步图片任务 (POST /v1/image/generations)",
+    displayGroup: "OpenAI",
+    modelLabel: "异步图片任务",
+    platformVisible: false,
+    modelVisible: true,
+    summary: "提交 POST /v1/image/generations 并轮询 GET /v1/image/generations/{task_id} 的异步图片协议，适用于 Seedance / ZhenZhen 等异步生图服务。",
+    categories: ["image"],
+    adapterId: "openai-async-image",
+    auth: { type: "bearer", header: "authorization", prefix: "Bearer " },
+    models: { path: "/v1/models", parse: "openai-models" },
+    operations: {
+      "image.generate": { method: "POST", path: "/v1/image/generations", mode: "async-task", parameters: ["size", "aspect_ratio", "resolution", "background", "output_format"] },
+      "image.edit": { method: "POST", path: "/v1/image/generations", mode: "async-task", parameters: ["size", "aspect_ratio", "resolution", "background", "output_format"] },
     },
   },
   anthropic: {
@@ -525,6 +542,8 @@ function createProtocolRegistry({ adapters = {}, getCustomProtocols = () => [] }
     const modelRuntime = runtimeId(modelProtocol);
     if (!platformRuntime || !modelRuntime) return false;
     if ((COMPATIBLE_MODEL_PROTOCOLS[platformRuntime] || []).includes(modelRuntime)) return true;
+    const customModel = custom(modelProtocol);
+    if (customModel?.scope === "model" && customModel?.execution && platformRuntime === "openai") return true;
     return platformRuntime === "openai"
       && ["gemini", "midjourney", "apimart"].includes(modelRuntime)
       && isApimartCompatibleProvider(provider);
@@ -534,7 +553,8 @@ function createProtocolRegistry({ adapters = {}, getCustomProtocols = () => [] }
     const platforms = Object.entries(COMPATIBLE_MODEL_PROTOCOLS)
       .filter(([, modelProtocols]) => modelProtocols.includes(modelRuntime))
       .map(([platformProtocol]) => platformProtocol);
-    if (["gemini", "midjourney", "apimart"].includes(modelRuntime) && !platforms.includes("openai")) platforms.push("openai");
+    const customModel = custom(modelProtocol);
+    if ((["gemini", "midjourney", "apimart"].includes(modelRuntime) || (customModel?.scope === "model" && customModel?.execution)) && !platforms.includes("openai")) platforms.push("openai");
     return platforms.filter(platformProtocol => platformProtocol !== "apimart");
   };
   const assertCompatible = (platformProtocol, modelProtocol, provider = null) => {

@@ -30,8 +30,20 @@ export function ModelConfiguration({ model, protocols, protocolLabel, availableR
   const [customError, setCustomError] = useState("")
   const [removedKeys, setRemovedKeys] = useState<string[]>([])
   const selected: string[] = Array.isArray(model.metadata?.resolutions) ? model.metadata.resolutions.map(String) : []
+  const explicitResolutions = model.metadata?.resolutionsExplicit === true
   const removedSet = new Set(removedKeys)
-  const recommendedKeys = new Set(availableResolutions.map(normalizeResolutionTier).filter(Boolean))
+  const defaultSelected = (() => {
+    const out: string[] = []
+    const seen = new Set<string>()
+    for (const raw of availableResolutions) {
+      const normalized = normalizeResolutionTier(raw)
+      if (!normalized || seen.has(normalized)) continue
+      seen.add(normalized)
+      out.push(normalized)
+    }
+    return out
+  })()
+  const effectiveSelected = explicitResolutions || selected.length > 0 ? selected : defaultSelected
   const values = new Map<string, { value: string; label: string; removable: boolean }>()
   for (const raw of availableResolutions) {
     const trimmed = String(raw || "").trim()
@@ -39,7 +51,7 @@ export function ModelConfiguration({ model, protocols, protocolLabel, availableR
     const key = resolutionKey(trimmed)
     if (removedSet.has(key)) continue
     const normalized = normalizeResolutionTier(trimmed)
-    values.set(key, { value: normalized || trimmed, label: resolutionLabel(trimmed), removable: !normalized || selected.some(item => resolutionKey(item) === key) })
+    values.set(key, { value: normalized || trimmed, label: resolutionLabel(trimmed), removable: true })
   }
   for (const raw of selected) {
     const trimmed = String(raw || "").trim()
@@ -56,7 +68,7 @@ export function ModelConfiguration({ model, protocols, protocolLabel, availableR
     if (rightIdx >= 0) return 1
     return leftKey.localeCompare(rightKey)
   })
-  const selectedKeys = new Set(selected.map(resolutionKey))
+  const selectedKeys = new Set(effectiveSelected.map(resolutionKey))
   function resolutions(next: string[]) {
     const deduped: string[] = []
     const seen = new Set<string>()
@@ -71,9 +83,14 @@ export function ModelConfiguration({ model, protocols, protocolLabel, availableR
   }
   function removeResolution(key: string) {
     setRemovedKeys(previous => previous.includes(key) ? previous : [...previous, key])
-    const remaining = selected.filter(item => resolutionKey(item) !== key)
+    const remaining = effectiveSelected.filter(item => resolutionKey(item) !== key)
     resolutions(remaining)
     setCustomError("")
+  }
+  function resetResolutions() {
+    setRemovedKeys([])
+    setCustomError("")
+    onChange({ metadata: { ...model.metadata, resolutions: [], resolutionsExplicit: false } })
   }
   function addResolution() {
     const added = custom.split(/[,，]/).map(value => value.trim()).filter(Boolean)
@@ -88,12 +105,12 @@ export function ModelConfiguration({ model, protocols, protocolLabel, availableR
       normalizedAdded.push(normalized)
     }
     setRemovedKeys(previous => previous.filter(key => !normalizedAdded.includes(key)))
-    const next = [...selected, ...normalizedAdded]
+    const next = [...effectiveSelected, ...normalizedAdded]
     resolutions(next); setCustom(""); setCustomError("")
   }
   return <div className="space-y-4"><div><p className="mb-2 text-sm">模型能力</p><div className="flex flex-wrap gap-2">{testCapabilities.map(([capability, label]) => <Button key={capability} type="button" size="sm" variant={model.capabilities?.includes(capability) ? "secondary" : "outline"} className={model.capabilities?.includes(capability) ? "text-primary" : ""} aria-label={`${label} ${model.id}`} aria-pressed={Boolean(model.capabilities?.includes(capability))} disabled={disabled} onClick={() => onChange({ capabilities: model.capabilities?.includes(capability) ? model.capabilities.filter(value => value !== capability) : [...(model.capabilities || []), capability], metadata: { ...model.metadata, capabilitiesExplicit: true } })}>{label}</Button>)}</div></div>
-    <div className="space-y-2"><p className="text-sm">支持的分辨率</p><div className="flex flex-wrap gap-2">{orderedEntries.map(([key, entry]) => { const active = selectedKeys.has(key); const showDelete = entry.removable || !recommendedKeys.has(key); return <div key={key} className="inline-flex items-center gap-0.5"><Button type="button" size="sm" variant={active ? "secondary" : "outline"} className={active ? "text-primary" : ""} aria-label={`分辨率 ${entry.label} ${model.id}`} aria-pressed={active} disabled={disabled} onClick={() => { if (!normalizeResolutionTier(entry.value)) { removeResolution(key); return } resolutions(active ? selected.filter(item => resolutionKey(item) !== key) : [...selected, entry.value]) }}>{entry.label}</Button>{showDelete && <Button type="button" size="icon" variant="ghost" className="h-8 w-8 text-muted-foreground hover:text-destructive" title={`删除分辨率 ${entry.label}`} aria-label={`删除分辨率 ${entry.label} ${model.id}`} disabled={disabled} onClick={() => removeResolution(key)}><X className="size-3.5" /></Button>}</div> })}</div>
-      {!orderedEntries.length && <p className="text-xs text-muted-foreground">尚未识别此模型支持的分辨率，可按服务商说明补充。</p>}{resolutionError && <p role="alert" className="text-xs text-destructive">{resolutionError}</p>}
+    <div className="space-y-2"><div className="flex items-center justify-between gap-2"><p className="text-sm">支持的分辨率</p>{(explicitResolutions || removedKeys.length > 0) && <Button type="button" size="sm" variant="ghost" className="h-7 px-2 text-xs text-muted-foreground" aria-label={`恢复默认分辨率 ${model.id}`} disabled={disabled} onClick={resetResolutions}>恢复默认</Button>}</div><div className="flex flex-wrap gap-2">{orderedEntries.map(([key, entry]) => { const active = selectedKeys.has(key); return <div key={key} className="inline-flex items-center gap-0.5"><Button type="button" size="sm" variant={active ? "secondary" : "outline"} className={active ? "text-primary" : ""} aria-label={`分辨率 ${entry.label} ${model.id}`} aria-pressed={active} disabled={disabled} onClick={() => { if (!normalizeResolutionTier(entry.value)) { removeResolution(key); return } resolutions(active ? effectiveSelected.filter(item => resolutionKey(item) !== key) : [...effectiveSelected, entry.value]) }}>{entry.label}</Button><Button type="button" size="icon" variant="ghost" className="h-8 w-8 text-muted-foreground hover:text-destructive" title={`删除分辨率 ${entry.label}`} aria-label={`删除分辨率 ${entry.label} ${model.id}`} disabled={disabled} onClick={() => removeResolution(key)}><X className="size-3.5" /></Button></div> })}</div>
+      {!orderedEntries.length && <p className="text-xs text-muted-foreground">尚未识别此模型支持的分辨率，可按服务商说明补充。</p>}{explicitResolutions && !effectiveSelected.length && availableResolutions.length > 0 && <p role="alert" className="text-xs text-destructive">已停用全部默认分辨率；可重新勾选、补充分辨率，或点击「恢复默认」。</p>}{resolutionError && <p role="alert" className="text-xs text-destructive">{resolutionError}</p>}
       <div className="flex gap-2"><Input className="min-w-0 flex-1" aria-label={`补充分辨率 ${model.id}`} placeholder="补充分辨率，如 0.5K、1K、2K、4K、8K" value={custom} disabled={disabled} onChange={event => { setCustom(event.target.value); if (customError) setCustomError("") }} onKeyDown={event => { if (event.key === "Enter") { event.preventDefault(); addResolution() } }} /><Button type="button" variant="outline" aria-label={`添加分辨率 ${model.id}`} disabled={disabled || !custom.trim()} onClick={addResolution}><Plus className="size-4" />添加</Button></div>
       {customError && <p role="alert" className="text-xs text-destructive">{customError}</p>}<p className="text-xs text-muted-foreground">支持档位：0.5K、1K、2K、4K、8K；点击标签启用/停用，点击 × 可移除。</p>
     </div>

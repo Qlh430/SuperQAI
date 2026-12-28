@@ -30,14 +30,34 @@
     return Math.min(limit, Math.max(0, viewportWidth - 32));
   }
 
+  let modelPickerMeasureCtx = null;
+  function measureModelPickerLabelPx(label, titleEl) {
+    try {
+      if (!modelPickerMeasureCtx && typeof document !== "undefined" && typeof document.createElement === "function") {
+        const canvas = document.createElement("canvas");
+        modelPickerMeasureCtx = canvas?.getContext?.("2d") || null;
+      }
+      if (modelPickerMeasureCtx) {
+        const style = titleEl && typeof root.getComputedStyle === "function" ? root.getComputedStyle(titleEl) : null;
+        const font = style?.font || `${style?.fontWeight || "600"} ${style?.fontSize || "13px"} ${style?.fontFamily || "sans-serif"}`;
+        modelPickerMeasureCtx.font = font;
+        const measured = modelPickerMeasureCtx.measureText(label).width;
+        if (Number.isFinite(measured) && measured > 0) return measured;
+      }
+    } catch (_) {}
+    let textPx = 0;
+    for (const ch of label) textPx += /[\u3000-\u9fff\uff00-\uffef]/.test(ch) ? 14 : 8.4;
+    return textPx;
+  }
+
   function modelPickerWidthNeed(state) {
-    const label = state?.modelPicker?.mount?.querySelector?.(".image-model-trigger-copy strong")?.textContent?.trim()
+    const titleEl = state?.modelPicker?.mount?.querySelector?.(".image-model-trigger-copy strong") || null;
+    const label = titleEl?.textContent?.trim()
       || state?.modelSelect?.selectedOptions?.[0]?.textContent?.trim()
       || "";
     if (!label) return { pickerWidth: 0, extraWidth: 0 };
-    let textPx = 0;
-    for (const ch of label) textPx += /[\u3000-\u9fff\uff00-\uffef]/.test(ch) ? 14 : 8.4;
-    const pickerWidth = Math.min(340, Math.max(132, Math.ceil(textPx + 52)));
+    const textPx = measureModelPickerLabelPx(label, titleEl);
+    const pickerWidth = Math.min(340, Math.max(132, Math.ceil(textPx + 56)));
     const extraWidth = Math.min(200, Math.max(0, pickerWidth - 136));
     return { pickerWidth, extraWidth };
   }
@@ -2856,7 +2876,12 @@
       trigger?.addEventListener("click", modelOpen);
       const modelChanged = () => { if (state.panel && !state.panel.hidden) { placePanel(state); requestReveal?.(state); } };
       modelSelect.addEventListener("change", modelChanged);
-      state.cleanups.push(() => { trigger?.removeEventListener("click", modelOpen); modelSelect.removeEventListener("change", modelChanged); });
+      modelSelect.addEventListener("flora-model-trigger-updated", modelChanged);
+      state.cleanups.push(() => {
+        trigger?.removeEventListener("click", modelOpen);
+        modelSelect.removeEventListener("change", modelChanged);
+        modelSelect.removeEventListener("flora-model-trigger-updated", modelChanged);
+      });
     }
     let placeholder = resultArea?.querySelector(":scope > .flora-generator-placeholder") || null;
     if (resultArea && !placeholder) {
